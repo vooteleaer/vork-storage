@@ -13,13 +13,13 @@ vØrk storage runs on vØrk: it uses the machine's vØrk node and needs it insta
 - **Windows 10/11:** run `vork-storage-<version>.msi` from the [releases page](https://github.com/vooteleaer/vork/releases). It installs for you only (no administrator) and starts storage at once and at every login. See [installing vØrk storage](https://github.com/vooteleaer/vork/blob/main/docs/install.md#installing-vørk-storage).
 - **Linux, Haiku:** build it from source and start it: [command line](10-command-line.md#installing).
 
-Open the vØrk dashboard. A **Storage** section appears in its menu once storage runs: **Libraries**, **Announces**, **Status** and **Reports**, and its settings under the dashboard's **Settings**. **Status** should show this device.
+Open **vØrk storage** (the Start menu or the tray on Windows, the applications menu on Linux, its page on a NAS or in Home Assistant): **Libraries**, **Announces**, **Status**, **Reports** and **Settings**. **Status** should show this device.
 
 ## 3. Your first library
 
 A **library** is where records live: "photos", "family", "work". Each has its own key.
 
-1. In the dashboard: **Storage → Libraries**, **New library**, name it `test`.
+1. In vØrk storage: **Libraries**, **New library**, name it `test`.
 2. On Windows, it appears in Explorer under `%USERPROFILE%\vork\test`. On Linux, vorkd mounts it at `~/vork/test`. On Haiku it's a volume in `~/vork`.
 3. Copy a few files in. They're now records, encrypted, with three copies kept as soon as other nodes are around.
 
@@ -37,6 +37,6 @@ Things to try:
 ## When something goes wrong
 
 - Logs: `logs\` in the store on Windows (`%LOCALAPPDATA%\vork-storage\logs\`, one file per program); on Linux and Haiku, where you started `vorkd`.
-- **Storage → Status** in the dashboard, or `vork-storage nodes`, shows the other storage nodes this one knows; `vork-storage library info <library>` what a library has and who's in it.
+- **Status** in vØrk storage, or `vork-storage nodes`, shows the other storage nodes this one knows; `vork-storage library info <library>` what a library has and who's in it.
 - **Storage → Reports** collects crash reports ([ADR-0036](adr/0036-crash-reports.md)).
 - Please report issues at <https://github.com/vooteleaer/vork/issues>, with what you did, what you expected and what happened.

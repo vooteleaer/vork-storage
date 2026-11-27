@@ -3,7 +3,7 @@
 > *Your files, photos and contacts on your own devices, encrypted, kept in sync and backed up by them, with no company in the middle.*
 
 > [!IMPORTANT]
-> **Installers:** this repository's [releases](https://github.com/vooteleaer/vork-storage/releases) (from its first release; until then [vØrk 0.5.0's](https://github.com/vooteleaer/vork/releases/tag/v0.5.0) storage files, which work with vØrk 0.6.0). vØrk storage runs on vØrk: install [vØrk](https://github.com/vooteleaer/vork/blob/main/docs/install.md) first.
+> **Installers:** this repository's [releases](https://github.com/vooteleaer/vork-storage/releases): Windows, Android, Debian/Ubuntu, Docker (TrueNAS) and a Home Assistant add-on. vØrk storage runs on vØrk: install [vØrk](https://github.com/vooteleaer/vork/blob/main/docs/install.md) first.
 
 > [!WARNING]
 > **Status: a working prototype, not for data you can't afford to lose yet.** The storage formats may still change, and the encryption is waiting for an independent review. Keep another copy of anything important.
@@ -14,7 +14,7 @@ Most people keep their photos and documents "in the cloud": on a company's serve
 
 vØrk storage keeps them on **your own devices** instead: your phone, your laptop, a computer at home, a small box at a relative's. Each device has what it needs, they keep each other up to date, and between them they keep **three copies** of everything by default, so losing one device doesn't lose anything. Everything is **encrypted before it leaves the device it was made on**: a device that only stores your data for you, yours or someone else's, sees nothing but noise.
 
-On your computer it looks like an ordinary folder (in Windows Explorer, on Linux, on Haiku). Files open as usual; the ones not on this device yet are fetched when you open them. You manage it from the vØrk dashboard, where vØrk storage adds its own pages ([ADR-0032](https://github.com/vooteleaer/vork/blob/main/docs/adr/0032-application-pages.md)). Apps that work on the same data live in their own repositories, as demos: [vØrk Photos](https://github.com/vooteleaer/vork-photos), [vØrk Music](https://github.com/vooteleaer/vork-music), [vØrk Map](https://github.com/vooteleaer/vork-map), [vØrk Contacts](https://github.com/vooteleaer/vork-contacts) and [vØrk Calendar](https://github.com/vooteleaer/vork-calendar) (first written for retifs, vØrk storage's predecessor), and a [Music Assistant provider](clients/music-assistant) in this repository.
+On your computer it looks like an ordinary folder (in Windows Explorer, on Linux, on Haiku). Files open as usual; the ones not on this device yet are fetched when you open them. You manage it from its own app: a window (and a tray icon) on Windows and Linux, an app on Android, its own page on a NAS and in Home Assistant. Apps that work on the same data live in their own repositories, as demos: [vØrk Photos](https://github.com/vooteleaer/vork-photos), [vØrk Music](https://github.com/vooteleaer/vork-music), [vØrk Map](https://github.com/vooteleaer/vork-map), [vØrk Contacts](https://github.com/vooteleaer/vork-contacts) and [vØrk Calendar](https://github.com/vooteleaer/vork-calendar) (first written for retifs, vØrk storage's predecessor), and a [Music Assistant provider](clients/music-assistant) in this repository.
 
 ## Why not just Google Drive, Dropbox or iCloud?
 
@@ -48,10 +48,14 @@ The details are in the [architecture](docs/01-architecture.md).
 
 ## Try it
 
-**[Getting started](docs/getting-started.md)** walks you through two devices in about half an hour. In short: install vØrk on both and link them, then install vØrk storage on both. Installers are on the [releases page](https://github.com/vooteleaer/vork/releases).
+**[Getting started](docs/getting-started.md)** walks you through two devices in about half an hour. In short: install vØrk on both and link them, then install vØrk storage on both. Installers are on the [releases page](https://github.com/vooteleaer/vork-storage/releases).
 
-- **Windows 10 and 11:** `vork-storage-<version>.msi` installs for the current user, no administrator needed (vØrk itself must be installed first). Your libraries appear in Explorer under `%USERPROFILE%\vork`, and storage's pages in the vØrk dashboard. See [installing vØrk storage](https://github.com/vooteleaer/vork/blob/main/docs/install.md#installing-vørk-storage).
-- **Linux (`.deb`), Docker, Haiku, Android:** installers are coming. Until then, build from source.
+- **Windows 10 and 11:** `vork-storage-<version>.msi` installs for the current user, no administrator needed (vØrk itself must be installed first). **vØrk storage** is in the Start menu and the tray; your libraries appear in Explorer under `%USERPROFILE%ork`.
+- **Debian, Ubuntu, Raspberry Pi:** `vork-storage_<version>_amd64.deb` or `_arm64.deb` (with vØrk's own package): **vØrk storage** in the applications menu and the tray, your libraries as folders in `~/vork`.
+- **Android:** `vork-storage-<version>.apk`, beside the vØrk app: it runs on that app's node.
+- **Docker and NAS (TrueNAS SCALE):** [`packaging/docker/storage.yaml`](packaging/docker/storage.yaml), beside a vØrk node; its page is on port 8741, opened once with the pairing link from its log.
+- **Home Assistant:** the **vØrk storage** add-on in [vork-home-assistant](https://github.com/vooteleaer/vork-home-assistant), beside its vØrk add-on: its page in Home Assistant's sidebar.
+- **Haiku:** build from source for now.
 - **From source**, and everything the `vork-storage` command can do: [using vØrk storage from the command line](docs/10-command-line.md).
 
 ---
@@ -127,11 +131,11 @@ See the [vision](docs/00-vision.md).
 | Content layer | Per-chunk encryption, placement and repair, leases and storage proofs, three copies (one at another site) | prototype works |
 | Database | Records and queries, multi-writer commit chains merged as a CRDT, Prolly-tree state and checkpoints, keep rules, blind index | prototype works |
 | Identity and permissions | Grants (also limited by key and time), revokes with key rotation, invitations, shares, contacts | prototype works; recovery kit built; YubiKey next |
-| Linux | `vorkd` on the machine's vØrk node, FUSE mount with xattrs and query folders, local web gateway | prototype works; `.deb` coming |
+| Linux | `vorkd` on the machine's vØrk node, FUSE mount with xattrs and query folders, local web gateway, its window | prototype works, released (`.deb`, Docker) |
 | Windows | Explorer folder (Cloud Files: placeholders fetched on open), a per-user installer that keeps storage running from login | prototype works, released |
-| The dashboard | storage's pages in the vØrk dashboard (`vork-web --dashboard`, [ADR-0032](https://github.com/vooteleaer/vork/blob/main/docs/adr/0032-application-pages.md)) | prototype works |
+| Its app | its own window on Windows and Linux (`vork-storage-window`), its own page on a NAS and in Home Assistant (`vork-web`), the Android app | prototype works |
 | Haiku | Libraries as volumes with native attributes and live queries in Tracker | prototype works; package coming |
-| Android | `vorkd` inside an app, beside the vØrk app | worked on Reticulum; on vØrk, coming |
+| Android | `vorkd` inside an app, beside the vØrk app | prototype works, released |
 
 See the [prototype plan](docs/05-prototype-plan.md).
 
