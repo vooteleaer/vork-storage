@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=vØrk storage
+Comment=vØrk storage's tray icon
+Exec=vork-storage-window --hidden
+Icon=vork-storage
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true

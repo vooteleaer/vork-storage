@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=vØrk storage
+GenericName=Files on your own devices
+Comment=Your libraries, encrypted and kept in sync by your own devices
+Exec=vork-storage-window
+Icon=vork-storage
+Terminal=false
+Categories=Utility;FileTools;Network;
+Keywords=vork;storage;sync;files;
+StartupWMClass=vork-storage-window

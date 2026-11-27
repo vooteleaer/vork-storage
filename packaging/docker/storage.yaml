@@ -1,11 +1,14 @@
 # vØrk storage in Docker, beside a vØrk node (node.yaml, or the vork
-# package's system service): vorkd with its store, and its pages in the
-# node's dashboard (vork-web). TrueNAS SCALE: Apps → Discover → ⋮ → Install
-# via YAML; or `docker compose -f storage.yaml up -d`.
+# package's system service): vorkd with its store, and its own web page
+# (vork-web) on port 8741. TrueNAS SCALE: Apps → Discover → ⋮ → Install via
+# YAML; or `docker compose -f storage.yaml up -d`.
 #
 # A first small container downloads a release's static storage programs
-# (checked against their SHA-256) and ends; the two that run have no network
-# of their own: they reach the node through its local API socket.
+# (checked against their SHA-256) and ends; vorkd and the extractor have no
+# network of their own: they reach the node through its local API socket.
+# The page is opened once with its pairing link, which vork-web prints in
+# its log (TrueNAS: the app's logs, the vork-storage-web container); that
+# browser stays let in.
 #
 # Change before installing:
 # - /mnt/tank/apps/vork-storage: the folder that keeps the store (your
@@ -14,9 +17,11 @@
 #   api.sock (node.yaml's folder + /state; the vork package's: /var/lib/vork);
 # - hostname: this device's name among your devices;
 # - --max-store: how much of the disk storage may use;
+# - 8741: the page's port on this machine, if that one is taken;
 # - for another release, VORK_RELEASE and VORK_SHA256 (from its SHA256SUMS);
 #   on an ARM machine, vork-storage-linux-aarch64.tar.gz and its SHA-256.
-# Then join it to your libraries from the vØrk dashboard (Storage).
+# Then open its page (http://<this machine>:8741, with the pairing link)
+# and join it to your libraries.
 x-storage: &storage
   image: alpine:3.20
   restart: unless-stopped
@@ -78,11 +83,20 @@ services:
     #     source: /mnt/tank/apps/vork-storage/libraries
     #     target: /libraries
     #     bind: { propagation: rshared, create_host_path: true }
+  # Its page: anyone on the network may reach the port, only a browser
+  # let in by the pairing link may use it.
   vork-storage-web:
     <<: *storage
     container_name: vork-storage-web
+    network_mode: bridge
+    ports: ["8741:8741"]
     depends_on: [vork-storage]
-    command: ["/data/bin/vork-web", "--store", "/data/store", "--dashboard", "/node/api.sock"]
+    environment:
+      VORK_API: /node/api.sock
+      VORK_WEB_LISTEN: 0.0.0.0:8741
+      VORK_WEB_ALLOW: 0.0.0.0/0,::/0
+      VORK_WEB_PAIRING: "1"
+    command: ["/data/bin/vork-web", "--store", "/data/store"]
   # Describes new files (types, dates, thumbnails) as they come.
   vork-storage-extract:
     <<: *storage

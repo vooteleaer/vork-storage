@@ -1,7 +1,7 @@
 #!/bin/sh
 # Builds vork-storage_<version>_<arch>.deb for amd64 and arm64 in Ubuntu
-# 22.04 containers (arm64 through Docker's emulation: slow, but nothing to
-# cross-compile).
+# 22.04 containers (arm64 through Docker's emulation: slow, but no cross
+# WebKitGTK is needed).
 #
 #     packaging/deb/build-in-docker.sh [amd64] [arm64]
 #
@@ -18,7 +18,8 @@ for ARCH in ${*:-amd64 arm64}; do
             set -e
             export DEBIAN_FRONTEND=noninteractive
             apt-get update -qq
-            apt-get install -y -qq --no-install-recommends curl ca-certificates build-essential pkg-config git dpkg-dev >/dev/null
+            apt-get install -y -qq --no-install-recommends curl ca-certificates build-essential pkg-config git dpkg-dev \
+                libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libxdo-dev >/dev/null
             curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal >/dev/null
             . /root/.cargo/env
             git config --global --add safe.directory /src

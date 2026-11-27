@@ -6,9 +6,11 @@
 #     packaging/deb/build-storage-deb.sh [OUT]          # on Linux, in the repository
 #     packaging/deb/build-in-docker.sh                  # both architectures, in Ubuntu 22.04
 #
-# Holds vorkd, vork-web (its pages in the vØrk dashboard), vork-mount (the
-# libraries as folders in ~/vork, FUSE), the vork-storage command and
-# vork-storage-run, which keeps them running. Needs Rust and dpkg-dev.
+# Holds vorkd, its window (vork-storage-window: in the applications menu and
+# the tray from login), vork-mount (the libraries as folders in ~/vork,
+# FUSE), the vork-storage command, vork-storage-run, which keeps them
+# running, and vork-web, its page for machines without a screen (not
+# started). Needs Rust, dpkg-dev and WebKitGTK 4.1's development files.
 set -e
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
@@ -16,8 +18,8 @@ OUT=${1:-$ROOT/target/deb}
 ARCH=$(dpkg --print-architecture)
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$ROOT/target/deb-build-$ARCH}
 
-# The version as vØrk's (ADR-0029): storage is released with it.
-VERSION=$(awk '/^\[package\]/{p=1} p&&/^version = /{gsub(/"|\r/,"",$3); print $3; exit}' "$ROOT/Cargo.toml")
+# The workspace's version (docs/versioning.md).
+VERSION=$(awk '/^\[workspace\.package\]/{p=1} p&&/^version = /{gsub(/"|\r/,"",$3); print $3; exit}' "$ROOT/Cargo.toml")
 COUNT=$(git -C "$ROOT" rev-list --count HEAD 2>/dev/null || echo 0)
 COMMIT=$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)
 if [ "$(git -C "$ROOT" tag --points-at HEAD 2>/dev/null | grep -x "v$VERSION")" = "v$VERSION" ]; then
@@ -28,17 +30,24 @@ fi
 
 echo "== vork-storage $DEBVER ($ARCH)"
 cargo build --release --locked --manifest-path "$ROOT/Cargo.toml" -p vork-storage-node -p vork-web -p vork-fuse -p vork-extract
+# The window is a workspace of its own (clients/window).
+cargo build --release --locked --manifest-path "$ROOT/clients/window/Cargo.toml"
 BIN=$CARGO_TARGET_DIR/release
 
 STAGE=$(mktemp -d)
 trap 'rm -rf "$STAGE"' EXIT
 chmod 0755 "$STAGE"
-install -d "$STAGE/DEBIAN" "$STAGE/usr/bin" "$STAGE/usr/lib/systemd/user" "$STAGE/usr/share/doc/vork-storage"
-for b in vorkd vork-storage vork-storage-run vork-web vork-mount vork-extractd; do
+install -d "$STAGE/DEBIAN" "$STAGE/usr/bin" "$STAGE/usr/lib/systemd/user" "$STAGE/usr/share/doc/vork-storage" \
+    "$STAGE/usr/share/applications" "$STAGE/etc/xdg/autostart" "$STAGE/usr/share/icons/hicolor/scalable/apps"
+for b in vorkd vork-storage vork-storage-run vork-storage-window vork-web vork-mount vork-extractd; do
     install -m 0755 -s "$BIN/$b" "$STAGE/usr/bin/$b"
 done
 install -m 0644 "$HERE/storage/vork-storage.service" "$STAGE/usr/lib/systemd/user/vork-storage.service"
 install -m 0644 "$ROOT/LICENSE" "$STAGE/usr/share/doc/vork-storage/copyright"
+# The window: in the applications menu, and in the tray from login.
+install -m 0644 "$HERE/storage/vork-storage.desktop" "$STAGE/usr/share/applications/vork-storage.desktop"
+install -m 0644 "$HERE/storage/vork-storage-autostart.desktop" "$STAGE/etc/xdg/autostart/vork-storage-window.desktop"
+install -m 0644 "$HERE/storage/vork-storage.svg" "$STAGE/usr/share/icons/hicolor/scalable/apps/vork-storage.svg"
 
 NEEDED=$(for b in "$STAGE"/usr/bin/*; do readelf -d "$b" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'; done | sort -u)
 DEPS=$(for n in $NEEDED; do
@@ -51,17 +60,17 @@ cat > "$STAGE/DEBIAN/control" <<CONTROL
 Package: vork-storage
 Version: $DEBVER
 Architecture: $ARCH
-Maintainer: vØrk <https://github.com/vooteleaer/vork>
+Maintainer: vØrk <https://github.com/vooteleaer/vork-storage>
 Installed-Size: $SIZE
 Depends: libc6 (>= $GLIBC)${DEPS:+, $DEPS}, vork, fuse3
 Section: utils
 Priority: optional
-Homepage: https://github.com/vooteleaer/vork
+Homepage: https://github.com/vooteleaer/vork-storage
 Description: your files on your own devices, over vØrk (prototype)
  vØrk storage keeps libraries of files (photos, music, documents) on your
  own devices, encrypted, copied between them over vØrk: no cloud and no
- account. Each library is a folder in ~/vork; its pages are in the vØrk
- dashboard.
+ account. Each library is a folder in ~/vork; vØrk storage's window
+ (in the applications menu and the tray) shows and manages them.
  .
  Runs for each user from login (a systemd user service). Needs vØrk the
  network (the vork package). A prototype: the storage format still changes

@@ -16,9 +16,9 @@ if [ "$1" = configure ] && command -v systemctl >/dev/null && [ -d /run/systemd/
     done
     if [ -z "$2" ]; then
         cat <<MSG
-vØrk storage is installed and runs for each user from login. Its pages are
-in the vØrk dashboard (vØrk window or vork web), your libraries are folders
-in ~/vork, and the command is vork-storage. Your store: ~/.local/share/vork-storage
+vØrk storage is installed and runs for each user from login. Open it from
+the applications menu (vØrk storage; in the tray from the next login), your
+libraries are folders in ~/vork, and the command is vork-storage. Your store: ~/.local/share/vork-storage
 (kept when the package is removed).
 MSG
     fi

@@ -1,8 +1,9 @@
 # vØrk storage for each user who logs in (a systemd user service, enabled
-# for everyone by the vork-storage package): vorkd, its pages in the vØrk
-# dashboard, the libraries as folders in ~/vork.
+# for everyone by the vork-storage package): vorkd, the extractor and the
+# libraries as folders in ~/vork. Its window is started apart, from the
+# session's autostart.
 [Unit]
-Description=vØrk storage (vorkd, its dashboard pages, ~/vork)
+Description=vØrk storage (vorkd, ~/vork)
 After=default.target
 
 [Service]

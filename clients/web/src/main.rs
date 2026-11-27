@@ -268,9 +268,9 @@ fn handle(state: &State, mut req: Request) {
     let _ = req.respond(json_answer(&v, status));
 }
 
-const NOT_PAIRED: &str = r#"<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>vork</title>
+const NOT_PAIRED: &str = r#"<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>vØrk storage</title>
 <style>body{font:16px system-ui,sans-serif;max-width:36em;margin:4em auto;padding:0 1em;color:#222;background:#fafafa}@media(prefers-color-scheme:dark){body{color:#ddd;background:#1d1d20}}code{font-size:90%}</style>
-<h1>vork</h1><p>This browser isn't let in to this node yet. Open the pairing link that <code>vork-web</code> printed in its log (on a TrueNAS app: <em>View Logs</em>), or print it again on the node with <code>vork-web --pair-link</code>.</p>"#;
+<h1>vØrk storage</h1><p>This browser isn't let in to this node yet. Open the pairing link that <code>vork-web</code> printed in its log (on a TrueNAS app: <em>View Logs</em>, the vork-storage-web container), or print it again on the node with <code>vork-web --pair-link</code>.</p>"#;
 
 fn main() {
     let mut listen = std::env::var("VORK_WEB_LISTEN").unwrap_or_else(|_| "127.0.0.1:8741".into());
