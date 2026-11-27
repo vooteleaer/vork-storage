@@ -6,6 +6,10 @@ edition = "2021"
 license.workspace = true
 publish.workspace = true
 
+[lib]
+name = "vork_web"
+path = "src/lib.rs"
+
 [[bin]]
 name = "vork-web"
 path = "src/main.rs"
@@ -14,7 +18,5 @@ path = "src/main.rs"
 vork-desktop-core = { path = "../core" }
 serde_json = "1"
 tiny_http = "0.12"
-vork-api = { workspace = true }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
 getrandom = "0.3"
 sha2 = "0.10"

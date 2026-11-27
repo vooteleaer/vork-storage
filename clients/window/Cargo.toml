@@ -1,0 +1,30 @@
+[package]
+name = "vork-storage-window"
+description = "vØrk storage's own window: its page (vork-web's) in the system web view, with a tray icon"
+version = "0.6.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+# Its own workspace: the web view's GTK 3 / WebKitGTK crates on Linux would
+# meet the GTK 4 front end's in the storage workspace.
+[workspace]
+
+[[bin]]
+name = "vork-storage-window"
+path = "src/main.rs"
+
+[dependencies]
+# The page and its calls, the same as vork-web serves.
+vork-web = { path = "../web" }
+# The window and the event loop; the web view (WebView2 on Windows, WebKitGTK on Linux).
+tao = "0.37"
+wry = "0.57"
+tray-icon = "0.26"
+
+[target.'cfg(windows)'.dependencies]
+# One window per user: a named event.
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }
+
+[profile.release]
+strip = true

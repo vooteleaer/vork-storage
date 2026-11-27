@@ -15,15 +15,14 @@ import org.json.JSONObject
 import java.io.File
 
 /**
- * Keeps vorkd and its pages in the vØrk dashboard (vork-web) running
- * (programs from the app's native libraries), each restarted if it stops;
+ * Keeps vorkd running (a program from the app's native libraries),
+ * restarted if it stops;
  * vorkd starts once the vØrk app's node answers (through NodeBridge), and
  * reconnects to it by itself. Its notification is Android's tray: the same
  * state as the desktop icon, with Open and Stop.
  */
 class VorkService : Service() {
     private var vorkd: Process? = null
-    private var web: Process? = null
     @Volatile private var running = false
     /** Wakes the supervisor before its next round (Restart). */
     private val wake = java.util.concurrent.Semaphore(0)
@@ -80,7 +79,6 @@ class VorkService : Service() {
         daemonAlive = false
         supervisor?.interrupt()
         watcher?.interrupt()
-        web?.destroy()
         vorkd?.destroy()
         super.onDestroy()
     }
@@ -124,10 +122,6 @@ class VorkService : Service() {
                     vorkd = start(p.vorkd, "vorkd")
                     if (firstStart) phoneDefaults()
                     firstStart = false
-                }
-                // Its pages in the vØrk dashboard, once vorkd runs.
-                if (web?.isAlive != true && vorkd?.isAlive == true) {
-                    web = start(p.web, "vork-web", "--store", p.store.absolutePath, "--dashboard", NodeBridge.api(this))
                 }
                 daemonAlive = vorkd?.isAlive == true
                 waitingForNode = !up

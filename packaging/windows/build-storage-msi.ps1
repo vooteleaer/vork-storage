@@ -22,22 +22,26 @@ $Wix = (Get-Command wix -ErrorAction SilentlyContinue).Source
 if (-not $Wix) { $Wix = Join-Path $env:USERPROFILE ".dotnet\tools\wix.exe" }
 if (-not (Test-Path $Wix)) { throw "WiX not found: dotnet tool install --global wix --version 5.0.2" }
 
-# The version as vØrk's (ADR-0029): storage is released with it.
-$Version = [regex]::Match((Get-Content -Raw "$Root\Cargo.toml"), '(?ms)^\[package\].*?^version = "([^"]+)"').Groups[1].Value
-if (-not $Version) { throw "no [package] version in Cargo.toml" }
+# The workspace's version (docs/versioning.md).
+$Version = [regex]::Match((Get-Content -Raw "$Root\Cargo.toml"), '(?ms)^\[workspace\.package\].*?^version = "([^"]+)"').Groups[1].Value
+if (-not $Version) { throw "no [workspace.package] version in Cargo.toml" }
 $Count = [int](& git -C $Root rev-list --count HEAD)
 $Tag = (& git -C $Root tag --points-at HEAD) | Where-Object { $_ -eq "v$Version" } | Select-Object -First 1
 $Name = if ($Tag -eq "v$Version") { $Version } else { "$Version-dev.$Count" }
 $Parts = $Version.Split("-")[0].Split(".")
-$MsiVersion = "$($Parts[0]).$($Parts[1]).$Count"
+# 1000 + the commit count: storage was built in vØrk's repository until
+# 2026-11-27, whose count (up to 210) its installs already have.
+$MsiVersion = "$($Parts[0]).$($Parts[1]).$(1000 + $Count)"
 
 Step "vork-storage $Name (MSI $MsiVersion)"
-Invoke-Native cargo build --release --locked --manifest-path "$Root\Cargo.toml" -p vork-storage-node -p vork-web -p vork-cloudfiles -p vork-extract
+Invoke-Native cargo build --release --locked --manifest-path "$Root\Cargo.toml" -p vork-storage-node -p vork-cloudfiles -p vork-extract
+# The window is a workspace of its own (clients/window).
+Invoke-Native cargo build --release --locked --manifest-path "$Root\clients\window\Cargo.toml"
 
 Step "files"
 if (Test-Path $Stage) { Remove-Item $Stage -Recurse -Force }
 New-Item -ItemType Directory -Force $Stage | Out-Null
-foreach ($f in "vorkd", "vork-storage", "vork-storage-run", "vork-web", "vork-cloudfiles", "vork-extractd") { Copy-Item "$Built\$f.exe" $Stage }
+foreach ($f in "vorkd", "vork-storage", "vork-storage-run", "vork-storage-window", "vork-cloudfiles", "vork-extractd") { Copy-Item "$Built\$f.exe" $Stage }
 Copy-Item "$Root\LICENSE" "$Stage\LICENSE.txt"
 Get-ChildItem $Stage | ForEach-Object { "   {0,-28} {1,8:N0} KB" -f $_.Name, ($_.Length / 1KB) }
 

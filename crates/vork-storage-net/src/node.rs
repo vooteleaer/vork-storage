@@ -137,7 +137,13 @@ impl Net {
     pub async fn connect(endpoint: &str, mut waiting: impl FnMut(&str)) -> (Net, mpsc::UnboundedReceiver<NetEvent>) {
         let (client, events) = loop {
             match Client::connect(endpoint).await {
-                Ok(c) => break c,
+                Ok(c) => {
+                    // Storage had pages in the node's dashboard until it got a
+                    // window of its own (vØrk ADR-0033); the node keeps what an
+                    // app said, so say none: the old menu entry goes.
+                    let _ = c.0.pages("storage", "Storage", Vec::new());
+                    break c;
+                }
                 Err(e) => {
                     waiting(&format!("no vØrk node at {endpoint} ({e})"));
                     tokio::time::sleep(Duration::from_secs(2)).await;

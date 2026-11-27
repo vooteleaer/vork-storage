@@ -1,5 +1,5 @@
-# Builds vØrk storage for Android (a debug APK): the core's JNI library,
-# vorkd and vork-web for each ABI with the NDK, into app/'s jniLibs, then
+# Builds vØrk storage for Android (a debug APK): the core's JNI library
+# and vorkd for each ABI with the NDK, into app/'s jniLibs, then
 # Gradle. It runs on the vØrk app's node (org.vork.net, from vØrk's own
 # repository), which must be installed beside it.
 #
@@ -41,17 +41,16 @@ foreach ($abi in $Abis) {
     Set-Item "env:AR_$under" "$Bin\llvm-ar.exe"
     Write-Host "== $abi ($triple)"
     Invoke-Cargo build --release --target $triple --manifest-path "$Here\jni\Cargo.toml"
-    Invoke-Cargo build --release --target $triple --manifest-path "$Root\Cargo.toml" -p vork-storage-node -p vork-web
+    Invoke-Cargo build --release --target $triple --manifest-path "$Root\Cargo.toml" -p vork-storage-node
     $out = "$Here\app\src\main\jniLibs\$abi"
     New-Item -ItemType Directory -Force $out | Out-Null
     $built = "$env:CARGO_TARGET_DIR\$triple\release"
     Copy-Item "$built\libvork_desktop.so" "$out\libvork_desktop.so"
     # A program, named as a library so Android extracts it where it may run.
     Copy-Item "$built\vorkd" "$out\libvorkd.so"
-    Copy-Item "$built\vork-web" "$out\libvork_web.so"
-    # The node is the vØrk app's (in older builds: gone).
-    Remove-Item "$out\libvork.so", "$out\libprnsd.so" -ErrorAction SilentlyContinue
-    & "$Bin\llvm-strip.exe" "$out\libvorkd.so" "$out\libvork_web.so" "$out\libvork_desktop.so"
+    # The node is the vØrk app's; the dashboard pages (vork-web) are gone too.
+    Remove-Item "$out\libvork.so", "$out\libprnsd.so", "$out\libvork_web.so" -ErrorAction SilentlyContinue
+    & "$Bin\llvm-strip.exe" "$out\libvorkd.so" "$out\libvork_desktop.so"
 }
 
 Write-Host "== APK"

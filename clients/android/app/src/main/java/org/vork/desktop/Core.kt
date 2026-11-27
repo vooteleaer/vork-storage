@@ -113,8 +113,6 @@ object Core {
         val logs: File = File(context.filesDir, "logs")
         private val native = File(context.applicationInfo.nativeLibraryDir)
         val vorkd: File = File(native, "libvorkd.so")
-        /** Its pages in the vØrk dashboard. */
-        val web: File = File(native, "libvork_web.so")
     }
 
     @Volatile private var ready = false

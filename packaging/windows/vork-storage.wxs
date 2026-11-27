@@ -1,9 +1,10 @@
 <!--
   vØrk storage for Windows as one MSI, apart from vØrk the network (which it
   needs): for the user installing it, no administrator. It holds vorkd, its
-  pages in the vØrk dashboard (vork-web), the libraries in Explorer
-  (vork-cloudfiles), the vork-storage command, and vork-storage-run, which
-  keeps them running from login. Built by build-storage-msi.ps1 with WiX 5.
+  window (vork-storage-window, in the Start menu and the tray from login),
+  the libraries in Explorer (vork-cloudfiles), the vork-storage command, and
+  vork-storage-run, which keeps them running from login. Built by
+  build-storage-msi.ps1 with WiX 5.
 
   Install:    double-click, or  msiexec /i vork-storage-<version>.msi /qn
   Uninstall:  Apps & features, or  msiexec /x vork-storage-<version>.msi
@@ -20,9 +21,9 @@
                   DowngradeErrorMessage="A newer vØrk storage is already installed." />
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
 
-    <Icon Id="vork_storage.ico" SourceFile="$(sys.SOURCEFILEDIR)vork.ico" />
+    <Icon Id="vork_storage.ico" SourceFile="$(sys.SOURCEFILEDIR)vork-storage.ico" />
     <Property Id="ARPPRODUCTICON" Value="vork_storage.ico" />
-    <Property Id="ARPURLINFOABOUT" Value="https://github.com/vooteleaer/vork" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/vooteleaer/vork-storage" />
     <Property Id="ARPNOREPAIR" Value="1" />
     <Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable" />
 
@@ -37,7 +38,7 @@
         <Directory Id="INSTALLFOLDER" Name="vork-storage">
           <Component Id="Programs" Guid="{4E8B1F3A-27C6-4D95-A0B8-6C3D9E2F7A14}" Bitness="always64">
             <File Id="vorkd.exe" Source="$(Files)\vorkd.exe" />
-            <File Id="vork_web.exe" Source="$(Files)\vork-web.exe" />
+            <File Id="vork_storage_window.exe" Source="$(Files)\vork-storage-window.exe" />
             <File Id="vork_cloudfiles.exe" Source="$(Files)\vork-cloudfiles.exe" />
             <File Id="vork_extractd.exe" Source="$(Files)\vork-extractd.exe" />
             <File Id="vork_storage.exe" Source="$(Files)\vork-storage.exe" />
@@ -48,6 +49,9 @@
             <!-- Running from login. -->
             <RegistryValue Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Run" Name="vork-storage" Type="string"
                            Value="&quot;[INSTALLFOLDER]vork-storage-run.exe&quot;" />
+            <!-- Its window, in the tray from login. -->
+            <RegistryValue Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Run" Name="vork-storage-window" Type="string"
+                           Value="&quot;[INSTALLFOLDER]vork-storage-window.exe&quot; --hidden" />
             <!-- Unversioned programs: this package's always replace what's there. -->
             <RemoveFile Id="OldPrograms" Name="*.exe" On="install" />
             <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
@@ -58,21 +62,32 @@
       </Directory>
     </StandardDirectory>
 
+    <!-- Its window in the Start menu. -->
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Component Id="StartMenu" Guid="{B7D2A9C4-61E3-4F08-9A5B-2C8E1F7D3A90}">
+        <Shortcut Id="StorageShortcut" Name="vØrk storage" Description="Your libraries, on your own devices"
+                  Target="[INSTALLFOLDER]vork-storage-window.exe" WorkingDirectory="INSTALLFOLDER" Icon="vork_storage.ico" />
+        <RegistryValue Root="HKCU" Key="Software\vork-storage" Name="shortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+
     <Feature Id="Main" Title="vØrk storage">
       <ComponentRef Id="Programs" />
+      <ComponentRef Id="StartMenu" />
     </Feature>
 
     <!-- Before files are replaced or removed: storage stopped (vorkd closes
          its store cleanly), then anything left of it ended. -->
     <SetProperty Id="StopStorage" Value="&quot;[INSTALLFOLDER]vork-storage-run.exe&quot; --stop" Before="StopStorage" Sequence="execute" />
     <CustomAction Id="StopStorage" BinaryRef="Wix4UtilCA_X64" DllEntry="WixQuietExec" Execute="deferred" Impersonate="yes" Return="ignore" />
-    <SetProperty Id="EndStorage" Value="&quot;[System64Folder]taskkill.exe&quot; /F /IM vork-storage-run.exe /IM vorkd.exe /IM vork-web.exe /IM vork-cloudfiles.exe /IM vork-extractd.exe" Before="EndStorage" Sequence="execute" />
+    <SetProperty Id="EndStorage" Value="&quot;[System64Folder]taskkill.exe&quot; /F /IM vork-storage-run.exe /IM vorkd.exe /IM vork-web.exe /IM vork-storage-window.exe /IM vork-cloudfiles.exe /IM vork-extractd.exe" Before="EndStorage" Sequence="execute" />
     <CustomAction Id="EndStorage" BinaryRef="Wix4UtilCA_X64" DllEntry="WixQuietExec" Execute="deferred" Impersonate="yes" Return="ignore" />
     <!-- Removed: the libraries leave Explorer (their data stays). -->
     <SetProperty Id="Unregister" Value="&quot;[INSTALLFOLDER]vork-cloudfiles.exe&quot; --unregister --all" Before="Unregister" Sequence="execute" />
     <CustomAction Id="Unregister" BinaryRef="Wix4UtilCA_X64" DllEntry="WixQuietExec" Execute="deferred" Impersonate="yes" Return="ignore" />
     <!-- Installed: running at once, not only from the next login. -->
     <CustomAction Id="StartStorage" FileRef="vork_storage_run.exe" ExeCommand="" Execute="immediate" Return="asyncNoWait" />
+    <CustomAction Id="StartWindow" FileRef="vork_storage_window.exe" ExeCommand="" Execute="immediate" Return="asyncNoWait" />
     <InstallExecuteSequence>
       <!-- After RemoveExistingProducts, which must come first (an older
            version's removal runs these itself): an upgrade, a repair, a
@@ -81,6 +96,8 @@
       <Custom Action="EndStorage" After="StopStorage" />
       <Custom Action="Unregister" After="EndStorage" Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
       <Custom Action="StartStorage" After="InstallFinalize" Condition="NOT REMOVE~=&quot;ALL&quot;" />
+      <!-- Its window opened, unless installed quietly. -->
+      <Custom Action="StartWindow" After="StartStorage" Condition="NOT REMOVE~=&quot;ALL&quot; AND UILevel &gt;= 4" />
     </InstallExecuteSequence>
 
     <UI>

@@ -1,5 +1,6 @@
 /target
 /clients/android/jni/target
+/clients/window/target
 __pycache__/
 
 # Local context for Claude (machine-specific)
