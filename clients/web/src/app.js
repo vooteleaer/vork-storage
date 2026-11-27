@@ -40,8 +40,12 @@ function toast(text) {
   toast.timer = setTimeout(() => (t.style.display = "none"), 4000);
 }
 
+// Calls are relative to the page: it may be served under a path of its own
+// (Home Assistant's ingress, /api/hassio_ingress/<token>/).
+const here = (path) => path.replace(/^\//, "");
+
 async function get(path) {
-  const r = await fetch(path, { credentials: "same-origin" });
+  const r = await fetch(here(path), { credentials: "same-origin" });
   if (r.status === 401) { location.reload(); throw new Error("not paired"); }
   return r.json();
 }
@@ -51,7 +55,7 @@ async function get(path) {
 async function post(path, body) {
   const text = JSON.stringify(body || {});
   if (window.VORK_WINDOW) path += (path.includes("?") ? "&" : "?") + "c=" + encodeURIComponent(text);
-  const r = await fetch(path, {
+  const r = await fetch(here(path), {
     method: "POST",
     credentials: "same-origin",
     headers: { "Content-Type": "application/json", "X-Vork": "1" },

@@ -18,6 +18,9 @@
 //! - It's opened by an IP address or `localhost`; a name (`truenas.local`)
 //!   only if given with `--host` (`VORK_WEB_HOSTS`): another site's page
 //!   can't reach it through a name it points at this machine (DNS rebinding).
+//!   `--host '*'` takes any name: for a proxy in front that passes the
+//!   browser's Host on (Home Assistant's ingress), with `--allow` the proxy
+//!   alone.
 //!
 //! Changes are POSTs with an `X-Vork: 1` header.
 
@@ -173,7 +176,9 @@ fn host_ok(req: &Request, names: &[String]) -> bool {
         host
     };
     let bare = bare.to_ascii_lowercase();
-    bare.parse::<IpAddr>().is_ok() || bare == "localhost" || names.iter().any(|n| n.eq_ignore_ascii_case(&bare))
+    // `*`: any name, for a proxy in front that passes the browser's Host on
+    // (Home Assistant's ingress); then only the proxy may be allowed in.
+    bare.parse::<IpAddr>().is_ok() || bare == "localhost" || names.iter().any(|n| n == "*" || n.eq_ignore_ascii_case(&bare))
 }
 
 fn cookie(req: &Request, name: &str) -> Option<String> {
