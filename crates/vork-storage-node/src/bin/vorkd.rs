@@ -2407,10 +2407,24 @@ async fn serve(store: Arc<SlabStore>, identity: node::IdentitySecret, endpoint: 
             .name(format!("serve {i}"))
             .stack_size(16 << 20)
             .spawn(move || {
+                // Named while it runs: it holds the store (through `s`), which
+                // a stopping daemon closes only once it's let go.
+                let _marker = busy("serving requests");
                 let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
                 loop {
-                    let Ok(req) = rx.lock().unwrap().recv() else { return };
-                    rt.block_on(async {
+                    // Ends once the daemon stops, not only when the requests do.
+                    if stopping() {
+                        return;
+                    }
+                    let next = rx.lock().unwrap().recv_timeout(Duration::from_millis(500));
+                    let req = match next {
+                        Ok(req) => req,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                    };
+                    // A request's answer waits at most this long (the node gone, it never comes).
+                    // (Made inside the runtime: a timer needs one.)
+                    rt.block_on(async { tokio::time::timeout(Duration::from_secs(120), async {
                         let (n, s) = (&n, &s);
                         let served = dispatch::<_, Get>(n, s, &req).await
                             || dispatch::<_, Have>(n, s, &req).await
@@ -2426,7 +2440,8 @@ async fn serve(store: Arc<SlabStore>, identity: node::IdentitySecret, endpoint: 
                         if !served {
                             n.respond(req.token, vork_api::STATUS_NO_PATH, Vec::new());
                         }
-                    });
+                    }).await })
+                    .unwrap_or_else(|_| eprintln!("a request took over 2 min: left unanswered"));
                 }
             })
             .expect("serve thread");
@@ -2435,9 +2450,24 @@ async fn serve(store: Arc<SlabStore>, identity: node::IdentitySecret, endpoint: 
         .name("network events".into())
         .stack_size(16 << 20)
         .spawn(move || {
+            let _marker = busy("network events");
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
             rt.block_on(async move {
-                while let Some(ev) = net_events.recv().await {
+                // Ends once the daemon stops (it holds the daemon, so the store).
+                let mut check = tokio::time::interval(Duration::from_millis(500));
+                loop {
+                    let ev = tokio::select! {
+                        ev = net_events.recv() => match ev {
+                            Some(ev) => ev,
+                            None => break,
+                        },
+                        _ = check.tick() => {
+                            if stopping() {
+                                break;
+                            }
+                            continue;
+                        }
+                    };
                     match ev {
                         NetEvent::Heard { dest, known } => {
                             let (destination, hops, app_data) = (dest, known.hops, &known.app_data[..]);
@@ -7692,7 +7722,7 @@ async fn lease_puller(d: Arc<Daemon>, shared: Arc<Shared>) {
 }
 
 async fn pull_pass(d: &Daemon) -> Result<(), String> {
-    for (held, missing) in d.store.lease_wants().map_err(|e| e.to_string())? {
+    for (held, missing) in d.store.lease_wants(stopping).map_err(|e| e.to_string())? {
         // A point to be cancelled at, lease by lease (as the seeker's).
         tokio::task::yield_now().await;
         if stopping() {

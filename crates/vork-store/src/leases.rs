@@ -260,25 +260,50 @@ impl SlabStore {
     }
 
     /// Held leases with chunks still missing, and those chunks (CID, token).
-    pub fn lease_wants(&self) -> Result<Vec<(HeldLease, BlindWants)>, StoreError> {
-        let ids: Vec<LeaseId> = {
-            let r = self.db.begin_read()?;
-            let t = r.open_table(LEASES)?;
-            t.iter()?.map(|e| e.map(|(k, _)| k.value().try_into().unwrap())).collect::<Result<_, _>>()?
-        };
+    ///
+    /// One read of the leases and the index for all of them (a node holding
+    /// millions of chunks for others reads each once), asking `stop` between
+    /// leases and every few thousand chunks: when it says so, what was found
+    /// so far is returned, so a stopping daemon isn't held up by the scan.
+    /// A chunk here already but not marked as served is marked afterwards,
+    /// as `held_lease` does.
+    pub fn lease_wants(&self, stop: impl Fn() -> bool) -> Result<Vec<(HeldLease, BlindWants)>, StoreError> {
         let mut out = Vec::new();
-        for id in ids {
-            if let Some(h) = self.held_lease(&id)? {
+        let mut serve_now: Vec<(Cid, u8)> = Vec::new();
+        {
+            let r = self.db.begin_read()?;
+            let leases = r.open_table(LEASES)?;
+            let index = r.open_table(INDEX)?;
+            let mut seen = 0usize;
+            'leases: for e in leases.iter()? {
+                if stop() {
+                    break;
+                }
+                let (_, v) = e?;
+                let (expires, sources, lease) = parse_held(v.value());
+                let mut held = 0;
                 let mut missing = Vec::new();
-                for (cid, token) in &h.lease.entries {
-                    if !self.tier(cid)?.is_some_and(|f| f & tier::SERVING != 0) {
-                        missing.push((*cid, *token));
+                for (cid, token) in &lease.entries {
+                    seen += 1;
+                    if seen % 4096 == 0 && stop() {
+                        break 'leases;
+                    }
+                    match index.get(cid.as_bytes().as_slice())?.map(|g| g.value().3) {
+                        Some(f) if f & tier::SERVING != 0 => held += 1,
+                        Some(f) => {
+                            serve_now.push((*cid, f | tier::SERVING));
+                            held += 1;
+                        }
+                        None => missing.push((*cid, *token)),
                     }
                 }
                 if !missing.is_empty() {
-                    out.push((h, missing));
+                    out.push((HeldLease { lease, expires, sources, held }, missing));
                 }
             }
+        }
+        for (cid, flags) in serve_now {
+            self.set_tier(&cid, flags)?;
         }
         Ok(out)
     }

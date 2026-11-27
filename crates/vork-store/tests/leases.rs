@@ -36,7 +36,7 @@ fn holder_accepts_pulls_serves_and_expires() {
     let (_, other) = lease(1, &chunks[..1], 1000);
     assert_eq!(st.accept_lease(&other, &[], u64::MAX).unwrap(), Accept::Conflict, "same id, other content");
 
-    let wants = st.lease_wants().unwrap();
+    let wants = st.lease_wants(|| false).unwrap();
     assert_eq!(wants.len(), 1);
     assert_eq!(wants[0].1.len(), 3);
     assert_eq!(wants[0].0.sources, vec![[7; 16]]);
@@ -62,7 +62,7 @@ fn holder_accepts_pulls_serves_and_expires() {
     assert!(st.fetch(&chunks[0].cid).unwrap().is_none(), "leased-only chunk removed");
     assert_eq!(st.serving_token(&chunks[0].cid).unwrap(), None, "no longer served");
     assert_eq!(st.usage().unwrap().leased, 0);
-    assert!(st.lease_wants().unwrap().is_empty());
+    assert!(st.lease_wants(|| false).unwrap().is_empty());
 }
 
 #[test]
