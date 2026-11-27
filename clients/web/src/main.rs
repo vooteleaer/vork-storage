@@ -2,7 +2,7 @@
 //! without a screen. One page and a JSON API over the same `core::api`
 //! calls the Android and Haiku front ends make.
 //!
-//!     vork-web [--listen ADDR:PORT] [--allow CIDR,…] [--host NAME,…] [--pairing] [--store DIR]
+//!     vork-web [--listen ADDR:PORT] [--allow CIDR,…] [--host NAME,…] [--pairing] [--framed] [--store DIR]
 //!     vork-web --pair-link            (prints the pairing link again)
 //!
 //! On a desktop, vØrk storage's own window (`vork-storage-window`) shows the
@@ -21,12 +21,16 @@
 //!   `--host '*'` takes any name: for a proxy in front that passes the
 //!   browser's Host on (Home Assistant's ingress), with `--allow` the proxy
 //!   alone.
+//! - The page refuses to be shown inside another page, unless given
+//!   `--framed` (`VORK_WEB_FRAMED=1`): then a page of the same origin may
+//!   frame it, as Home Assistant's ingress does.
 //!
 //! Changes are POSTs with an `X-Vork: 1` header.
 
 use std::io::Read;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use vork_web::{api_call, PAGE, SCRIPT};
@@ -37,6 +41,8 @@ use tiny_http::{Header, Method, Request, Response, Server};
 const COOKIE: &str = "vork_web";
 /// A request body at most (settings, a report's text).
 const BODY_MAX: u64 = 256 << 10;
+/// `--framed`: a page of the same origin may show this one in a frame.
+static FRAMED: AtomicBool = AtomicBool::new(false);
 
 /// An allowed network: an address and its prefix length.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -193,16 +199,19 @@ fn header(name: &str, value: &str) -> Header {
     Header::from_bytes(name.as_bytes(), value.as_bytes()).expect("ASCII header")
 }
 
-/// Headers every answer gets: not cached, not framed, nothing from elsewhere.
+/// Headers every answer gets: not cached, not framed (or only by its own
+/// origin with `--framed`), nothing from elsewhere.
 fn guarded<R: Read>(r: Response<R>) -> Response<R> {
+    let framed = FRAMED.load(Ordering::Relaxed);
+    let csp = format!(
+        "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; form-action 'none'; frame-ancestors {}; base-uri 'none'",
+        if framed { "'self'" } else { "'none'" }
+    );
     r.with_header(header("Cache-Control", "no-store"))
-        .with_header(header("X-Frame-Options", "DENY"))
+        .with_header(header("X-Frame-Options", if framed { "SAMEORIGIN" } else { "DENY" }))
         .with_header(header("X-Content-Type-Options", "nosniff"))
         .with_header(header("Referrer-Policy", "no-referrer"))
-        .with_header(header(
-            "Content-Security-Policy",
-            "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'",
-        ))
+        .with_header(header("Content-Security-Policy", &csp))
 }
 
 fn json_answer(v: &Value, status: u16) -> Response<std::io::Cursor<Vec<u8>>> {
@@ -283,6 +292,8 @@ fn main() {
     let mut print_link = false;
     let mut pairing = std::env::var("VORK_WEB_PAIRING").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("yes") || v.eq_ignore_ascii_case("true"));
     let mut hosts: Vec<String> = std::env::var("VORK_WEB_HOSTS").unwrap_or_default().split(',').map(|h| h.trim().to_string()).filter(|h| !h.is_empty()).collect();
+    let truthy = |v: String| v == "1" || v.eq_ignore_ascii_case("yes") || v.eq_ignore_ascii_case("true");
+    let mut framed = std::env::var("VORK_WEB_FRAMED").is_ok_and(truthy);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -291,9 +302,10 @@ fn main() {
             "--store" => std::env::set_var("VORK_STORE", args.next().expect("--store DIR")),
             "--pair-link" => print_link = true,
             "--pairing" => pairing = true,
+            "--framed" => framed = true,
             "--host" => hosts.extend(args.next().expect("--host NAME,…").split(',').map(|h| h.trim().to_string()).filter(|h| !h.is_empty())),
             "-h" | "--help" => {
-                println!("vork-web [--listen ADDR:PORT] [--allow CIDR,…] [--host NAME,…] [--pairing] [--store DIR] | --pair-link");
+                println!("vork-web [--listen ADDR:PORT] [--allow CIDR,…] [--host NAME,…] [--pairing] [--framed] [--store DIR] | --pair-link");
                 return;
             }
             other => {
@@ -302,6 +314,7 @@ fn main() {
             }
         }
     }
+    FRAMED.store(framed, Ordering::Relaxed);
     let allow = parse_allow(&allow).unwrap_or_else(|e| {
         eprintln!("vork-web: --allow: {e}");
         std::process::exit(2);
