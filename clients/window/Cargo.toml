@@ -1,7 +1,7 @@
 [package]
 name = "vork-storage-window"
 description = "vØrk storage's own window: its page (vork-web's) in the system web view, with a tray icon"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 license = "MIT"
 publish = false

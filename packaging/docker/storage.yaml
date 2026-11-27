@@ -36,9 +36,9 @@ services:
     image: alpine:3.20
     restart: "no"
     environment:
-      VORK_RELEASE: v0.5.0
+      VORK_RELEASE: v0.6.0
       VORK_FILE: vork-storage-linux-x86_64.tar.gz
-      VORK_SHA256: 35615e06a21a609f43469f3f22122acbcb071550e2713aab61086eece3c63143
+      VORK_SHA256: 58085c208e4ac587ffcf4be82630699cf5ceb1571cb14160f7e44852572775b5
     volumes:
       - /mnt/tank/apps/vork-storage:/data
     command:
@@ -48,7 +48,7 @@ services:
         set -e
         mkdir -p /data/bin /data/store
         if [ "$$(cat /data/bin/.sha256 2>/dev/null)" != "$$VORK_SHA256" ]; then
-          wget -qO /tmp/s.tgz "https://github.com/vooteleaer/vork/releases/download/$$VORK_RELEASE/$$VORK_FILE"
+          wget -qO /tmp/s.tgz "https://github.com/vooteleaer/vork-storage/releases/download/$$VORK_RELEASE/$$VORK_FILE"
           echo "$$VORK_SHA256  /tmp/s.tgz" | sha256sum -c -s || { echo "the download's SHA-256 doesn't match"; exit 1; }
           tar xzf /tmp/s.tgz -C /data/bin
           echo "$$VORK_SHA256" > /data/bin/.sha256
