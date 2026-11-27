@@ -6,11 +6,11 @@ You'll need two devices that run vØrk. The storage installer is for Windows tod
 
 ## 1. The network
 
-vØrk storage runs on vØrk: it uses the machine's vØrk node and needs it installed first. Install vØrk on both devices and link them, as in [installing vØrk](../install.md). Linked devices reach each other wherever they are; storage finds its other devices through the node.
+vØrk storage runs on vØrk: it uses the machine's vØrk node and needs it installed first. Install vØrk on both devices and link them, as in [installing vØrk](https://github.com/vooteleaer/vork/blob/main/docs/install.md). Linked devices reach each other wherever they are; storage finds its other devices through the node.
 
 ## 2. Install vØrk storage
 
-- **Windows 10/11:** run `vork-storage-<version>.msi` from the [releases page](https://github.com/vooteleaer/vork/releases). It installs for you only (no administrator) and starts storage at once and at every login. See [installing vØrk storage](../install.md#installing-vørk-storage).
+- **Windows 10/11:** run `vork-storage-<version>.msi` from the [releases page](https://github.com/vooteleaer/vork/releases). It installs for you only (no administrator) and starts storage at once and at every login. See [installing vØrk storage](https://github.com/vooteleaer/vork/blob/main/docs/install.md#installing-vørk-storage).
 - **Linux, Haiku:** build it from source and start it: [command line](10-command-line.md#installing).
 
 Open the vØrk dashboard. A **Storage** section appears in its menu once storage runs: **Libraries**, **Announces**, **Status** and **Reports**, and its settings under the dashboard's **Settings**. **Status** should show this device.

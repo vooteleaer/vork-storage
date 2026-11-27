@@ -32,7 +32,7 @@
 - A Rust implementation of RNS. `prnsd` is a drop-in `rnsd` replacement with interop benchmarks against stock RNS.
 - Its core is `no_std` and runs from microcontrollers to servers and WASM. It has FFI bindings for many languages.
 - `IdentitySigner` exposes operations, not secrets, which suits hardware keys.
-- **Use for us:** it was our transport layer ([ADR-0003](adr/0003-rust-and-prns.md)) until storage moved to vØrk ([vØrk ADR-0022](../adr/0022-storage-leaves-reticulum.md)); no Reticulum code is in the build now.
+- **Use for us:** it was our transport layer ([ADR-0003](adr/0003-rust-and-prns.md)) until storage moved to vØrk ([vØrk ADR-0022](https://github.com/vooteleaer/vork/blob/main/docs/adr/0022-storage-leaves-reticulum.md)); no Reticulum code is in the build now.
 
 ## Others
 - **Tahoe-LAFS**: capabilities (read-cap = CID + key), very well thought through.

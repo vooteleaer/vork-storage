@@ -4,9 +4,9 @@ Everything the dashboard's storage pages do goes through `vorkd`'s local API ([n
 
 ## Installing
 
-vØrk storage runs on Linux, Windows, Android and Haiku, on the machine's vØrk node: [install vØrk](../install.md) first. The daemon, `vorkd`, attaches to the node through its local API (`/var/lib/vork/api.sock` for the system node, else `~/.local/state/vork/api.sock`; a named pipe on Windows; `VORK_API` names another), and reconnects by itself when the node restarts.
+vØrk storage runs on Linux, Windows, Android and Haiku, on the machine's vØrk node: [install vØrk](https://github.com/vooteleaer/vork/blob/main/docs/install.md) first. The daemon, `vorkd`, attaches to the node through its local API (`/var/lib/vork/api.sock` for the system node, else `~/.local/state/vork/api.sock`; a named pipe on Windows; `VORK_API` names another), and reconnects by itself when the node restarts.
 
-**Windows 10 and 11:** run `vork-storage-<version>.msi` (see [installing vØrk storage](../install.md#installing-vørk-storage)). It installs for the current user, no administrator needed: the programs in `%LOCALAPPDATA%\Programs\vork-storage`, on the PATH, and `vork-storage-run` started at login, which keeps `vorkd`, its dashboard pages (`vork-web --dashboard`) and the Explorer folders (`vork-cloudfiles --all`) running. Uninstall from Apps & features; your store stays.
+**Windows 10 and 11:** run `vork-storage-<version>.msi` (see [installing vØrk storage](https://github.com/vooteleaer/vork/blob/main/docs/install.md#installing-vørk-storage)). It installs for the current user, no administrator needed: the programs in `%LOCALAPPDATA%\Programs\vork-storage`, on the PATH, and `vork-storage-run` started at login, which keeps `vorkd`, its dashboard pages (`vork-web --dashboard`) and the Explorer folders (`vork-cloudfiles --all`) running. Uninstall from Apps & features; your store stays.
 
 **Linux (`.deb`), Docker, Haiku, Android:** installers are coming. Until then, from source.
 
@@ -69,7 +69,7 @@ As websites, one origin per library, read-only: run `vork-gateway`, then open <h
 
 ## The dashboard pages
 
-`vork-web --dashboard` adds storage's pages (Libraries, Announces, Status, Settings, Reports) to the machine's vØrk dashboard over the node's local API (`VORK_API`, else the system node's), and comes back when the node restarts. It serves nothing itself: the dashboard decides who sees them, its owner ([ADR-0032](../adr/0032-application-pages.md)). `vork-storage-run` starts it.
+`vork-web --dashboard` adds storage's pages (Libraries, Announces, Status, Settings, Reports) to the machine's vØrk dashboard over the node's local API (`VORK_API`, else the system node's), and comes back when the node restarts. It serves nothing itself: the dashboard decides who sees them, its owner ([ADR-0032](https://github.com/vooteleaer/vork/blob/main/docs/adr/0032-application-pages.md)). `vork-storage-run` starts it.
 
 Without a vØrk dashboard to join, `vork-web` serves the same pages itself ([ADR-0037](adr/0037-web-ui.md)): `--listen ADDR:PORT` (default `127.0.0.1:8741`), `--allow CIDR,…` (default loopback only), `--host NAME,…` for names it may be opened by, and `--pairing` to let a browser in only by a pairing link from its log (`vork-web --pair-link` prints it again).
 

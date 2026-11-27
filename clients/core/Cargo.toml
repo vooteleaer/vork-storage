@@ -16,6 +16,6 @@ tokio = { version = "1", features = ["rt"] }
 # vork status --json
 serde_json = "1"
 # The vØrk node: its control endpoint
-vork-api = { path = "../../crates/vork-api" }
+vork-api = { workspace = true }
 # The disk the store is on: the defaults the settings show
 fs4 = "0.13"

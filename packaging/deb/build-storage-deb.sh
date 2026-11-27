@@ -4,7 +4,7 @@
 # vork package) and runs for each user from login (a systemd user service).
 #
 #     packaging/deb/build-storage-deb.sh [OUT]          # on Linux, in the repository
-#     packaging/deb/build-in-docker.sh --storage        # both architectures, in Ubuntu 22.04
+#     packaging/deb/build-in-docker.sh                  # both architectures, in Ubuntu 22.04
 #
 # Holds vorkd, vork-web (its pages in the vØrk dashboard), vork-mount (the
 # libraries as folders in ~/vork, FUSE), the vork-storage command and

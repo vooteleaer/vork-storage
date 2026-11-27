@@ -1,6 +1,6 @@
 # Recon: fetching many small chunks over RNS (phase 0)
 
-How should vØrk storage request chunks: one per request, or batched (`/get [cid1…cidN]`)? Measured with [`recon/chunk_bench.py`](../../../scripts/storage/chunk_bench.py), a throwaway benchmark using the Python RNS API (Link + request handler; responses larger than the link MDU travel as Resources). Every chunk is verified byte for byte.
+How should vØrk storage request chunks: one per request, or batched (`/get [cid1…cidN]`)? Measured with [`recon/chunk_bench.py`](../../scripts/storage/chunk_bench.py), a throwaway benchmark using the Python RNS API (Link + request handler; responses larger than the link MDU travel as Resources). Every chunk is verified byte for byte.
 
 Both ends are Python RNS clients attached to `prnsd` 0.3.7 shared instances, so the path is Python → Prns → … → Prns → Python.
 

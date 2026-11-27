@@ -14,7 +14,6 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "vork"
+rootProject.name = "vork-storage"
+// vØrk storage: runs on the vØrk app's node (org.vork.net, from vØrk's repository).
 include(":app")
-// The network app: the vØrk node, the interface for apps, the devices (no storage).
-include(":net")

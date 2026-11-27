@@ -10,7 +10,7 @@ publish = false
 getrandom = "0.3"
 hex = "0.4"
 sha2 = "0.10"
-vork-api = { path = "../vork-api" }
+vork-api = { workspace = true }
 vork-core = { path = "../vork-core" }
 tokio = { version = "1", features = ["full"] }
 

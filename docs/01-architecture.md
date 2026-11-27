@@ -99,11 +99,11 @@ Files, folders, albums, packages, versions and branches are all combinations of 
 
 ## Client / OS
 
-- **Native API:** `vorkd` (cache, database, crypto) is the machine's storage daemon; it reaches other nodes through the machine's vØrk node ([local API](../06-local-api.md)). Applications use `libvork` over a local endpoint (a Unix socket; a named pipe on Windows) and work with records, attributes, queries and history directly, with no paths. Each app gets a narrowed capability. Local and remote use the same messages. See [ADR-0004](adr/0004-native-record-api.md) and the [API draft](07-api.md).
+- **Native API:** `vorkd` (cache, database, crypto) is the machine's storage daemon; it reaches other nodes through the machine's vØrk node ([local API](https://github.com/vooteleaer/vork/blob/main/docs/06-local-api.md)). Applications use `libvork` over a local endpoint (a Unix socket; a named pipe on Windows) and work with records, attributes, queries and history directly, with no paths. Each app gets a narrowed capability. Local and remote use the same messages. See [ADR-0004](adr/0004-native-record-api.md) and the [API draft](07-api.md).
 - **OS integration:** the file tree is one client of the native API, exposed through thin frontends. Linux (libfuse) is the primary target, Windows uses the Cloud Files API, and Haiku (userlandfs, native attributes and queries) is started. See [ADR-0002](adr/0002-os-integration.md).
 - **Clients of the local API today:**
   - the `vork-storage` CLI;
-  - `vork-web --dashboard`, storage's pages in the vØrk dashboard ([ADR-0032](../adr/0032-application-pages.md));
+  - `vork-web --dashboard`, storage's pages in the vØrk dashboard ([ADR-0032](https://github.com/vooteleaer/vork/blob/main/docs/adr/0032-application-pages.md));
   - `vork-mount`, the FUSE file tree: attributes as xattrs, `.query/` directories, reads on demand, writes through write sessions;
   - `vork-cloudfiles`, the same tree in Windows Explorer as a Cloud Files sync root: placeholders hydrated on demand, changes in the folder written back, "Always keep on this device" as keep tags;
   - `vork-gateway`: libraries as local read-only websites, one origin each;

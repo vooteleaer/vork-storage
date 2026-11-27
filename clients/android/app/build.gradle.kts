@@ -4,18 +4,20 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
-// The version (vork docs/storage/versioning.md): the workspace's, a release's when
+// The version (docs/storage/versioning.md): the workspace's, a release's when
 // this commit is tagged with it, else a build towards it; the commit count is
-// the versionCode, so each build installs over the one before.
-// clients/android/ in the vork repository.
+// the versionCode, so each build installs over the one before. 1000 is added:
+// storage was built in vØrk's repository until 2026-11-27, whose count (up
+// to 210) its installs already have.
+// clients/android/ in the vork-storage repository.
 val repo = rootProject.projectDir.parentFile.parentFile
 fun git(vararg args: String): String = try {
     ProcessBuilder(listOf("git", "-C", repo.path) + args).redirectErrorStream(true).start().inputStream.bufferedReader().readText().trim()
 } catch (e: Exception) {
     ""
 }
-// The release's version, as the vØrk app's: the vork crate's ([package]).
-val workspaceVersion = File(repo, "Cargo.toml").readLines().dropWhile { it.trim() != "[package]" }.first { it.startsWith("version = ") }.substringAfter('"').substringBefore('"')
+// The release's version: the workspace's ([workspace.package]).
+val workspaceVersion = File(repo, "Cargo.toml").readLines().dropWhile { it.trim() != "[workspace.package]" }.first { it.startsWith("version = ") }.substringAfter('"').substringBefore('"')
 val commits = git("rev-list", "--count", "HEAD").toIntOrNull() ?: 1
 val released = git("describe", "--exact-match", "--tags", "HEAD") == "v$workspaceVersion"
 
@@ -27,7 +29,7 @@ android {
         applicationId = "org.vork.storage"
         minSdk = 26
         targetSdk = 34
-        versionCode = commits
+        versionCode = 1000 + commits
         versionName = if (released) workspaceVersion else "$workspaceVersion-dev.$commits"
         // Only the ABIs build-apk.ps1 built (its jniLibs), so a device of
         // another one isn't offered an APK without the app's own libraries.

@@ -1,6 +1,6 @@
 # ADR-0037: A web UI for nodes without a screen
 
-- **Status:** proposed, 2026-11-13; built. Since 2026-11-23 `vork-web --dashboard` shows the same pages inside the vØrk dashboard instead ([vØrk ADR-0032](../../adr/0032-application-pages.md)), which is how the installers run it.
+- **Status:** proposed, 2026-11-13; built. Since 2026-11-23 `vork-web --dashboard` shows the same pages inside the vØrk dashboard instead ([vØrk ADR-0032](https://github.com/vooteleaer/vork/blob/main/docs/adr/0032-application-pages.md)), which is how the installers run it.
 - **Date:** 2026-11-13
 - **Irreversible:** no. A front end over the local API, like the GTK, Win32, Haiku and Android ones. No format, no crypto.
 
@@ -54,6 +54,6 @@ A node in a container (the NAS's TrueNAS app) or on a headless machine has no sc
 - Not yet: TLS, a "Web UI" portal entry in the TrueNAS app (how a custom app declares one is still to be found), packaging `vork-web` for Debian and Windows (the GTK and Win32 utilities cover those desktops).
 
 ## Addendum 2026-11-23: pages in the vØrk dashboard
-- Storage runs on vØrk, so the Reticulum page and the two-container setup are gone ([vØrk ADR-0022](../../adr/0022-storage-leaves-reticulum.md)).
-- `vork-web --dashboard` serves nothing itself: it adds its pages (Libraries, Announces, Status, Settings, Reports) to the machine's vØrk dashboard over the node's local API and answers them there ([vØrk ADR-0032](../../adr/0032-application-pages.md)). The dashboard decides who sees them (its owner, with its key), so the allowed networks and pairing above apply only to `vork-web` serving its own page.
+- Storage runs on vØrk, so the Reticulum page and the two-container setup are gone ([vØrk ADR-0022](https://github.com/vooteleaer/vork/blob/main/docs/adr/0022-storage-leaves-reticulum.md)).
+- `vork-web --dashboard` serves nothing itself: it adds its pages (Libraries, Announces, Status, Settings, Reports) to the machine's vØrk dashboard over the node's local API and answers them there ([vØrk ADR-0032](https://github.com/vooteleaer/vork/blob/main/docs/adr/0032-application-pages.md)). The dashboard decides who sees them (its owner, with its key), so the allowed networks and pairing above apply only to `vork-web` serving its own page.
 - The desktop utilities (GTK, Win32, Haiku) are no longer how storage is managed; they stay in `clients/` as experiments.

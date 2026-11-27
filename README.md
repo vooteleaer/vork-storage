@@ -3,7 +3,7 @@
 > *Your files, photos and contacts on your own devices, encrypted, kept in sync and backed up by them, with no company in the middle.*
 
 > [!IMPORTANT]
-> **Installers:** Windows has its own installer, `vork-storage-<version>.msi`, on vØrk's [releases page](https://github.com/vooteleaer/vork/releases). Installers for Linux (`.deb`), Docker, Haiku and Android are coming; until then storage is built from source there ([command line](10-command-line.md#installing)). vØrk storage runs on vØrk: install [vØrk](../install.md) first.
+> **Installers:** this repository's [releases](https://github.com/vooteleaer/vork-storage/releases) (from its first release; until then [vØrk 0.5.0's](https://github.com/vooteleaer/vork/releases/tag/v0.5.0) storage files, which work with vØrk 0.6.0). vØrk storage runs on vØrk: install [vØrk](https://github.com/vooteleaer/vork/blob/main/docs/install.md) first.
 
 > [!WARNING]
 > **Status: a working prototype, not for data you can't afford to lose yet.** The storage formats may still change, and the encryption is waiting for an independent review. Keep another copy of anything important.
@@ -14,7 +14,7 @@ Most people keep their photos and documents "in the cloud": on a company's serve
 
 vØrk storage keeps them on **your own devices** instead: your phone, your laptop, a computer at home, a small box at a relative's. Each device has what it needs, they keep each other up to date, and between them they keep **three copies** of everything by default, so losing one device doesn't lose anything. Everything is **encrypted before it leaves the device it was made on**: a device that only stores your data for you, yours or someone else's, sees nothing but noise.
 
-On your computer it looks like an ordinary folder (in Windows Explorer, on Linux, on Haiku). Files open as usual; the ones not on this device yet are fetched when you open them. You manage it from the vØrk dashboard, where vØrk storage adds its own pages ([ADR-0032](../adr/0032-application-pages.md)). Apps that work on the same data live in their own repositories, as demos: [vØrk Photos](https://github.com/vooteleaer/vork-photos), [vØrk Music](https://github.com/vooteleaer/vork-music), [vØrk Map](https://github.com/vooteleaer/vork-map), [vØrk Contacts](https://github.com/vooteleaer/vork-contacts) and [vØrk Calendar](https://github.com/vooteleaer/vork-calendar) (first written for retifs, vØrk storage's predecessor), and a [Music Assistant provider](../../clients/music-assistant) in this repository.
+On your computer it looks like an ordinary folder (in Windows Explorer, on Linux, on Haiku). Files open as usual; the ones not on this device yet are fetched when you open them. You manage it from the vØrk dashboard, where vØrk storage adds its own pages ([ADR-0032](https://github.com/vooteleaer/vork/blob/main/docs/adr/0032-application-pages.md)). Apps that work on the same data live in their own repositories, as demos: [vØrk Photos](https://github.com/vooteleaer/vork-photos), [vØrk Music](https://github.com/vooteleaer/vork-music), [vØrk Map](https://github.com/vooteleaer/vork-map), [vØrk Contacts](https://github.com/vooteleaer/vork-contacts) and [vØrk Calendar](https://github.com/vooteleaer/vork-calendar) (first written for retifs, vØrk storage's predecessor), and a [Music Assistant provider](clients/music-assistant) in this repository.
 
 ## Why not just Google Drive, Dropbox or iCloud?
 
@@ -28,12 +28,12 @@ On your computer it looks like an ordinary folder (in Windows Explorer, on Linux
 | **Sharing** | A link to their server, or an account with them | With a person: an invitation they open on their device, read-only or to add to it |
 | **Taking it back** | Ask the company to delete it | Delete a shared library on every member's device at once |
 
-vØrk storage runs on [vØrk](../../README.md), a network of equal nodes without any central infrastructure, where any node can relay for the others. Your devices find each other by their keys, not by addresses a provider hands out. (It began as retifs, on [Reticulum](https://reticulum.network), and moved to vØrk in 2026: [ADR-0015](../adr/0015-storage.md), [ADR-0022](../adr/0022-storage-leaves-reticulum.md). Libraries kept by retifs come over with `vork-import-retifs`.)
+vØrk storage runs on [vØrk](https://github.com/vooteleaer/vork/blob/main/README.md), a network of equal nodes without any central infrastructure, where any node can relay for the others. Your devices find each other by their keys, not by addresses a provider hands out. (It began as retifs, on [Reticulum](https://reticulum.network), and moved to vØrk in 2026: [ADR-0015](https://github.com/vooteleaer/vork/blob/main/docs/adr/0015-storage.md), [ADR-0022](https://github.com/vooteleaer/vork/blob/main/docs/adr/0022-storage-leaves-reticulum.md). Libraries kept by retifs come over with `vork-import-retifs`.)
 
 ### The honest trade-offs
 
 - **Your devices do the work.** Copies are kept by devices that are switched on now and then. A phone alone isn't enough; a home computer or a small always-on box makes it work well.
-- **You are your keys.** No company can reset your password. If every device holding your keys is lost at once, the data is lost with them, unless you made a [recovery kit](adr/0033-recovery.md) (24 words on paper).
+- **You are your keys.** No company can reset your password. If every device holding your keys is lost at once, the data is lost with them, unless you made a [recovery kit](docs/adr/0033-recovery.md) (24 words on paper).
 - **Deleting reaches devices, not memories.** Deleting a shared library removes it from every member's device, but not what someone already copied out of it.
 - **It's early.** See the warning above.
 
@@ -44,15 +44,15 @@ vØrk storage runs on [vØrk](../../README.md), a network of equal nodes without
 - **Encrypted pieces.** Content is cut into pieces and each piece is encrypted on its own. Any device may hold pieces for you, the nearest first; only a device with the library's key can put them back together and read them.
 - **Sync without a server.** Every change is a signed entry that every member's device merges, in any order, to the same result. Two people editing the same library offline are both kept.
 
-The details are in the [architecture](01-architecture.md).
+The details are in the [architecture](docs/01-architecture.md).
 
 ## Try it
 
-**[Getting started](getting-started.md)** walks you through two devices in about half an hour. In short: install vØrk on both and link them, then install vØrk storage on both. Installers are on the [releases page](https://github.com/vooteleaer/vork/releases).
+**[Getting started](docs/getting-started.md)** walks you through two devices in about half an hour. In short: install vØrk on both and link them, then install vØrk storage on both. Installers are on the [releases page](https://github.com/vooteleaer/vork/releases).
 
-- **Windows 10 and 11:** `vork-storage-<version>.msi` installs for the current user, no administrator needed (vØrk itself must be installed first). Your libraries appear in Explorer under `%USERPROFILE%\vork`, and storage's pages in the vØrk dashboard. See [installing vØrk storage](../install.md#installing-vørk-storage).
+- **Windows 10 and 11:** `vork-storage-<version>.msi` installs for the current user, no administrator needed (vØrk itself must be installed first). Your libraries appear in Explorer under `%USERPROFILE%\vork`, and storage's pages in the vØrk dashboard. See [installing vØrk storage](https://github.com/vooteleaer/vork/blob/main/docs/install.md#installing-vørk-storage).
 - **Linux (`.deb`), Docker, Haiku, Android:** installers are coming. Until then, build from source.
-- **From source**, and everything the `vork-storage` command can do: [using vØrk storage from the command line](10-command-line.md).
+- **From source**, and everything the `vork-storage` command can do: [using vØrk storage from the command line](docs/10-command-line.md).
 
 ---
 
@@ -110,14 +110,14 @@ flowchart BT
 8. **Redundant by default.** Three copies from the moment something is written, one at another site once nodes say where they are.
 9. **Data outlives apps.** Records belong to no app; each app shows its part and keeps what it doesn't understand.
 
-See the [vision](00-vision.md).
+See the [vision](docs/00-vision.md).
 
 ### Non-goals
 
 - IPFS compatibility.
 - Unencrypted storage.
 - Being a relational database (no joins, no enforced schemas).
-- Guaranteed deletion of what others already have. Deleting a library everywhere ([ADR-0034](adr/0034-deleting-a-library.md)) reaches every member's device; beyond that, deletion means destroying the key.
+- Guaranteed deletion of what others already have. Deleting a library everywhere ([ADR-0034](docs/adr/0034-deleting-a-library.md)) reaches every member's device; beyond that, deletion means destroying the key.
 - A single global namespace replacing DNS.
 
 ### What's built
@@ -129,33 +129,33 @@ See the [vision](00-vision.md).
 | Identity and permissions | Grants (also limited by key and time), revokes with key rotation, invitations, shares, contacts | prototype works; recovery kit built; YubiKey next |
 | Linux | `vorkd` on the machine's vØrk node, FUSE mount with xattrs and query folders, local web gateway | prototype works; `.deb` coming |
 | Windows | Explorer folder (Cloud Files: placeholders fetched on open), a per-user installer that keeps storage running from login | prototype works, released |
-| The dashboard | storage's pages in the vØrk dashboard (`vork-web --dashboard`, [ADR-0032](../adr/0032-application-pages.md)) | prototype works |
+| The dashboard | storage's pages in the vØrk dashboard (`vork-web --dashboard`, [ADR-0032](https://github.com/vooteleaer/vork/blob/main/docs/adr/0032-application-pages.md)) | prototype works |
 | Haiku | Libraries as volumes with native attributes and live queries in Tracker | prototype works; package coming |
 | Android | `vorkd` inside an app, beside the vØrk app | worked on Reticulum; on vØrk, coming |
 
-See the [prototype plan](05-prototype-plan.md).
+See the [prototype plan](docs/05-prototype-plan.md).
 
 ### Documentation
 
 | Document | Contents |
 |---|---|
-| [Vision](00-vision.md) | Paradigm, principles, non-goals, "why not X" |
-| [Architecture](01-architecture.md) | The three primitives and everything built on them |
-| [Irreversible decisions](02-irreversible-decisions.md) | Format and crypto decisions that can't change later |
-| [Prior art](03-prior-art.md) | BeOS, WinFS, IPFS, rnfs, Tahoe-LAFS, Dolt and others: what worked and what didn't |
-| [Threat model](04-threat-model.md) | Who we defend against (draft) |
-| [Prototype plan](05-prototype-plan.md) | Prototype-first ordering |
-| [Open questions](06-open-questions.md) | Unresolved topics |
-| [Native API](07-api.md) | `libvork`: records, attributes, blocks, queries, history (draft) |
-| [External review](09-external-review.md) | What the crypto review should look at |
-| [Getting started](getting-started.md) | Two devices, step by step |
-| [Command line](10-command-line.md) | Installing from source, and every `vork-storage` command by task |
-| [ADRs](adr) | Decision log (storage's own numbering) |
-| [Recon](recon) | Notes from experiments, most from the Reticulum years: history, not current state |
+| [Vision](docs/00-vision.md) | Paradigm, principles, non-goals, "why not X" |
+| [Architecture](docs/01-architecture.md) | The three primitives and everything built on them |
+| [Irreversible decisions](docs/02-irreversible-decisions.md) | Format and crypto decisions that can't change later |
+| [Prior art](docs/03-prior-art.md) | BeOS, WinFS, IPFS, rnfs, Tahoe-LAFS, Dolt and others: what worked and what didn't |
+| [Threat model](docs/04-threat-model.md) | Who we defend against (draft) |
+| [Prototype plan](docs/05-prototype-plan.md) | Prototype-first ordering |
+| [Open questions](docs/06-open-questions.md) | Unresolved topics |
+| [Native API](docs/07-api.md) | `libvork`: records, attributes, blocks, queries, history (draft) |
+| [External review](docs/09-external-review.md) | What the crypto review should look at |
+| [Getting started](docs/getting-started.md) | Two devices, step by step |
+| [Command line](docs/10-command-line.md) | Installing from source, and every `vork-storage` command by task |
+| [ADRs](docs/adr) | Decision log (storage's own numbering) |
+| [Recon](docs/recon) | Notes from experiments, most from the Reticulum years: history, not current state |
 
 ## Contributing
 
-Ideas are welcome in Discussions. The design direction is fixed and written down in the [vision](00-vision.md). A proposal must support at least one principle and must not violate any. Big changes need a working prototype. The core is strict, while the ecosystem (applications, clients, tools) is open.
+Ideas are welcome in Discussions. The design direction is fixed and written down in the [vision](docs/00-vision.md). A proposal must support at least one principle and must not violate any. Big changes need a working prototype. The core is strict, while the ecosystem (applications, clients, tools) is open.
 
 ## Contact
 
@@ -163,4 +163,4 @@ Issues and discussions are on [GitHub](https://github.com/vooteleaer/vork).
 
 ## License
 
-[MIT](../../LICENSE)
+[MIT](LICENSE)

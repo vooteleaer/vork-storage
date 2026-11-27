@@ -2,12 +2,12 @@
 
 Prototypes are throwaway. They're for learning, not for locking in the format. The specification comes after.
 
-This is a log as well as a plan. Until 2026-11-18 vØrk storage (then retifs) ran on Reticulum through Prns, and the items before that date say so; since then it runs on vØrk ([On vØrk](#on-vørk), [vØrk ADR-0022](../adr/0022-storage-leaves-reticulum.md)). Items that only made sense on Reticulum (LoRa, NomadNet, LXMF, Prns) are marked dropped.
+This is a log as well as a plan. Until 2026-11-18 vØrk storage (then retifs) ran on Reticulum through Prns, and the items before that date say so; since then it runs on vØrk ([On vØrk](#on-vørk), [vØrk ADR-0022](https://github.com/vooteleaer/vork/blob/main/docs/adr/0022-storage-leaves-reticulum.md)). Items that only made sense on Reticulum (LoRa, NomadNet, LXMF, Prns) are marked dropped.
 
 ## On vØrk
-- [x] Storage leaves Reticulum (2026-11-18): `vorkd` attaches to the machine's vØrk node through its [local API](../06-local-api.md), registers `vork.node`, `vork.library` and `vork.keyring`, and comes back when the node restarts; no Reticulum crate in the build ([vØrk ADR-0022](../adr/0022-storage-leaves-reticulum.md)).
-- [x] The format's names are vØrk's (2026-11-23): labels `vork-storage/v1/…`, links `vork:` and `vork-ch:`, record types and destinations `vork.*`, xattrs `user.vork.*`; the test vectors generated again. Libraries kept by retifs come in through `vork-import-retifs`, which encrypts their content again ([vØrk ADR-0015](../adr/0015-storage.md)).
-- [x] Storage's pages in the vØrk dashboard (2026-11-23): `vork-web --dashboard` ([vØrk ADR-0032](../adr/0032-application-pages.md)), in place of the desktop utilities.
+- [x] Storage leaves Reticulum (2026-11-18): `vorkd` attaches to the machine's vØrk node through its [local API](https://github.com/vooteleaer/vork/blob/main/docs/06-local-api.md), registers `vork.node`, `vork.library` and `vork.keyring`, and comes back when the node restarts; no Reticulum crate in the build ([vØrk ADR-0022](https://github.com/vooteleaer/vork/blob/main/docs/adr/0022-storage-leaves-reticulum.md)).
+- [x] The format's names are vØrk's (2026-11-23): labels `vork-storage/v1/…`, links `vork:` and `vork-ch:`, record types and destinations `vork.*`, xattrs `user.vork.*`; the test vectors generated again. Libraries kept by retifs come in through `vork-import-retifs`, which encrypts their content again ([vØrk ADR-0015](https://github.com/vooteleaer/vork/blob/main/docs/adr/0015-storage.md)).
+- [x] Storage's pages in the vØrk dashboard (2026-11-23): `vork-web --dashboard` ([vØrk ADR-0032](https://github.com/vooteleaer/vork/blob/main/docs/adr/0032-application-pages.md)), in place of the desktop utilities.
 - [x] Windows installer (2026-11-23): `vork-storage-<version>.msi`, per user, apart from vØrk's; `vork-storage-run` keeps `vorkd`, `vork-web --dashboard` and `vork-cloudfiles` running from login.
 - [x] Placement in parallel: every holder, several leases, one write per push; holders accept an offer in one transaction.
 - [ ] Installers for Linux (`.deb`), Docker, Haiku and Android.
@@ -110,7 +110,7 @@ This is a log as well as a plan. Until 2026-11-18 vØrk storage (then retifs) ra
 - [x] Sharing: `vork:` links and QR codes, one-use invitations (`/vork/invite`), contacts as petnames in `me`, fingerprint words ([ADR-0020](adr/0020-sharing-names-invitations.md)).
 - [x] Readers as members: invitations to read (`invite create NS --read`), readers listed in `library info`, rekeys wrapped to every member ([ADR-0017](adr/0017-multi-writer-namespaces.md), [ADR-0020](adr/0020-sharing-names-invitations.md)).
 - [ ] Sharing, continued (decided 2026-11-11): a person's profile as one record in their `me` (name, their nodes), given to their contacts; links and invitations sent over the network to a contact's nodes (written for LXMF; on vØrk, to be designed) ([ADR-0020](adr/0020-sharing-names-invitations.md)).
-- [ ] Identities on a YubiKey (was planned as a Prns `IdentitySigner`; on vØrk, [vØrk ADR-0013](../adr/0013-identities-on-hardware-keys.md)).
+- [ ] Identities on a YubiKey (was planned as a Prns `IdentitySigner`; on vØrk, [vØrk ADR-0013](https://github.com/vooteleaer/vork/blob/main/docs/adr/0013-identities-on-hardware-keys.md)).
 - [x] Recovery kit: `vork recovery create` (24 words, the identity granted in every library, the keyring kept current and announced) and `vork recovery restore` on a fresh device; derivation with vectors checked by Python RNS and BIP-39's own ([ADR-0033](adr/0033-recovery.md)).
 - [ ] Recovery kit, continued: revoking lost devices from the kit, the identity on a YubiKey, other devices joining the keyring, screens in the apps; the external review before real kits.
 - [x] Per-app capabilities on the local socket: an app socket with tokens scoped to libraries and read/write, pinned to the executable on Linux ([ADR-0004](adr/0004-native-record-api.md)).

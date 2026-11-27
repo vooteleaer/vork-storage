@@ -424,7 +424,7 @@ Every error is returned. Nothing panics across the API boundary.
 Applications use `libvork` and never speak the protocol directly. It's documented here so frontends in other languages and remote use are possible.
 
 - **Framing (local):** length-prefixed messages over a `SOCK_SEQPACKET` Unix socket. Bulk data is passed as file descriptors (`SCM_RIGHTS`: memfd for writes, pipe or memfd for reads).
-- **Framing (remote):** requests in a vØrk session to `/vork/api` (own nodes) and `/vork/query` (search nodes); each request or response is at most 32 MiB ([local API](../06-local-api.md)).
+- **Framing (remote):** requests in a vØrk session to `/vork/api` (own nodes) and `/vork/query` (search nodes); each request or response is at most 32 MiB ([local API](https://github.com/vooteleaer/vork/blob/main/docs/06-local-api.md)).
 - **Envelope:** `{v: 0, id: u32, op: str, args: map}` → `{id, ok: map}` | `{id, err: {code, detail}}`. Streams (`watch`, cursors, fetch progress) send multiple replies with the same `id` and end with `{id, end: true}`.
 - **Encoding:** msgpack. These messages are transient, so the encoding isn't irreversible. Anything the daemon *signs or stores* (attribute records, commits, capabilities) uses the canonical serialization of decision 2.
 - **Versioning:** `v` is the protocol version. The daemon answers `hello` with the versions it supports.

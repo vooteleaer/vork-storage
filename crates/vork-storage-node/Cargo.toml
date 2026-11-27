@@ -25,7 +25,7 @@ path = "src/bin/vork-storage-run.rs"
 [dependencies]
 getrandom = "0.3"
 libvork = { path = "../libvork" }
-vork-api = { path = "../vork-api" }
+vork-api = { workspace = true }
 qrcode = { version = "0.14", default-features = false }
 toml = "0.8"
 redb = "2"

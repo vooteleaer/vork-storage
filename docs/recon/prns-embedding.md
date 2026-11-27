@@ -1,6 +1,6 @@
 # Recon: embedding Prns in vØrk storage (phase 1, step 1)
 
-Can vØrk storage use Prns as a Rust library ([ADR-0003](../adr/0003-rust-and-prns.md)) rather than only as a daemon? Checked with [`crates/vork-storage-net/examples/join_smoke.rs`](../../../crates/vork-storage-net/examples/join_smoke.rs).
+Can vØrk storage use Prns as a Rust library ([ADR-0003](../adr/0003-rust-and-prns.md)) rather than only as a daemon? Checked with [`crates/vork-storage-net/examples/join_smoke.rs`](https://github.com/vooteleaer/vork/blob/main/crates/vork-storage-net/examples/join_smoke.rs).
 
 ## Answer: yes
 

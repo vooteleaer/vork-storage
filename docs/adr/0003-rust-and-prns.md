@@ -1,6 +1,6 @@
 # ADR-0003: Rust as the primary language, Prns for transport
 
-- **Status:** accepted; the Prns part superseded by [vØrk ADR-0022](../../adr/0022-storage-leaves-reticulum.md) (2026-11-18): storage runs on vØrk, with no Reticulum code. Rust stays.
+- **Status:** accepted; the Prns part superseded by [vØrk ADR-0022](https://github.com/vooteleaer/vork/blob/main/docs/adr/0022-storage-leaves-reticulum.md) (2026-11-18): storage runs on vØrk, with no Reticulum code. Rust stays.
 - **Date:** 2026-10-13
 - **Irreversible:** no
 
