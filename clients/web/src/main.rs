@@ -2,7 +2,7 @@
 //! without a screen. One page and a JSON API over the same `core::api`
 //! calls the Android and Haiku front ends make.
 //!
-//!     vork-web [--listen ADDR:PORT] [--allow CIDR,…] [--host NAME,…] [--pairing] [--framed] [--store DIR]
+//!     vork-web [--listen ADDR:PORT] [--allow CIDR,…] [--host NAME,…] [--pairing] [--framed] [--media-token-file FILE] [--store DIR]
 //!     vork-web --pair-link            (prints the pairing link again)
 //!
 //! On a desktop, vØrk storage's own window (`vork-storage-window`) shows the
@@ -25,6 +25,11 @@
 //!   `--framed` (`VORK_WEB_FRAMED=1`): then a page of the same origin may
 //!   frame it, as Home Assistant's ingress does.
 //!
+//! - `--media-token-file FILE` (`VORK_WEB_MEDIA_TOKEN`): another program
+//!   holding that token may read the libraries' files under `/media/`
+//!   (Home Assistant's media browser), from anywhere it reaches the port;
+//!   nothing else. See `media.rs`.
+//!
 //! Changes are POSTs with an `X-Vork: 1` header.
 
 use std::io::Read;
@@ -32,6 +37,8 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+
+mod media;
 
 use vork_web::{api_call, PAGE, SCRIPT};
 use serde_json::{json, Value};
@@ -98,6 +105,8 @@ struct State {
     hosts: Vec<String>,
     /// Hashes of the sessions let in.
     sessions: Mutex<Vec<String>>,
+    /// The token for `/media/` (none: no such paths).
+    media_token: Option<String>,
 }
 
 fn random_token() -> String {
@@ -195,7 +204,7 @@ fn cookie(req: &Request, name: &str) -> Option<String> {
         .find_map(|c| c.strip_prefix(&format!("{name}=")).map(String::from))
 }
 
-fn header(name: &str, value: &str) -> Header {
+pub(crate) fn header(name: &str, value: &str) -> Header {
     Header::from_bytes(name.as_bytes(), value.as_bytes()).expect("ASCII header")
 }
 
@@ -219,6 +228,16 @@ fn json_answer(v: &Value, status: u16) -> Response<std::io::Cursor<Vec<u8>>> {
 }
 
 fn handle(state: &State, mut req: Request) {
+    // A program with the media token, from wherever it reaches this port.
+    if req.url().starts_with("/media/") {
+        match &state.media_token {
+            Some(t) if media::authorized(&req, t) => media::handle(req),
+            _ => {
+                let _ = req.respond(json_answer(&json!({ "error": "no or wrong media token" }), 401));
+            }
+        }
+        return;
+    }
     let peer = req.remote_addr().map(|a| a.ip());
     if !peer.is_some_and(|ip| state.allow.iter().any(|n| n.contains(ip))) {
         let _ = req.respond(guarded(Response::from_string("Not from here.\n").with_status_code(403)));
@@ -294,6 +313,7 @@ fn main() {
     let mut hosts: Vec<String> = std::env::var("VORK_WEB_HOSTS").unwrap_or_default().split(',').map(|h| h.trim().to_string()).filter(|h| !h.is_empty()).collect();
     let truthy = |v: String| v == "1" || v.eq_ignore_ascii_case("yes") || v.eq_ignore_ascii_case("true");
     let mut framed = std::env::var("VORK_WEB_FRAMED").is_ok_and(truthy);
+    let mut media_token = std::env::var("VORK_WEB_MEDIA_TOKEN").ok();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -303,9 +323,13 @@ fn main() {
             "--pair-link" => print_link = true,
             "--pairing" => pairing = true,
             "--framed" => framed = true,
+            "--media-token-file" => {
+                let f = args.next().expect("--media-token-file FILE");
+                media_token = Some(std::fs::read_to_string(&f).unwrap_or_else(|e| panic!("{f}: {e}")));
+            }
             "--host" => hosts.extend(args.next().expect("--host NAME,…").split(',').map(|h| h.trim().to_string()).filter(|h| !h.is_empty())),
             "-h" | "--help" => {
-                println!("vork-web [--listen ADDR:PORT] [--allow CIDR,…] [--host NAME,…] [--pairing] [--framed] [--store DIR] | --pair-link");
+                println!("vork-web [--listen ADDR:PORT] [--allow CIDR,…] [--host NAME,…] [--pairing] [--framed] [--media-token-file FILE] [--store DIR] | --pair-link");
                 return;
             }
             other => {
@@ -322,7 +346,9 @@ fn main() {
     let dir = vork_desktop_core::default_store().join("web");
     std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
     let sessions = std::fs::read_to_string(dir.join("sessions")).unwrap_or_default().lines().map(str::to_string).collect();
-    let state = Arc::new(State { dir, allow, listen: listen.clone(), pairing, hosts, sessions: Mutex::new(sessions) });
+    // A token too short to be one is none.
+    let media_token = media_token.map(|t| t.trim().to_string()).filter(|t| t.len() >= 16);
+    let state = Arc::new(State { dir, allow, listen: listen.clone(), pairing, hosts, sessions: Mutex::new(sessions), media_token });
     if print_link {
         println!("{}", state.pair_link());
         return;

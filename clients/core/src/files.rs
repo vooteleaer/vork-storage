@@ -99,14 +99,32 @@ impl Daemon {
         Ok(self.tree(ns)?.get(&path).map(|n| entry(&path, n)))
     }
 
+    /// The file at `path`: its content's read-cap (None: empty) and size.
+    pub fn file_cap(&self, ns: &str, path: &str) -> Result<(Option<String>, u64), String> {
+        let path = norm(path)?;
+        match self.tree(ns)?.get(&path) {
+            Some(Node::File { cap, size, .. }) => Ok((cap.clone(), if cap.is_some() { *size } else { 0 })),
+            Some(Node::Dir { .. }) => Err(format!("{path} is a folder")),
+            None => Err(format!("no {path} in {ns}")),
+        }
+    }
+
+    /// Up to `len` bytes of content `cap` (of library `ns`) from `offset`,
+    /// fetched from other nodes if they aren't here: fewer only at its end.
+    pub fn read_piece(&self, ns: &str, cap: &str, offset: u64, len: u64) -> Result<Vec<u8>, String> {
+        let mut c = self.client()?;
+        match self.request(&mut c, Request::ReadRange { cap: cap.into(), ns: Some(ns.into()), offset, len, wait_ms: WAIT_MS })? {
+            Response::Range { data } => Ok(data),
+            _ => Err("unexpected answer".into()),
+        }
+    }
+
     /// The file at `path` into `out` (fetched from other nodes if it isn't here).
     pub fn read_file(&self, ns: &str, path: &str, out: &mut dyn Write) -> Result<u64, String> {
         let path = norm(path)?;
-        let (cap, size) = match self.tree(ns)?.get(&path) {
-            Some(Node::File { cap: Some(cap), size, .. }) => (cap.clone(), *size),
-            Some(Node::File { cap: None, .. }) => return Ok(0), // empty
-            Some(Node::Dir { .. }) => return Err(format!("{path} is a folder")),
-            None => return Err(format!("no {path} in {ns}")),
+        let (cap, size) = match self.file_cap(ns, &path)? {
+            (Some(cap), size) => (cap, size),
+            (None, _) => return Ok(0), // empty
         };
         let mut c = self.client()?;
         let mut offset = 0;
