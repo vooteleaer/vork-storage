@@ -3796,8 +3796,11 @@ async fn handle(d: &Daemon, req: Request) -> Result<Response, String> {
                 // meant to hold everything: `keep_joined = "all"`).
                 d.store.set_ns_keep_by_rules(&ns, true).map_err(|e| e.to_string())?;
             }
-            write_ops(d, &ns, vec![Op::Identity(keywrap::public(&identity))]).await?;
+            // Seeking before the first commit: that commit makes no checkpoint
+            // of its own then (see `materialize`), so the first sync looks for
+            // a grant holder's.
             d.ns_seeking.lock().unwrap().insert(ns.clone());
+            write_ops(d, &ns, vec![Op::Identity(keywrap::public(&identity))]).await?;
             save_keyring(d);
             d.ns_wake.notify_one();
             Ok(Response::Namespace(ns_view(d, &ns)?))
@@ -7281,7 +7284,12 @@ fn materialize(d: &Daemon, ns: &str) -> Result<vork_core::ops::Merged, String> {
         // a grant holder's, `advance_lazy`). Without one, every commit since
         // it joined stayed in memory and was replayed on each resume.
         // (Its first one at once: a few commits can be many operations.)
-        let lazy_first = lazy && !has_checkpoint && from_start && entry.since_checkpoint > 0;
+        // Not while a first sync still looks for a grant holder's checkpoint:
+        // one made from the join's own commit ended that search, and the
+        // creator's whole chain was then walked a commit at a time (music,
+        // 18,747 versions, on a tablet: hours at 0 records, 2026-11-28).
+        let seeking = d.ns_seeking.lock().unwrap().contains(ns);
+        let lazy_first = lazy && !has_checkpoint && from_start && entry.since_checkpoint > 0 && !seeking;
         let due = entry.since_checkpoint >= CHECKPOINT_EVERY || entry.ops_since_checkpoint >= CHECKPOINT_OPS;
         if (due || lazy_first) && !held_back && entry.gaps.is_empty() && (!lazy || lazy_first) {
             entry.since_checkpoint = 0;
