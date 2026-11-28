@@ -4497,9 +4497,98 @@ async fn ns_round(d: &Daemon, ns: &str) {
     if let Err(e) = sync_ns(d, ns).await {
         eprintln!("library {ns}: {e}");
     }
+    if let Err(e) = hold_records_if_small(d, ns).await {
+        eprintln!("library {ns}: records: {e}");
+    }
     if let Err(e) = member_nodes(d, ns).await {
         eprintln!("library {ns}: member nodes: {e}");
     }
+}
+
+/// The largest state tree (its records, not their content) a lazily held
+/// library takes whole by itself.
+const LAZY_RECORDS_MAX: u64 = 64 << 20;
+
+/// A lazily held library whose records are few enough is held with all its
+/// records, its content still fetched as it's read. Lazy, a library started
+/// from a grant holder's checkpoint held only the records changed since:
+/// a folder listed or a query without a blind index found nothing (music
+/// joined from an announce on a tablet: 13,056 records, 6 shown,
+/// 2026-11-28). Tried once per checkpoint; one too large stays lazy.
+async fn hold_records_if_small(d: &Daemon, ns: &str) -> Result<(), String> {
+    static TRIED: Mutex<Option<HashMap<String, Cid>>> = Mutex::new(None);
+    if d.no_storage || ns.starts_with("ch-") || !d.store.ns_lazy(ns).map_err(|e| e.to_string())? {
+        return Ok(());
+    }
+    let Some(file) = d.store.ns_checkpoint(ns).map_err(|e| e.to_string())? else { return Ok(()) };
+    if TRIED.lock().unwrap().as_ref().and_then(|t| t.get(ns)) == Some(&file.root) {
+        return Ok(());
+    }
+    let cp = manifest::read_all(&*d.store, &file)
+        .map_err(|e| e.to_string())
+        .and_then(|b| Checkpoint::decode(&b).map_err(|e| e.to_string()))?;
+    let Some(root) = cp.state else { return Ok(()) };
+    let mut fetched: Vec<Cid> = Vec::new();
+    let mut bytes = 0u64;
+    let mut complete = prolly::missing(&*d.store, &root).map_err(|e| e.to_string())?.is_empty();
+    'peers: for peer in d.store.ns_peers(ns).map_err(|e| e.to_string())? {
+        if complete {
+            break;
+        }
+        let Ok(link) = d.link_to(&peer).await else { continue };
+        loop {
+            let missing = prolly::missing(&*d.store, &root).map_err(|e| e.to_string())?;
+            if missing.is_empty() {
+                complete = true;
+                break 'peers;
+            }
+            if bytes > LAZY_RECORDS_MAX {
+                break 'peers;
+            }
+            let Ok(round) = seek_round(&d.transport, link, &missing, false, Duration::from_secs(60)).await else { continue 'peers };
+            if round.got.is_empty() {
+                continue 'peers;
+            }
+            for (i, ct, _) in round.got {
+                bytes += ct.len() as u64;
+                d.store.insert(&missing[i].0, &ct, tier::PINNED).map_err(|e| e.to_string())?;
+                fetched.push(missing[i].0);
+            }
+        }
+    }
+    TRIED.lock().unwrap().get_or_insert_with(HashMap::new).insert(ns.to_string(), file.root);
+    if !complete {
+        // Too large (or no peer had it all): lazy it stays, and what was
+        // fetched for it isn't kept.
+        d.store.release_chunks(&fetched).map_err(|e| e.to_string())?;
+        if bytes > LAZY_RECORDS_MAX {
+            println!("library {ns}: records over {} MB: held lazily", LAZY_RECORDS_MAX >> 20);
+        }
+        return Ok(());
+    }
+    d.store.set_ns_lazy(ns, false).map_err(|e| e.to_string())?;
+    let link = match d.store.ns_peers(ns).map_err(|e| e.to_string())?.first() {
+        Some(p) => d.link_to(p).await.ok(),
+        None => None,
+    };
+    // Every node of the state is here: the checkpoint loads without a peer.
+    let installed = match link {
+        Some(link) => install_checkpoint(d, ns, link, &file).await,
+        None => Err("no peer".into()),
+    };
+    if let Err(e) = installed {
+        d.store.set_ns_lazy(ns, true).map_err(|e| e.to_string())?;
+        d.ns_cache.lock().unwrap().remove(ns);
+        return Err(format!("state fetched but not loaded: {e}"));
+    }
+    materialize(d, ns)?;
+    println!(
+        "library {ns}: all {} record(s) here now ({} KB of state), content fetched as it's read",
+        d.store.record_count(ns).map_err(|e| e.to_string())?,
+        bytes >> 10
+    );
+    d.ns_wake.notify_one();
+    Ok(())
 }
 
 /// This node's `vork.node` address.
