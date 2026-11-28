@@ -54,7 +54,7 @@ class VorkService : Service() {
         Core.ready(this)
         NodeBridge.start(this)
         channel()
-        val notification = notification("Starting…")
+        val notification = notification("vØrk storage is starting", "")
         if (Build.VERSION.SDK_INT >= 34) {
             startForeground(NOTIFICATION, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         } else {
@@ -135,7 +135,7 @@ class VorkService : Service() {
             } catch (e: InterruptedException) {
                 return
             } catch (e: Exception) {
-                update("vork: ${e.message}")
+                update("${e.message}")
                 Thread.sleep(15_000)
             }
         }
@@ -214,35 +214,103 @@ class VorkService : Service() {
     private fun logTail(f: File, lines: Int = 4): String =
         runCatching { f.readLines().takeLast(lines).joinToString("\n") }.getOrDefault("")
 
+    /** The notification last shown, so an unchanged one isn't posted again. */
+    private var shown: Triple<String, String, String?>? = null
+
+    /**
+     * Says what storage is doing: whether files are still coming in (how
+     * many of how many), how many libraries, when other devices were last
+     * seen, how much this phone holds; one line per library when expanded.
+     */
     private fun update(note: String? = null) {
-        val text = note ?: try {
-            val s = JSONObject(Core.status())
-            when {
-                s.optBoolean("up") -> "vork running"
-                else -> s.optJSONObject("starting")?.optString("text")?.let { "vork starting: $it" } ?: "vork starting"
-            }
+        val (title, text, lines) = if (note != null) {
+            Triple("vØrk storage", note, null)
+        } else try {
+            summary(JSONObject(Core.status()))
         } catch (e: Exception) {
-            "vork: ${e.message}"
+            Triple("vØrk storage", "${e.message}", null)
         }
-        getSystemService(NotificationManager::class.java).notify(NOTIFICATION, notification(text))
+        if (shown == Triple(title, text, lines)) return
+        shown = Triple(title, text, lines)
+        getSystemService(NotificationManager::class.java).notify(NOTIFICATION, notification(title, text, lines))
+    }
+
+    private fun summary(s: JSONObject): Triple<String, String, String?> {
+        if (!s.optBoolean("up")) {
+            val step = s.optJSONObject("starting")?.optString("text")?.takeIf { it.isNotEmpty() }
+            return Triple("vØrk storage is starting", step ?: "", null)
+        }
+        val all = s.optJSONArray("libraries") ?: JSONArray()
+        val libs = (0 until all.length()).map { all.getJSONObject(it) }.filter { it.optString("name") != "me" }
+        val now = System.currentTimeMillis()
+        var kept = 0
+        var here = 0
+        var firstSync = 0
+        var lastSeen = 0L
+        val lines = libs.map { l ->
+            val name = l.optString("name")
+            val k = l.optInt("kept")
+            val h = if (l.has("kept_here") && !l.isNull("kept_here")) l.optInt("kept_here") else k
+            if (!l.isNull("last_seen_ms")) lastSeen = maxOf(lastSeen, l.optLong("last_seen_ms"))
+            val state = when {
+                l.optBoolean("syncing") -> { firstSync++; "first sync" }
+                h < k -> { kept += k; here += h; "$h of $k files here" }
+                l.optBoolean("lazy") -> "fetched as opened"
+                else -> "up to date"
+            }
+            "$name: $state, ${l.optString("seen")}"
+        }
+        val title = when {
+            libs.isEmpty() -> "vØrk storage: no libraries yet"
+            kept > 0 -> "Bringing files here: $here of $kept"
+            firstSync > 0 -> "First sync of ${plural(firstSync, "library", "libraries")}"
+            else -> "Up to date"
+        }
+        val parts = mutableListOf<String>()
+        if (libs.isNotEmpty()) parts += plural(libs.size, "library", "libraries")
+        parts += if (lastSeen > 0) "devices seen ${ago((now - lastSeen) / 1000)}" else if (libs.isNotEmpty()) "no other device seen yet" else "open the app to make one"
+        s.optJSONObject("usage")?.let { u ->
+            val bytes = u.optLong("pinned") + u.optLong("leased") + u.optLong("cache")
+            if (bytes > 0) parts += "${size(bytes)} here"
+        }
+        return Triple(title, parts.joinToString(" · "), lines.takeIf { it.isNotEmpty() }?.joinToString("\n"))
+    }
+
+    private fun plural(n: Int, one: String, many: String) = "$n ${if (n == 1) one else many}"
+
+    private fun ago(secs: Long): String = when {
+        secs < 60 -> "just now"
+        secs < 3600 -> "${secs / 60} min ago"
+        secs < 86_400 -> "${secs / 3600} h ago"
+        secs < 2 * 86_400 -> "1 day ago"
+        else -> "${secs / 86_400} days ago"
+    }
+
+    private fun size(b: Long): String = when {
+        b >= 1L shl 30 -> String.format(java.util.Locale.ROOT, "%.1f GB", b / 1073741824.0)
+        b >= 1L shl 20 -> "${b shr 20} MB"
+        else -> "${b shr 10} kB"
     }
 
     private fun channel() {
         val nm = getSystemService(NotificationManager::class.java)
-        nm.createNotificationChannel(NotificationChannel(CHANNEL, "vork running", NotificationManager.IMPORTANCE_LOW))
+        nm.createNotificationChannel(NotificationChannel(CHANNEL, "Storage status", NotificationManager.IMPORTANCE_LOW))
     }
 
-    private fun notification(text: String): Notification {
+    private fun notification(title: String, text: String, lines: String? = null): Notification {
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
         val stop = PendingIntent.getService(this, 1, Intent(this, VorkService::class.java).setAction(ACTION_STOP), PendingIntent.FLAG_IMMUTABLE)
-        return Notification.Builder(this, CHANNEL)
+        val b = Notification.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_status)
-            .setContentTitle("vork")
+            .setContentTitle(title)
             .setContentText(text)
             .setContentIntent(open)
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setShowWhen(false)
             .addAction(Notification.Action.Builder(null, "Stop", stop).build())
-            .build()
+        if (lines != null) b.setStyle(Notification.BigTextStyle().bigText("$text\n\n$lines"))
+        return b.build()
     }
 
     companion object {
