@@ -48,7 +48,7 @@ The details are in the [architecture](docs/01-architecture.md).
 
 ## Try it
 
-**[Getting started](docs/getting-started.md)** walks you through two devices in about half an hour. In short: install vØrk on both and link them, then install vØrk storage on both. Installers are on the [releases page](https://github.com/vooteleaer/vork-storage/releases).
+**[Getting started](docs/getting-started.md)** walks you through two devices in about half an hour. In short: install vØrk on both and link them, then install vØrk storage on both. Installers are on the [releases page](https://github.com/vooteleaer/vork-storage/releases), and in the public library **vØrk installers** once vØrk storage runs ([how to join it](https://github.com/vooteleaer/vork/blob/main/docs/install.md#the-installers-over-vørk)).
 
 - **Windows 10 and 11:** `vork-storage-<version>.msi` installs for the current user, no administrator needed (vØrk itself must be installed first). **vØrk storage** is in the Start menu and the tray; your libraries appear in Explorer under `%USERPROFILE%ork`.
 - **Debian, Ubuntu, Raspberry Pi:** `vork-storage_<version>_amd64.deb` or `_arm64.deb` (with vØrk's own package): **vØrk storage** in the applications menu and the tray, your libraries as folders in `~/vork`.
