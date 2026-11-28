@@ -6,7 +6,7 @@ default-members = ["crates/libvork", "crates/vork-card", "crates/vork-cloudfiles
 exclude = ["vendor", "clients/android/jni", "clients/window"]
 
 [workspace.package]
-version = "0.6.1"
+version = "0.6.2"
 publish = false
 edition = "2024"
 license = "MIT"
