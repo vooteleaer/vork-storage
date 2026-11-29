@@ -15,6 +15,7 @@ import android.os.IBinder
 import android.provider.ContactsContract
 import android.provider.ContactsContract.CommonDataKinds.Email
 import android.provider.ContactsContract.CommonDataKinds.Event
+import android.provider.ContactsContract.CommonDataKinds.Im
 import android.provider.ContactsContract.CommonDataKinds.Nickname
 import android.provider.ContactsContract.CommonDataKinds.Note
 import android.provider.ContactsContract.CommonDataKinds.Organization
@@ -259,6 +260,8 @@ class ContactsSync(private val account: Account, private val provider: ContentPr
                     Event.CONTENT_ITEM_TYPE -> if (d2?.toIntOrNull() == Event.TYPE_BIRTHDAY) put("birthday", d1)
                     Website.CONTENT_ITEM_TYPE -> if (!values.has("url")) put("url", d1)
                     Note.CONTENT_ITEM_TYPE -> put("note", d1)
+                    // DATA5 protocol (custom), DATA6 its name
+                    Im.CONTENT_ITEM_TYPE -> if (d6 == LXMF) put("lxmf", d1)
                     Phone.CONTENT_ITEM_TYPE -> add("phone", phoneLabel(d2?.toIntOrNull(), d3), d1)
                     Email.CONTENT_ITEM_TYPE -> add("email", mailLabel(d2?.toIntOrNull(), d3), d1)
                     StructuredPostal.CONTENT_ITEM_TYPE -> add("address", postalLabel(d2?.toIntOrNull(), d3), d1)
@@ -292,6 +295,8 @@ class ContactsSync(private val account: Account, private val provider: ContentPr
         get("birthday")?.let { row(Event.CONTENT_ITEM_TYPE, Event.START_DATE to it, Event.TYPE to Event.TYPE_BIRTHDAY) }
         get("url")?.let { row(Website.CONTENT_ITEM_TYPE, Website.URL to it) }
         get("note")?.let { row(Note.CONTENT_ITEM_TYPE, Note.NOTE to it) }
+        // An LXMF address as a messaging address of a protocol of its own.
+        get("lxmf")?.let { row(Im.CONTENT_ITEM_TYPE, Im.DATA to it, Im.PROTOCOL to Im.PROTOCOL_CUSTOM, Im.CUSTOM_PROTOCOL to LXMF) }
         values.keys().forEach { k ->
             val v = values.getString(k).takeIf { it.isNotBlank() } ?: return@forEach
             val (kind, label) = (k.substringBefore(':') to (if (k.contains(':')) k.substringAfter(':') else ""))
@@ -317,7 +322,9 @@ class ContactsSync(private val account: Account, private val provider: ContentPr
         const val TAG = "vork-contacts"
         /** A profile picture's side in pixels (the system keeps a thumbnail of it, and shows it in calls). */
         const val PICTURE_SIDE = 480
-        private val SINGLE = setOf("name", "given", "family", "prefix", "middle", "suffix", "org", "role", "birthday", "url", "note")
+        private val SINGLE = setOf("name", "given", "family", "prefix", "middle", "suffix", "org", "role", "birthday", "url", "note", "lxmf")
+        /** The protocol an LXMF address is under, among the phone's messaging addresses. */
+        const val LXMF = "LXMF"
         private val MULTI = listOf("email", "phone", "address")
 
         /** A key the phone shows (and so writes back). */
