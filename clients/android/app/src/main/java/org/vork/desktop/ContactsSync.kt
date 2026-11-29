@@ -83,17 +83,21 @@ class ContactsSync(private val account: Account, private val provider: ContentPr
         val list = parse(Core.contacts(JSONArray().put(library).toString())) as JSONArray
         for (i in 0 until list.length()) {
             val c = list.getJSONObject(i)
-            if (!c.isNull("id")) remote["${c.getString("ns")}/${c.getString("id")}"] = c
+            // A record with nothing a phone shows (a group of faces found
+            // alike, not named yet): not a contact here until it's named.
+            if (!c.isNull("id") && shown(c.getJSONObject("values"))) remote["${c.getString("ns")}/${c.getString("id")}"] = c
         }
         visible()
         val seen = HashSet<String>()
-        provider.query(sync(RawContacts.CONTENT_URI), arrayOf(RawContacts._ID, RawContacts.SOURCE_ID, RawContacts.DIRTY, RawContacts.DELETED, RawContacts.SYNC1), "${RawContacts.ACCOUNT_TYPE}=? AND ${RawContacts.ACCOUNT_NAME}=?", arrayOf(account.type, account.name), null)?.use { c ->
+        provider.query(sync(RawContacts.CONTENT_URI), arrayOf(RawContacts._ID, RawContacts.SOURCE_ID, RawContacts.DIRTY, RawContacts.DELETED, RawContacts.SYNC1, RawContacts.SYNC2), "${RawContacts.ACCOUNT_TYPE}=? AND ${RawContacts.ACCOUNT_NAME}=?", arrayOf(account.type, account.name), null)?.use { c ->
             while (c.moveToNext()) {
                 val raw = c.getLong(0)
                 val sid = c.getString(1)
                 val dirty = c.getInt(2) != 0
                 val deleted = c.getInt(3) != 0
                 val synced = c.getString(4)
+                // The phone's picture as last seen (what tells one set on the phone).
+                val pictured = c.getString(5).orEmpty()
                 val ns = sid?.substringBefore('/')
                 val rc = sid?.let { remote[it] }
                 when {
@@ -109,8 +113,9 @@ class ContactsSync(private val account: Account, private val provider: ContentPr
                             val saved = parse(Core.contactSave(JSONObject().put("ns", library).put("values", values).toString(), "null")) as JSONObject
                             val newSid = "$library/${saved.getString("id")}"
                             seen += newSid
+                            val stamp = pictureTaken(raw, saved, pictured)
                             ops += ContentProviderOperation.newUpdate(sync(ContentUris(RawContacts.CONTENT_URI, raw)))
-                                .withValue(RawContacts.SOURCE_ID, newSid).withValue(RawContacts.SYNC1, hash(saved.getJSONObject("values"))).withValue(RawContacts.DIRTY, 0).build()
+                                .withValue(RawContacts.SOURCE_ID, newSid).withValue(RawContacts.SYNC1, hashOf(saved)).withValue(RawContacts.SYNC2, stamp).withValue(RawContacts.DIRTY, 0).build()
                             result.stats.numInserts++
                         }
                     }
@@ -122,23 +127,29 @@ class ContactsSync(private val account: Account, private val provider: ContentPr
                     dirty && writable[ns] == true -> {
                         seen += sid
                         val before = rc.getJSONObject("values")
-                        if (hash(before) != synced) Log.i(TAG, "$sid changed on the phone and in vork: the phone's edit is kept")
+                        if (hashOf(rc) != synced) Log.i(TAG, "$sid changed on the phone and in vork: the phone's edit is kept")
                         val values = JSONObject()
                         before.keys().forEach { k -> if (!mapped(k)) values.put(k, before.getString(k)) }
                         val local = read(raw)
                         local.keys().forEach { k -> values.put(k, local.getString(k)) }
                         val saved = parse(Core.contactSave(JSONObject(rc.toString()).put("values", values).toString(), rc.toString())) as JSONObject
+                        val stamp = pictureTaken(raw, saved, pictured)
                         ops += ContentProviderOperation.newUpdate(sync(ContentUris(RawContacts.CONTENT_URI, raw)))
-                            .withValue(RawContacts.SYNC1, hash(saved.getJSONObject("values"))).withValue(RawContacts.DIRTY, 0).build()
+                            .withValue(RawContacts.SYNC1, hashOf(saved)).withValue(RawContacts.SYNC2, stamp).withValue(RawContacts.DIRTY, 0).build()
                         result.stats.numUpdates++
                     }
-                    dirty || hash(rc.getJSONObject("values")) != synced -> {
+                    dirty || hashOf(rc) != synced -> {
                         // Changed in vork (or edited here in a library only read here): vork' version.
                         seen += sid
                         rewrite(raw, rc)
                         result.stats.numUpdates++
                     }
-                    else -> seen += sid
+                    else -> {
+                        seen += sid
+                        // The picture written last time, as the phone keeps it: noted,
+                        // so one set on the phone later is told from it.
+                        if (pictured.isEmpty()) photoStamp(raw)?.let { ops += ContentProviderOperation.newUpdate(sync(ContentUris(RawContacts.CONTENT_URI, raw))).withValue(RawContacts.SYNC2, it).build() }
+                    }
                 }
                 flush(false)
             }
@@ -163,32 +174,71 @@ class ContactsSync(private val account: Account, private val provider: ContentPr
         provider.insert(sync(ContactsContract.Settings.CONTENT_URI), v)
     }
 
+    /** Whether a contact has anything the phone shows: a name, a number, an address. */
+    private fun shown(values: JSONObject): Boolean =
+        values.keys().asSequence().any { k -> k in listOf("name", "given", "family", "org") || k.substringBefore(':') in listOf("phone", "email") }
+
+    /** The contact's profile picture as a row (cut around their face on their profile photo), if it has one. */
+    private fun picture(rc: JSONObject): ContentValues? {
+        if (rc.getJSONObject("values").optString("photo").isBlank()) return null
+        val jpeg = runCatching { Core.contactPicture(rc.toString(), PICTURE_SIDE) }.getOrNull() ?: return null
+        pictureBytes += jpeg.size
+        return ContentValues().apply {
+            put(Data.MIMETYPE, ContactsContract.CommonDataKinds.Photo.CONTENT_ITEM_TYPE)
+            put(ContactsContract.CommonDataKinds.Photo.PHOTO, jpeg)
+        }
+    }
+
+    /** The phone's picture of a raw contact, as a stamp (its photo row and file), or null if it has none. */
+    private fun photoStamp(raw: Long): String? =
+        provider.query(sync(Data.CONTENT_URI), arrayOf(Data._ID, ContactsContract.CommonDataKinds.Photo.PHOTO_FILE_ID), "${Data.RAW_CONTACT_ID}=? AND ${Data.MIMETYPE}=?", arrayOf(raw.toString(), ContactsContract.CommonDataKinds.Photo.CONTENT_ITEM_TYPE), null)?.use { c ->
+            if (c.moveToFirst()) "${c.getLong(0)}:${c.getLong(1)}" else null
+        }
+
+    /**
+     * A picture set on the phone (its stamp not the one last seen) made the
+     * contact's own in vork. The stamp now, to be kept as seen.
+     */
+    private fun pictureTaken(raw: Long, contact: JSONObject, seen: String): String {
+        val stamp = photoStamp(raw) ?: return ""
+        if (stamp == seen) return stamp
+        val uri = Uri.withAppendedPath(ContentUris(RawContacts.CONTENT_URI, raw), RawContacts.DisplayPhoto.CONTENT_DIRECTORY)
+        val bytes = runCatching { provider.openAssetFile(sync(uri), "r")?.use { it.createInputStream().readBytes() } }.getOrNull()
+            ?: provider.query(sync(Data.CONTENT_URI), arrayOf(ContactsContract.CommonDataKinds.Photo.PHOTO), "${Data.RAW_CONTACT_ID}=? AND ${Data.MIMETYPE}=?", arrayOf(raw.toString(), ContactsContract.CommonDataKinds.Photo.CONTENT_ITEM_TYPE), null)?.use { c -> if (c.moveToFirst()) c.getBlob(0) else null }
+        if (bytes != null && bytes.isNotEmpty()) Core.contactSetPicture(contact.toString(), bytes).let { if (it.isNotEmpty()) Log.w(TAG, "a picture set on the phone not kept: $it") }
+        return stamp
+    }
+
+    /** The pictures' bytes in the batch not yet applied (a batch goes through one Binder call, at most 1 MB). */
+    private var pictureBytes = 0
+
     private fun insert(sid: String, rc: JSONObject) {
         val back = ops.size
         ops += ContentProviderOperation.newInsert(sync(RawContacts.CONTENT_URI))
             .withValue(RawContacts.ACCOUNT_TYPE, account.type).withValue(RawContacts.ACCOUNT_NAME, account.name)
-            .withValue(RawContacts.SOURCE_ID, sid).withValue(RawContacts.SYNC1, hash(rc.getJSONObject("values")))
+            .withValue(RawContacts.SOURCE_ID, sid).withValue(RawContacts.SYNC1, hashOf(rc)).withValue(RawContacts.SYNC2, "")
             // A library only read here: its contacts shown, not offered for editing.
             .withValue(RawContacts.RAW_CONTACT_IS_READ_ONLY, if (writable[library] == true) 0 else 1).build()
-        rows(rc.getJSONObject("values")).forEach { row ->
+        (rows(rc.getJSONObject("values")) + listOfNotNull(picture(rc))).forEach { row ->
             ops += ContentProviderOperation.newInsert(sync(Data.CONTENT_URI)).withValueBackReference(Data.RAW_CONTACT_ID, back).withValues(row).build()
         }
     }
 
     private fun rewrite(raw: Long, rc: JSONObject) {
         ops += ContentProviderOperation.newDelete(sync(Data.CONTENT_URI)).withSelection("${Data.RAW_CONTACT_ID}=?", arrayOf(raw.toString())).build()
-        rows(rc.getJSONObject("values")).forEach { row ->
+        (rows(rc.getJSONObject("values")) + listOfNotNull(picture(rc))).forEach { row ->
             ops += ContentProviderOperation.newInsert(sync(Data.CONTENT_URI)).withValue(Data.RAW_CONTACT_ID, raw).withValues(row).build()
         }
         ops += ContentProviderOperation.newUpdate(sync(ContentUris(RawContacts.CONTENT_URI, raw)))
-            .withValue(RawContacts.SYNC1, hash(rc.getJSONObject("values"))).withValue(RawContacts.DIRTY, 0).build()
+            .withValue(RawContacts.SYNC1, hashOf(rc)).withValue(RawContacts.SYNC2, "").withValue(RawContacts.DIRTY, 0).build()
     }
 
     private fun flush(all: Boolean) {
         // A batch at a time (the provider limits one), not mid-contact.
-        if (ops.isEmpty() || (!all && ops.size < 300)) return
+        if (ops.isEmpty() || (!all && ops.size < 300 && pictureBytes < 400_000)) return
         provider.applyBatch(ops)
         ops.clear()
+        pictureBytes = 0
     }
 
     /** A raw contact's rows as vork values (only the keys the phone shows). */
@@ -265,15 +315,22 @@ class ContactsSync(private val account: Account, private val provider: ContentPr
 
     companion object {
         const val TAG = "vork-contacts"
+        /** A profile picture's side in pixels (the system keeps a thumbnail of it, and shows it in calls). */
+        const val PICTURE_SIDE = 480
         private val SINGLE = setOf("name", "given", "family", "prefix", "middle", "suffix", "org", "role", "birthday", "url", "note")
         private val MULTI = listOf("email", "phone", "address")
 
         /** A key the phone shows (and so writes back). */
         fun mapped(k: String) = k in SINGLE || MULTI.any { k == it || k.startsWith("$it:") }
 
+        /** A contact's (`{values, picture}`) hash: what the phone shows, and its pictures. */
+        fun hashOf(rc: JSONObject): String = hash(rc.getJSONObject("values"), if (rc.isNull("picture")) "" else rc.optString("picture"))
+
         /** The values the phone shows, as one hash: what tells a change. */
-        fun hash(values: JSONObject): String {
-            val text = values.keys().asSequence().filter(::mapped).sorted().joinToString("\n") { "$it=${values.optString(it).trim()}" }
+        fun hash(values: JSONObject, picture: String = ""): String {
+            // The profile photo and own picture too: a new one is a new picture here.
+            val text = values.keys().asSequence().filter { mapped(it) || it == "photo" }.sorted().joinToString("\n") { "$it=${values.optString(it).trim()}" } +
+                (if (picture.isEmpty()) "" else "\npicture=$picture")
             return MessageDigest.getInstance("SHA-256").digest(text.toByteArray()).take(12).joinToString("") { "%02x".format(it) }
         }
 

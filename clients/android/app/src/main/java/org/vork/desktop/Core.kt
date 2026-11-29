@@ -49,6 +49,10 @@ object Core {
     external fun contactLibraries(): String
     /** The contacts in `libraries` (a JSON array): `[{ns, id, values}]` or `{"error"}`. */
     external fun contacts(libraries: String): String
+    /** A contact's (`{ns, id, values}`) profile picture, `side` pixels square (JPEG): cut around their face on their profile photo. Null if none. */
+    external fun contactPicture(contact: String, side: Int): ByteArray?
+    /** Makes `picture` (JPEG, as the phone has it) the contact's (`{ns, id, …}`) own picture: "" when fine. */
+    external fun contactSetPicture(contact: String, picture: ByteArray): String
     /** Saves `{ns, id, values}` (`before` as it was, or "null"): as saved, or `{"error"}`. */
     external fun contactSave(contact: String, before: String): String
     external fun contactDelete(ns: String, id: String): String

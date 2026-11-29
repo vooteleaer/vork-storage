@@ -138,12 +138,13 @@ pub extern "system" fn Java_org_vork_desktop_Core_docRename<'l>(mut env: JNIEnv<
 // app that reads them): vork-contacts' records, as JSON.
 
 fn contact_json(c: &vork_contacts_core::Contact) -> serde_json::Value {
-    serde_json::json!({ "ns": c.ns, "id": c.id, "values": c.values })
+    serde_json::json!({ "ns": c.ns, "id": c.id, "values": c.values, "picture": c.picture })
 }
 
 fn contact_of(v: &serde_json::Value) -> vork_contacts_core::Contact {
     let mut c = vork_contacts_core::Contact::new(v["ns"].as_str().unwrap_or(vork_contacts_core::ME));
     c.id = v["id"].as_str().map(String::from);
+    c.picture = v["picture"].as_str().map(String::from);
     if let Some(values) = v["values"].as_object() {
         c.values = values.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string()))).collect();
     }
@@ -171,6 +172,31 @@ pub extern "system" fn Java_org_vork_desktop_Core_contactLibraries<'l>(mut env: 
         Err(e) => serde_json::json!({ "error": e }),
     };
     out(&mut env, r.to_string())
+}
+
+/// A contact's (`{ns, id, values}`) profile picture, `side` pixels square
+/// (JPEG): cut from their profile photo around their face. Null if none.
+#[no_mangle]
+pub extern "system" fn Java_org_vork_desktop_Core_contactPicture<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, contact: JString<'l>, side: jint) -> jni::sys::jbyteArray {
+    let contact: serde_json::Value = serde_json::from_str(&arg(&mut env, &contact)).unwrap_or_default();
+    let book = vork_contacts_core::Book::new();
+    let libraries = book.all_libraries().unwrap_or_default();
+    match book.picture(&contact_of(&contact), &libraries, side.clamp(32, 1024) as u32) {
+        Some(jpeg) => env.byte_array_from_slice(&jpeg).map(|a| a.into_raw()).unwrap_or(std::ptr::null_mut()),
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// Makes `picture` (as the phone has it) the contact's (`{ns, id, …}`) own
+/// picture: "" when fine, else the error.
+#[no_mangle]
+pub extern "system" fn Java_org_vork_desktop_Core_contactSetPicture<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, contact: JString<'l>, picture: jni::objects::JByteArray<'l>) -> jstring {
+    let contact: serde_json::Value = serde_json::from_str(&arg(&mut env, &contact)).unwrap_or_default();
+    let r = match env.convert_byte_array(&picture) {
+        Ok(bytes) => vork_contacts_core::Book::new().set_picture(&contact_of(&contact), bytes).err().unwrap_or_default(),
+        Err(e) => e.to_string(),
+    };
+    out(&mut env, r)
 }
 
 /// The contacts in `libraries` (a JSON array of names): `[{ns, id, values}]`, or `{"error"}`.
