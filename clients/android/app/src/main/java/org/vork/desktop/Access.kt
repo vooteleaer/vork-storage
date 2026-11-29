@@ -200,6 +200,8 @@ class AccessActivity : ComponentActivity() {
             val had = before?.optJSONArray("libraries")?.let { a -> (0 until a.length()).map { a.getString(it) } }
             chosen.addAll(had ?: all.filter { l ->
                 val f = l.optJSONArray("for")
+                // The user's own address book (`me`, ADR-0020) for a contacts app.
+                if (purpose == "contacts" && l.getString("name") == "me") return@filter true
                 // Made for what the app does, else every generic library (nothing chosen, ADR-0032).
                 if (f == null || f.length() == 0) true else (0 until f.length()).any { f.getString(it) == purpose }
             }.map { it.getString("name") })
