@@ -3753,18 +3753,22 @@ async fn handle(d: &Daemon, req: Request) -> Result<Response, String> {
         Request::NsJoin { ns, address, from, lazy } => {
             writable(&ns)?;
             if d.store.ns_info(&ns).map_err(|e| e.to_string())?.is_some() {
-                // Joined again while being left: the leave is called off and
-                // it's back; what was forgotten is fetched again as it's read.
+                // Joined again with the same address: its `--from` nodes are
+                // taken as peers (a join that named none finds the others),
+                // and a leave under way is called off: it's back, and what was
+                // forgotten is fetched again as it's read.
                 let same = current_addr(d, &ns).map(|a| a.to_string() == address.trim()).unwrap_or(false);
-                if same && d.leaving.lock().unwrap().contains(&ns) {
+                if !same {
+                    return Err(format!("{ns} already exists here"));
+                }
+                if d.leaving.lock().unwrap().contains(&ns) {
                     mark_leaving(d, &ns, false)?;
-                    d.store.add_ns_peers(&ns, &parse_peers(&from)?).map_err(|e| e.to_string())?;
-                    d.ns_wake.notify_one();
                     println!("{ns}: joined again while being left; the leave is called off");
                     save_keyring(d);
-                    return Ok(Response::Namespace(ns_view(d, &ns)?));
                 }
-                return Err(format!("{ns} already exists here"));
+                d.store.add_ns_peers(&ns, &parse_peers(&from)?).map_err(|e| e.to_string())?;
+                d.ns_wake.notify_one();
+                return Ok(Response::Namespace(ns_view(d, &ns)?));
             }
             let addr: ChannelAddr = address.parse().map_err(|e: vork_core::channel::ChannelError| e.to_string())?;
             // One library, one name here: joined again (heard twice, a link
@@ -3808,6 +3812,11 @@ async fn handle(d: &Daemon, req: Request) -> Result<Response, String> {
 
         Request::NsGrant { ns, writer, grant, from, keys, until } => {
             writable(&ns)?;
+            // A grant writes to the library: under a name not here it would
+            // start a new, empty one of that name.
+            if d.store.ns_info(&ns).map_err(|e| e.to_string())?.is_none() {
+                return Err(format!("no library {ns} here"));
+            }
             let w = parse_writer(&writer)?;
             let rights = if grant { vec![Right::Write, Right::Grant] } else { vec![Right::Write] };
             let limits = vork_core::ops::Limits { keys: (!keys.is_empty()).then(|| keys.into_iter().collect()), until };

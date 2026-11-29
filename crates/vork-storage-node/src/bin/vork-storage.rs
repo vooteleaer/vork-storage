@@ -20,6 +20,7 @@
 //!     vØrk storage [--store DIR] rec set LIB ID [KEY=VALUE]... [--unset KEY]... [--file PATH]
 //!     vØrk storage [--store DIR] rec get LIB ID | rec rm LIB ID
 //!     vØrk storage [--store DIR] rec import LIB < LINES   (one record per line of KEY=VALUE, 500 per transaction)
+//!     vØrk storage [--store DIR] rec copy LIB TO [TERM]...   (records and their content by reference, into library TO)
 //!     vØrk storage [--store DIR] rec history LIB ID
 //!     vØrk storage [--store DIR] query LIB [--at VERSION] [TERM]...
 //!     vØrk storage [--store DIR] query LIB KEY=VALUE... --search NODE   (through a search node's blind index)
@@ -74,7 +75,7 @@ fn usage() -> ! {
          vork [--store DIR] channel create NAME | channel publish NAME FILE [--compress] | channel publish-ns NAME LIB\n\
          vork [--store DIR] follow ADDRESS [--from NODE]... | channels\n\
          vork [--store DIR] rec add LIB [KEY=VALUE]... [--file PATH] | rec set LIB ID [KEY=VALUE]... [--unset KEY]... [--file PATH]\n\
-         vork [--store DIR] rec get LIB ID | rec rm LIB ID | rec history LIB ID | rec import LIB < LINES | query LIB[,LIB]... [--at VERSION] [TERM]... [--search NODE]\n\
+         vork [--store DIR] rec get LIB ID | rec rm LIB ID | rec history LIB ID | rec import LIB < LINES | rec copy LIB TO [TERM]... | query LIB[,LIB]... [--at VERSION] [TERM]... [--search NODE]\n\
          vork [--store DIR] library address LIB | library info LIB | library paths LIB | library checkpoint LIB | library search LIB | library verify LIB | library keep LIB all|rules | library copies LIB [N] | library join NAME ADDRESS [--from NODE]... [--lazy]\n\
          vork [--store DIR] library announce LIB [off] [--name LABEL] [--about TEXT] | heard | library leave LIB [--mine] | library delete LIB --yes\n\
          vork [--store DIR] library grant LIB WRITER [--grant] [--from NODE]... | library revoke LIB WRITER\n\
@@ -407,6 +408,33 @@ Covered ({}): {}", covered.len(), if covered.is_empty() { "none".into() } else {
             let sub = it.next().unwrap_or_else(|| usage());
             let ns = it.next().unwrap_or_else(|| usage());
             let rest: Vec<String> = it.collect();
+            if sub == "copy" {
+                // Records of library `ns` (those matching TERMs, or all) into
+                // library TO: their attributes, and their content and
+                // thumbnails by reference (the blocks are stored once), in
+                // transactions of 200.
+                let to = rest.first().cloned().unwrap_or_else(|| usage());
+                let terms = rest[1..].to_vec();
+                let found = client.records(libvork::Request::Query { ns: ns.clone(), terms, at: None }).await.unwrap_or_else(|e| fail(format!("{ns}: {e}")));
+                let mut copied = 0usize;
+                for chunk in found.chunks(200) {
+                    let steps = chunk.iter().map(|r| libvork::TxStep::Create { attrs: r.attrs.clone(), data: None }).collect();
+                    let made = client.records(libvork::Request::Transaction { ns: to.clone(), steps }).await.unwrap_or_else(|e| fail(format!("{to}: {e}")));
+                    let steps: Vec<_> = made
+                        .iter()
+                        .zip(chunk)
+                        .filter(|(_, r)| !r.blocks.is_empty())
+                        .map(|(m, r)| libvork::TxStep::Set { id: m.id.clone(), attrs: Vec::new(), unset: Vec::new(), data: None, blocks: Some(r.blocks.clone()) })
+                        .collect();
+                    if !steps.is_empty() {
+                        client.records(libvork::Request::Transaction { ns: to.clone(), steps }).await.unwrap_or_else(|e| fail(format!("{to}: {e}")));
+                    }
+                    copied += chunk.len();
+                    eprintln!("{copied}/{}", found.len());
+                }
+                println!("{copied} record(s) copied from {ns} to {to}");
+                return;
+            }
             if sub == "import" {
                 // One record per input line (KEY=VALUE pairs, separated by
                 // tabs, or by spaces when there are no tabs), in transactions
