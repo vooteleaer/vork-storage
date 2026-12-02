@@ -91,6 +91,9 @@ fn cstring(s: &str) -> CString {
 }
 
 fn guard(name: &str, f: impl FnOnce() -> status_t) -> status_t {
+    // A panic's message and place in the module's log (it has no terminal).
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| std::panic::set_hook(Box::new(|info| log(&format!("panic: {info}")))));
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(s) => s,
         Err(_) => {
@@ -870,6 +873,8 @@ fn watch(v: Arc<Vol>) {
     }
     std::thread::spawn(move || {
         let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+        // In the runtime's context: a timeout is made before block_on runs it.
+        let _rt = rt.enter();
         let mut since = 0;
         while !v.unmounted.load(Ordering::Acquire) {
             let Ok(mut client) = rt.block_on(Client::connect(&v.store)) else {

@@ -147,6 +147,9 @@ impl Volume {
     }
 
     fn call(&mut self, req: Request) -> Result<Response, String> {
+        // In the runtime's context: a timeout is made (with its timer) before
+        // block_on runs it, and panicked outside one (tokio 1.5x).
+        let _rt = self.rt.enter();
         let limit = limit(&req, self.mount.wait);
         if self.stale {
             self.client = self.rt.block_on(tokio::time::timeout(Duration::from_secs(10), Client::connect(&self.mount.store)))
