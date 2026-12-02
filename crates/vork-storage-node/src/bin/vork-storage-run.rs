@@ -109,9 +109,10 @@ fn main() {
         let _ = std::fs::write(&stop_file, b"");
         let lock = store.join("run.lock");
         for _ in 0..600 {
-            match std::fs::OpenOptions::new().write(true).open(&lock) {
-                Ok(f) if f.try_lock().is_ok() => break,
-                Err(_) => break,
+            match std::fs::OpenOptions::new().write(true).open(&lock).map(|f| f.try_lock()) {
+                Ok(Ok(())) | Err(_) => break,
+                // No file locks here (Haiku): the running one takes the stop file away when done.
+                Ok(Err(std::fs::TryLockError::Error(_))) if !stop_file.exists() => break,
                 _ => std::thread::sleep(Duration::from_millis(100)),
             }
         }
@@ -122,8 +123,11 @@ fn main() {
     std::fs::create_dir_all(&logs).unwrap_or_else(|e| panic!("{}: {e}", logs.display()));
     // One per store: held while it runs.
     let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(store.join("run.lock")).expect("lock file");
-    if lock.try_lock().is_err() {
-        return; // another runs them already (its stop asked for, if it was, stays asked)
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => return, // another runs them already (its stop asked for, if it was, stays asked)
+        // A system without file locks (Haiku): one is started per login by its launch job.
+        Err(std::fs::TryLockError::Error(e)) => eprintln!("run.lock not locked ({e}): running without it"),
     }
     // A stop asked of one that ran before: not of this one.
     let _ = std::fs::remove_file(&stop_file);

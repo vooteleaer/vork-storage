@@ -94,12 +94,17 @@ pub fn parse_status(json: &str) -> Result<Network, String> {
     })
 }
 
+/// The node's control endpoint (on Haiku, where its package keeps it).
+fn control_endpoint() -> String {
+    libvork::node_socket("VORK_CONTROL", "control.sock").unwrap_or_else(vork_api::default_control_endpoint)
+}
+
 /// What's said when no node answers.
 pub const NO_NODE: &str = "the vØrk node isn't running on this device";
 
 /// Asks the node how it is.
 pub fn network() -> Network {
-    let endpoint = vork_api::default_control_endpoint();
+    let endpoint = control_endpoint();
     match vork_api::control_request(&endpoint, r#"{"cmd":"status"}"#) {
         Ok(answer) => parse_status(&answer).unwrap_or_else(|e| Network { error: Some(e), ..Default::default() }),
         Err(_) => Network { error: Some(NO_NODE.into()), ..Default::default() },
@@ -108,7 +113,7 @@ pub fn network() -> Network {
 
 /// Whether the node answers.
 pub fn node_up() -> bool {
-    vork_api::control_request(&vork_api::default_control_endpoint(), r#"{"cmd":"status"}"#).is_ok()
+    vork_api::control_request(&control_endpoint(), r#"{"cmd":"status"}"#).is_ok()
 }
 
 /// One line saying how the node is.
@@ -270,7 +275,7 @@ pub fn config_remove(text: &str, peer: &str) -> Result<String, String> {
 /// Asks the running node to connect to `peer` now.
 fn dial(peer: &str) {
     let req = serde_json::json!({ "cmd": "peer", "addr": peer }).to_string();
-    let _ = vork_api::control_request(&vork_api::default_control_endpoint(), &req);
+    let _ = vork_api::control_request(&control_endpoint(), &req);
 }
 
 /// Adds a connection to another vØrk node (`name` is only a label; the

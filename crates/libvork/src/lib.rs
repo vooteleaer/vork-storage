@@ -902,6 +902,19 @@ impl Status {
     }
 }
 
+/// The vØrk node's socket (`api.sock`, `control.sock`) where vork-api 0.7.0
+/// doesn't look for it: Haiku's vork package keeps the node's state in
+/// `~/config/settings/vork/state`. None elsewhere, when `var` (`VORK_API`,
+/// `VORK_CONTROL`) names one, or when it isn't there; vork-api's own choice
+/// then.
+pub fn node_socket(var: &str, name: &str) -> Option<String> {
+    if !cfg!(target_os = "haiku") || std::env::var_os(var).is_some() {
+        return None;
+    }
+    let p = PathBuf::from(std::env::var_os("HOME")?).join("config/settings/vork/state").join(name);
+    p.exists().then(|| p.to_string_lossy().into_owned())
+}
+
 /// Where the daemon keeps its store (and endpoint) unless told otherwise:
 /// `$VORK_STORE`, else `$XDG_DATA_HOME/vork-storage` or
 /// `~/.local/share/vork-storage` (Unix), `%LOCALAPPDATA%\vork-storage`

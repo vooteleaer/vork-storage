@@ -2284,7 +2284,7 @@ async fn serve(store: Arc<SlabStore>, identity: node::IdentitySecret, endpoint: 
     let identity_bytes: [u8; 64] = identity;
     // On the machine's vØrk node (ADR-0022), waited for if it isn't running yet.
     libvork::set_starting(&args.store, "joining vØrk", None, now_ms());
-    let api_endpoint = vork_api::default_endpoint();
+    let api_endpoint = libvork::node_socket("VORK_API", "api.sock").unwrap_or_else(vork_api::default_endpoint);
     let wait_store = args.store.clone();
     let mut said = false;
     let (net, mut net_events) = Net::connect(&api_endpoint, move |why| {
