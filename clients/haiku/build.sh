@@ -27,8 +27,8 @@ g++ -O2 -std=c++17 -Wall -o "$OUT/vork" "$HERE/app/VorkApp.cpp" \
 rc -o "$HERE/build/vork-storage.rsrc" "$HERE/app/vork-storage.rdef"
 xres -o "$OUT/vork" "$HERE/build/vork-storage.rsrc"
 mimeset -f "$OUT/vork"
-# The programs, in its bin/ folder as a package has them: vorkd, its pages
-# in the vØrk dashboard (vork-web), the vork-storage command and
+# The programs, in its bin/ folder as a package has them: vorkd, its page
+# for a browser (vork-web), the extractor, the vork-storage command and
 # vork-storage-run, which keeps them running, built in this repository
 # (cargo build --release -p vork-storage-node -p vork-web -p vork-extract). The vØrk node
 # is the vork package's.

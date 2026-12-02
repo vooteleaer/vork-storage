@@ -9,7 +9,7 @@ its storage, libraries, libraries heard on the network), the network
 - `app/`: the BeAPI app over it; `BJson` reads the answers into BMessages,
   and the core's blocking calls run in a looper of their own.
 - `launch/vork-storage`: vØrk storage (`x-vnd.vork-storage-daemon`,
-  `vork-storage-run`, which keeps vorkd and vork-web running) as a
+  `vork-storage-run`, which keeps vorkd and vork-extractd running) as a
   launch_daemon job after the vØrk node's (`x-vnd.vork-node`, from the vork
   package). The utility starts, stops and restarts both with `launch_roster`.
 - The Deskbar replicant (in the app): the shared status icon in the tray, its
@@ -23,8 +23,8 @@ its storage, libraries, libraries heard on the network), the network
     pkgman install rust_bin gcc haiku_devel
     clients/haiku/build.sh
 
-in this repository (`cargo build --release -p vork-storage-node -p vork-web`
-first). The result is an app folder, `clients/haiku/build/vork`: `vork` (the
+in this repository (`cargo build --release -p vork-storage-node -p vork-web
+-p vork-extract -p vork-haikufs` first, with the patched crates below). The result is an app folder, `clients/haiku/build/vork`: `vork` (the
 app), `lib/libvork_desktop.so`, and `bin/` with `vorkd`, `vork-web`,
 `vork-storage` and `vork-storage-run` when they are built.
 

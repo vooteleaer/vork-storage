@@ -2,7 +2,7 @@
 # Makes vork_storage-<version>-x86_64.hpkg: vØrk storage for Haiku, beside
 # the vork package (vØrk the network, packaging/haiku), which it requires.
 # From the app folder build.sh made: the status utility with its library,
-# vorkd, vork-web (its pages in the vØrk dashboard), the vork-storage
+# vorkd, vork-web (its page in a browser, for who wants it), the vork-storage
 # command (on the PATH), vork-storage-run as a launch_daemon job at login
 # (after the node's), the userlandfs module that makes each library a volume
 # (vorkd mounts every library in ~/vork once the desktop is up), and an
@@ -26,7 +26,7 @@ ARCH=x86_64
 # with it, else a build towards it, counted in commits (given as REVISION
 # where the sources are copied without .git). Haiku's has a revision after
 # a dash and no other dashes: 0.4.0-1, 0.4.0~dev.180-1.
-V=$(awk '/^\[package\]/{p=1} p&&/^version = /{gsub(/"|\r/,"",$3); print $3; exit}' "$REPO/Cargo.toml")
+V=$(awk '/^\[(workspace\.)?package\]/{p=1} p&&/^version = /{gsub(/"|\r/,"",$3); print $3; exit}' "$REPO/Cargo.toml")
 COUNT=${REVISION:-$(git -C "$REPO" rev-list --count HEAD 2>/dev/null)}
 if [ "$(git -C "$REPO" tag --points-at HEAD 2>/dev/null | grep -x "v$V")" = "v$V" ]; then
 	VERSION=$V-1
@@ -34,7 +34,7 @@ else
 	VERSION=$V~dev.${COUNT:?no REVISION (the commit count)}-1
 fi
 
-for f in vork lib/libvork_desktop.so bin/vorkd bin/vork-storage bin/vork-storage-run bin/vork-web add-ons/vork-haikufs; do
+for f in vork lib/libvork_desktop.so bin/vorkd bin/vork-storage bin/vork-storage-run bin/vork-web bin/vork-extractd add-ons/vork-haikufs; do
 	[ -f "$APP/$f" ] || { echo "missing $APP/$f: build it first" >&2; exit 1; }
 done
 
@@ -78,8 +78,8 @@ summary			"vØrk storage: your files on your own devices, over vØrk"
 description		"vØrk storage keeps libraries of files (photos, music, documents) on your \
 own devices, encrypted, copied between them over vØrk: no cloud and no account.
 
-Each library is a volume in ~/vork; its pages are in the vØrk dashboard, and \
-its status utility in the Deskbar's Applications menu. It starts at login, \
+Each library is a volume in ~/vork, and its status and settings utility is in \
+the Deskbar's Applications menu. It starts at login, \
 after the vØrk node; the store is ~/config/var/vork-storage. A prototype: the \
 storage format still changes between versions."
 packager		"vØrk <https://github.com/vooteleaer/vork>"
