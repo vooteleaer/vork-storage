@@ -55,7 +55,7 @@ The details are in the [architecture](docs/01-architecture.md).
 - **Android:** `vork-storage-<version>.apk`, beside the vØrk app: it runs on that app's node.
 - **Docker and NAS (TrueNAS SCALE):** [`packaging/docker/storage.yaml`](packaging/docker/storage.yaml), beside a vØrk node; its page is on port 8741, opened once with the pairing link from its log.
 - **Home Assistant:** the **vØrk storage** add-on in [vork-home-assistant](https://github.com/vooteleaer/vork-home-assistant), beside its vØrk add-on: its page in Home Assistant's sidebar.
-- **Haiku:** build from source for now.
+- **Haiku:** `vork_storage-<version>-1-x86_64.hpkg` (with vØrk's own `vork` package): `pkgman install` it and log in again; it starts at login, **vØrk storage** is in the Deskbar's Applications menu and tray, and each library is a volume in `~/vork`.
 - **From source**, and everything the `vork-storage` command can do: [using vØrk storage from the command line](docs/10-command-line.md).
 
 ---
@@ -134,7 +134,7 @@ See the [vision](docs/00-vision.md).
 | Linux | `vorkd` on the machine's vØrk node, FUSE mount with xattrs and query folders, local web gateway, its window | prototype works, released (`.deb`, Docker) |
 | Windows | Explorer folder (Cloud Files: placeholders fetched on open), a per-user installer that keeps storage running from login | prototype works, released |
 | Its app | its own window on Windows and Linux (`vork-storage-window`), its own page on a NAS and in Home Assistant (`vork-web`), the Android app | prototype works |
-| Haiku | Libraries as volumes with native attributes and live queries in Tracker | prototype works; package coming |
+| Haiku | Libraries as volumes with native attributes and live queries in Tracker | prototype works, released (`.hpkg`) |
 | Android | `vorkd` inside an app, beside the vØrk app | prototype works, released |
 
 See the [prototype plan](docs/05-prototype-plan.md).

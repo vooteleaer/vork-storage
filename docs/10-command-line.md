@@ -8,7 +8,7 @@ vØrk storage runs on Linux, Windows, Android and Haiku, on the machine's vØrk 
 
 **Windows 10 and 11:** run `vork-storage-<version>.msi` (see the [README](../README.md#try-it)). It installs for the current user, no administrator needed: the programs in `%LOCALAPPDATA%\Programs\vork-storage`, on the PATH, and `vork-storage-run` started at login, which keeps `vorkd`, its dashboard pages (`vork-web --dashboard`) and the Explorer folders (`vork-cloudfiles --all`) running. Uninstall from Apps & features; your store stays.
 
-**Linux (`.deb`), Docker, Haiku, Android:** installers are coming. Until then, from source.
+**Installers** for Windows, Debian/Ubuntu, Android, Docker, Home Assistant and Haiku are on the [releases page](https://github.com/vooteleaer/vork-storage/releases).
 
 **From source:**
 
