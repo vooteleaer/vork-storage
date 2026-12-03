@@ -984,7 +984,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 [[package]]
 name = "vork-api"
 version = "0.0.1"
-source = "git+https://github.com/vooteleaer/vork?tag=v0.7.0#fcf8f089d63bf6cba5f2224ef5589607088d5dc0"
+source = "git+https://github.com/vooteleaer/vork?tag=v0.8.0#7b85e7ebfb1a28736b75315337948542d55c0c0f"
 dependencies = [
  "libc",
  "tokio",
@@ -992,7 +992,7 @@ dependencies = [
 
 [[package]]
 name = "vork-calendar-core"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "chrono",
  "libvork",
@@ -1001,7 +1001,7 @@ dependencies = [
 
 [[package]]
 name = "vork-contacts-core"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "image",
  "libvork",
