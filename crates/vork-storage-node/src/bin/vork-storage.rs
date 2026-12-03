@@ -1279,11 +1279,25 @@ fn attr(arg: &str) -> (String, libvork::AttrValue) {
                 .unwrap_or_else(|_| libvork::AttrValue::Str(v.to_string())),
         }
     };
+    // Commas inside quotes are text: `"A, B","C",` is two names.
+    let mut parts = vec![String::new()];
+    let mut quoted = false;
+    for c in v.chars() {
+        match c {
+            '"' => quoted = !quoted,
+            ',' if !quoted => {
+                parts.push(String::new());
+                continue;
+            }
+            _ => {}
+        }
+        parts.last_mut().unwrap().push(c);
+    }
     // One comma is part of the text ("Lily, Rosemary and the Jack of Hearts"):
-    // a list needs a trailing comma or more than one.
-    let is_list = !v.starts_with('"') && (v.ends_with(',') || v.matches(',').count() > 1);
+    // a list needs a trailing comma, more than one, or quoted items.
+    let is_list = parts.len() > 1 && (v.ends_with(',') || parts.len() > 2 || v.starts_with('"'));
     let value = if is_list {
-        libvork::AttrValue::List(v.split(',').filter(|s| !s.is_empty()).map(scalar).collect())
+        libvork::AttrValue::List(parts.iter().filter(|s| !s.is_empty()).map(|s| scalar(s)).collect())
     } else {
         scalar(v)
     };
@@ -1560,6 +1574,9 @@ mod tests {
         assert_eq!(super::attr("tags=a,").1, List(vec![s("a")]));
         assert_eq!(super::attr("n=1,2,3").1, List(vec![Int(1), Int(2), Int(3)]));
         assert_eq!(super::attr("q=\"a,b,c\"").1, s("a,b,c"));
+        assert_eq!(super::attr("album=\"Cafa demo\",\"Cafa tech\",").1, List(vec![s("Cafa demo"), s("Cafa tech")]));
+        assert_eq!(super::attr("album=\"A, B\",\"2024\"").1, List(vec![s("A, B"), s("2024")]));
+        assert_eq!(super::attr("album=\"Budapest\"").1, s("Budapest"));
     }
 
     #[test]
