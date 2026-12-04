@@ -8062,13 +8062,26 @@ async fn place_all(d: &Daemon) -> Result<(), String> {
     Ok(())
 }
 
-/// Leases `files` to `peer` (one holder's part of a placement pass).
+/// One holder's part of a placement pass, at most: this many chunks (about
+/// 4 GiB of 16 KiB chunks); the files after them wait for the next pass,
+/// 20 s on. Listed whole, a 120 GB import (9 million chunks, their tokens
+/// and files, for two holders at once) took 7 GB of memory before the first
+/// lease, ran a NAS out of it, and kept upkeep waiting for the day the
+/// pushes would take.
+const PLACE_PASS_CHUNKS: usize = 256 * lease::MAX_CHUNKS;
+
+/// Leases `files` to `peer` (one holder's part of a placement pass), the
+/// first [`PLACE_PASS_CHUNKS`] of their chunks.
 async fn place_at(d: &Daemon, peer: PeerId, files: Vec<FileRef>) -> Result<(), String> {
     {
         // Union of the files' chunks: shared chunks (versions) are listed once.
         let mut roots: HashMap<Cid, Vec<Cid>> = HashMap::new();
         let mut chunks: Vec<(Cid, ChunkToken)> = Vec::new();
+        let mut taken = 0;
         for f in &files {
+            if chunks.len() >= PLACE_PASS_CHUNKS {
+                break;
+            }
             for (cid, token) in file_chunks(&d.store, f)? {
                 let r = roots.entry(cid).or_default();
                 if r.is_empty() {
@@ -8076,7 +8089,9 @@ async fn place_at(d: &Daemon, peer: PeerId, files: Vec<FileRef>) -> Result<(), S
                 }
                 r.push(f.root);
             }
+            taken += 1;
         }
+        let files = &files[..taken];
         let hops = d.store.storage_nodes().unwrap_or_default().iter().find(|n| n.peer == peer).map_or(0, |n| n.hops);
         // Its announce says it can't take this much: no link, no lease.
         let need = chunks.len() as u64 * vork_store::LEASE_CHUNK_ESTIMATE;
