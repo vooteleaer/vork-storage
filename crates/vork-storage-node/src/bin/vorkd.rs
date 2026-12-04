@@ -7887,6 +7887,7 @@ async fn lease_upkeep(d: Arc<Daemon>) {
     let mut tick = tokio::time::interval(Duration::from_secs(30));
     let mut proved: HashMap<PeerId, Instant> = HashMap::new();
     let mut last: Option<Instant> = None;
+    let mut placing = Placing::default();
     loop {
         tokio::select! {
             _ = d.upkeep_wake.notified() => {}
@@ -7926,7 +7927,7 @@ async fn lease_upkeep(d: Arc<Daemon>) {
                 }
             }
         }
-        if let Err(e) = place_all(&d).await {
+        if let Err(e) = place_all(&d, &mut placing).await {
             eprintln!("placement: {e}");
         }
     }
@@ -7979,8 +7980,27 @@ fn met(risk: f64, target: f64) -> bool {
 /// into mixed leases sorted by CID, so a holder sees neither file boundaries
 /// nor chunk order. Data goes by push, so readers' copies (cache, never
 /// served) can be placed too, and holders don't learn who sent it.
-async fn place_all(d: &Daemon) -> Result<(), String> {
+/// What placement still has to do: the files a plan bound for each holder
+/// that its passes haven't leased yet, and when that plan was made.
+#[derive(Default)]
+struct Placing {
+    left: std::collections::BTreeMap<PeerId, Vec<FileRef>>,
+    planned: Option<Instant>,
+}
+
+/// A plan is carried over between passes at most this long; then every
+/// file is reviewed again (lapsed leases, trims, holders that came or went).
+const PLAN_KEPT: Duration = Duration::from_secs(600);
+
+async fn place_all(d: &Arc<Daemon>, placing: &mut Placing) -> Result<(), String> {
     let pass = Instant::now();
+    // What the last plan left: leased first, without reviewing every file
+    // again (minutes with a large library, for each 4 GiB a holder takes).
+    if !placing.left.is_empty() && placing.planned.is_some_and(|t| t.elapsed() < PLAN_KEPT) {
+        let plan = std::mem::take(&mut placing.left);
+        return place_plan(d, plan, placing).await;
+    }
+    placing.left.clear();
     // Silent for a day: gone (test nodes, replaced identities). Otherwise
     // they pile up as candidates, each costing a 20 s link attempt.
     if let Ok(n) = d.store.forget_silent_storage_nodes(now_ms(), |s| FORGET_SILENT_MS.max(10 * s.announce_s as u64 * 1000))
@@ -7988,30 +8008,17 @@ async fn place_all(d: &Daemon) -> Result<(), String> {
     {
         println!("placement: forgot {n} storage node(s) silent for a day");
     }
-    let mut plan: std::collections::BTreeMap<PeerId, Vec<FileRef>> = Default::default();
-    let mut ranked: Option<Vec<(f64, vork_store::StorageNode)>> = None;
-    let mut short = 0;
-    let wanted = copies_wanted(d);
     let sites = node_sites(d);
-    // Read once: per file, this was every lease for every file (minutes with
-    // the map libraries, the runtime starved meanwhile).
-    let (all_leases, by_root) = d.store.own_leases_by_root().map_err(|e| e.to_string())?;
-    for (i, file) in d.store.needed_files().map_err(|e| e.to_string())?.into_iter().enumerate() {
-        // A pass over many files is long: let the runtime's other work in.
-        if i % 64 == 63 {
-            tokio::task::yield_now().await;
-        }
-        let want = wanted.get(&file.root).map_or(Copies::Default, |&n| Copies::Exactly(n));
-        let leases: Vec<&OwnLease> = by_root.get(&file.root).map_or(Vec::new(), |l| l.iter().map(|&i| &all_leases[i]).collect());
-        let Some(Need { mut risk, holders, own, mut elsewhere }) = review(d, &file, want, &sites, &leases)? else { continue };
-        // Not all here (a storage-less node's file, only cached and evicted):
-        // nothing to place from; its holders keep it meanwhile.
-        if file_chunks(&d.store, &file).is_err() {
-            continue;
-        }
-        if ranked.is_none() {
-            ranked = Some(rank_candidates(d).await?);
-        }
+    // Every file reviewed off the runtime: with many files it takes minutes
+    // of reading the store, and the API and sync would wait meanwhile.
+    let needs = {
+        let (d, sites) = (d.clone(), sites.clone());
+        tokio::task::spawn_blocking(move || needing(&d, &sites)).await.map_err(|e| e.to_string())??
+    };
+    let mut plan: std::collections::BTreeMap<PeerId, Vec<FileRef>> = Default::default();
+    let mut short = 0;
+    let ranked = if needs.is_empty() { Vec::new() } else { rank_candidates(d).await? };
+    for (file, want, Need { mut risk, holders, own, mut elsewhere }) in needs {
         let mut copies = holders.len() + 1;
         let floor = want.floor(d, own);
         let mut chosen: Vec<PeerId> = Vec::new();
@@ -8021,7 +8028,7 @@ async fn place_all(d: &Daemon) -> Result<(), String> {
         // place beat two; the one elsewhere follows when such a node is heard
         // (and a surplus copy here is trimmed then).
         for pass in 0..2 {
-            for (_, n) in ranked.as_deref().unwrap_or_default() {
+            for (_, n) in &ranked {
                 let count_met = copies >= floor && (matches!(want, Copies::Exactly(_)) || met(risk, d.loss_target));
                 if (pass == 0 && want.enough(d, risk, copies, own, elsewhere)) || (pass == 1 && count_met) {
                     break;
@@ -8051,15 +8058,55 @@ async fn place_all(d: &Daemon) -> Result<(), String> {
         let site = if d.site.is_some() { ", or none at another site" } else { "" };
         println!("placement: {short} file(s) below their number of copies{site}: not enough storage nodes reachable now");
     }
-    // Every holder at once: each over its own link, none waits for another.
     if !plan.is_empty() {
         println!("placement: planned {} file(s) for {} holder(s) in {:.1} s", plan.values().map(Vec::len).sum::<usize>(), plan.len(), pass.elapsed().as_secs_f64());
     }
-    let jobs = plan.into_iter().map(|(peer, files)| place_at(d, peer, files));
-    for r in futures_util::future::join_all(jobs).await {
-        r?;
+    placing.planned = Some(Instant::now());
+    place_plan(d, plan, placing).await
+}
+
+/// Every file that needs more copies, with the copies it wants and why:
+/// [`review`] of each needed file, as one pass reads them.
+fn needing(d: &Daemon, sites: &HashMap<PeerId, Option<vork_core::announce::SiteTag>>) -> Result<Vec<(FileRef, Copies, Need)>, String> {
+    let wanted = copies_wanted(d);
+    // Read once: per file, this was every lease for every file (minutes with
+    // the map libraries, the runtime starved meanwhile).
+    let (all_leases, by_root) = d.store.own_leases_by_root().map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for file in d.store.needed_files().map_err(|e| e.to_string())? {
+        if stopping() {
+            break;
+        }
+        let want = wanted.get(&file.root).map_or(Copies::Default, |&n| Copies::Exactly(n));
+        let leases: Vec<&OwnLease> = by_root.get(&file.root).map_or(Vec::new(), |l| l.iter().map(|&i| &all_leases[i]).collect());
+        let Some(need) = review(d, &file, want, sites, &leases)? else { continue };
+        // Not all here (a storage-less node's file, only cached and evicted):
+        // nothing to place from; its holders keep it meanwhile.
+        if file_chunks(&d.store, &file).is_err() {
+            continue;
+        }
+        out.push((file, want, need));
     }
-    Ok(())
+    Ok(out)
+}
+
+/// Every holder's part of a plan at once, each over its own link, none
+/// waiting for another; what each didn't take this pass is kept for the next.
+async fn place_plan(d: &Daemon, plan: std::collections::BTreeMap<PeerId, Vec<FileRef>>, placing: &mut Placing) -> Result<(), String> {
+    let jobs = plan.into_iter().map(|(peer, files)| async move { (peer, place_at(d, peer, files).await) });
+    let mut failed = None;
+    for (peer, r) in futures_util::future::join_all(jobs).await {
+        match r {
+            Ok(left) if !left.is_empty() => {
+                placing.left.insert(peer, left);
+            }
+            Ok(_) => {}
+            Err(e) => {
+                failed.get_or_insert(e);
+            }
+        }
+    }
+    failed.map_or(Ok(()), Err)
 }
 
 /// One holder's part of a placement pass, at most: this many chunks (about
@@ -8071,42 +8118,61 @@ async fn place_all(d: &Daemon) -> Result<(), String> {
 const PLACE_PASS_CHUNKS: usize = 256 * lease::MAX_CHUNKS;
 
 /// Leases `files` to `peer` (one holder's part of a placement pass), the
-/// first [`PLACE_PASS_CHUNKS`] of their chunks.
-async fn place_at(d: &Daemon, peer: PeerId, files: Vec<FileRef>) -> Result<(), String> {
+/// first [`PLACE_PASS_CHUNKS`] of their chunks: the files left for the next
+/// pass, if the holder took these (none if it didn't: the next plan picks
+/// another).
+async fn place_at(d: &Daemon, peer: PeerId, mut files: Vec<FileRef>) -> Result<Vec<FileRef>, String> {
     {
         // Union of the files' chunks: shared chunks (versions) are listed once.
         let mut roots: HashMap<Cid, Vec<Cid>> = HashMap::new();
         let mut chunks: Vec<(Cid, ChunkToken)> = Vec::new();
         let mut taken = 0;
-        for f in &files {
+        let mut gone = Vec::new();
+        for (i, f) in files.iter().enumerate() {
             if chunks.len() >= PLACE_PASS_CHUNKS {
                 break;
             }
-            for (cid, token) in file_chunks(&d.store, f)? {
+            taken += 1;
+            // Deleted or evicted since the plan was made: nothing to send.
+            let Ok(fc) = file_chunks(&d.store, f) else {
+                gone.push(i);
+                continue;
+            };
+            for (cid, token) in fc {
                 let r = roots.entry(cid).or_default();
                 if r.is_empty() {
                     chunks.push((cid, token));
                 }
                 r.push(f.root);
             }
-            taken += 1;
         }
-        let files = &files[..taken];
+        let left = files.split_off(taken);
+        for i in gone.into_iter().rev() {
+            files.remove(i);
+        }
+        if files.is_empty() {
+            return Ok(left);
+        }
+        let files = &files[..];
         let hops = d.store.storage_nodes().unwrap_or_default().iter().find(|n| n.peer == peer).map_or(0, |n| n.hops);
         // Its announce says it can't take this much: no link, no lease.
         let need = chunks.len() as u64 * vork_store::LEASE_CHUNK_ESTIMATE;
         if let Some(room) = d.offers.lock().unwrap().get(&peer).copied().filter(|room| *room < need) {
             println!("placement: <{}> offers room for about {room} B, {need} B needed: not offering there", hex(&peer));
             d.store.avoid_storage_node(&peer, now_ms() + 3_600_000).map_err(|e| e.to_string())?;
-            return Ok(());
+            return Ok(Vec::new());
         }
         match lease_to(d, &peer, &sorted(&chunks), &roots, &[]).await {
-            Ok(true) => println!(
-                "placement: {} file(s), {} chunk(s) kept at <{}> ({hops} hop(s)) in mixed lease(s)",
-                files.len(),
-                chunks.len(),
-                hex(&peer)
-            ),
+            Ok(true) => {
+                println!(
+                    "placement: {} file(s), {} chunk(s) kept at <{}> ({hops} hop(s)) in mixed lease(s){}",
+                    files.len(),
+                    chunks.len(),
+                    hex(&peer),
+                    if left.is_empty() { String::new() } else { format!(", {} left for the next pass", left.len()) }
+                );
+                return Ok(left);
+            }
             Ok(false) => d.store.avoid_storage_node(&peer, now_ms() + 3_600_000).map_err(|e| e.to_string())?,
             Err(e) => {
                 if !e.starts_with(DOWN) {
@@ -8116,7 +8182,7 @@ async fn place_at(d: &Daemon, peer: PeerId, files: Vec<FileRef>) -> Result<(), S
             }
         }
     }
-    Ok(())
+    Ok(Vec::new())
 }
 
 /// How long placement leaves a node alone after a link or a lease to it
