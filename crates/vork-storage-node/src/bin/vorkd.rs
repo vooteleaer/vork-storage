@@ -4655,11 +4655,12 @@ async fn sync_ns(d: &Daemon, ns: &str) -> Result<(), String> {
     let mut advanced = false;
     // A peer answered for the library this round.
     let mut answered = false;
+    let trace = std::env::var_os("VORKD_TRACE_SYNC").is_some();
     for peer in peers {
         let link = match d.link_to(&peer).await {
             Ok(l) => l,
             Err(e) => {
-                if !e.starts_with(DOWN) {
+                if !e.starts_with(DOWN) || trace {
                     eprintln!("library {ns}: <{}> unreachable: {e}", hex(&peer));
                 }
                 continue;
@@ -4691,6 +4692,9 @@ async fn sync_ns(d: &Daemon, ns: &str) -> Result<(), String> {
             };
             // No head here: an empty reply (Prns may deliver it as a short placeholder).
             if raw.len() != vork_core::channel::HEAD_LEN {
+                if trace {
+                    eprintln!("library {ns}: <{}> has no head of writer {}…", hex(&peer), &hex(&w)[..12]);
+                }
                 continue;
             }
             let mut head = Head::decode(&raw).map_err(|e| format!("bad head: {e}"))?;
@@ -4700,6 +4704,9 @@ async fn sync_ns(d: &Daemon, ns: &str) -> Result<(), String> {
             }
             let known = d.store.writer_head(&ns_id, &w).map_err(|e| e.to_string())?;
             let known_seq = known.as_ref().and_then(|k| Head::decode(&k.head).ok()).map(|k| k.seq);
+            if trace {
+                eprintln!("library {ns}: <{}> has writer {}… at {}, here {known_seq:?}", hex(&peer), &hex(&w)[..12], head.seq);
+            }
             if known_seq.is_some_and(|k| k >= head.seq) && !whole && !gaps.contains(&w) {
                 continue; // nothing newer (and never go back)
             }
