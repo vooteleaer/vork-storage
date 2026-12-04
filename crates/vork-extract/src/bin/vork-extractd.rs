@@ -1,4 +1,4 @@
-//! `vork-extractd [--store DIR] [--token-file FILE] [--via NODE] [--ns NS[,NS]] [--every SECS] [--once]`:
+//! `vork-extractd [--store DIR] [--token-file FILE] [--via NODE] [--ns NS[,NS]] [--every SECS] [--once] [--jobs N]`:
 //! watches the user's libraries and writes what's in new content as
 //! attributes (ADR-0023), as BeOS filled in a file's attributes when it
 //! arrived. An app of the user's own node like any other: with a token
@@ -18,7 +18,7 @@ use libvork::{AttrValue, Client, RecordView, Request, Response, TxStep};
 use vork_extract::{extract, is_extracted_key, marker, thumbnails, MARKER};
 
 fn usage() -> ! {
-    eprintln!("vork-extractd [--store DIR] [--token-file FILE] [--via NODE] [--ns NS[,NS]] [--every SECS] [--once]");
+    eprintln!("vork-extractd [--store DIR] [--token-file FILE] [--via NODE] [--ns NS[,NS]] [--every SECS] [--once] [--jobs N]");
     std::process::exit(2)
 }
 
@@ -247,9 +247,20 @@ fn writable(conn: &mut Conn, ns: &str) -> bool {
     }
 }
 
-/// Describes what's new in `ns`, up to [`TURN`] records: (described, failed,
-/// whether there's more).
-fn scan(conn: &mut Conn, ns: &str) -> Result<(usize, usize, bool), String> {
+/// Records described at once, each worker on a connection of its own
+/// (`--jobs`). One at a time, reading each picture whole and making its
+/// thumbnails in turn, a 30,000-photo import took days.
+const DEFAULT_JOBS: usize = 4;
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a tokio runtime")
+}
+
+/// Describes what's new in `ns`, up to [`TURN`] records, `jobs` at a time:
+/// (described, failed, whether there's more). The workers only read and
+/// store thumbnails; the attributes are committed here, [`BATCH`] at a time.
+fn scan(conn: &mut Conn, ns: &str, jobs: usize) -> Result<(usize, usize, bool), String> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
     let records = match conn.call(Request::Query { ns: ns.into(), terms: vec!["has:size".into()], at: None })? {
         Response::Records { records } => records,
         _ => return Ok((0, 0, false)),
@@ -257,32 +268,61 @@ fn scan(conn: &mut Conn, ns: &str) -> Result<(usize, usize, bool), String> {
     let mut more = false;
     let (mut done, mut failed) = (0, 0);
     let mut batch: Vec<(String, TxStep)> = Vec::new();
-    let mut since = std::time::Instant::now();
-    for r in &records {
-        if done + failed + batch.len() >= TURN {
-            more = true;
-            break;
-        }
-        match update(conn, ns, r) {
-            Ok(Some(step)) => {
-                if batch.is_empty() {
-                    since = std::time::Instant::now();
+    let next = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let (tx, rx) = std::sync::mpsc::channel::<(String, Result<Option<TxStep>, String>)>();
+        for _ in 0..jobs.max(1) {
+            let tx = tx.clone();
+            let (store, token, via) = (conn.store.clone(), conn.token.clone(), conn.via.clone());
+            let (records, next, stop) = (&records, &next, &stop);
+            s.spawn(move || {
+                let rt = runtime();
+                let client = match Conn::open(&rt, &store, &token, &via) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = tx.send(("(a worker's connection)".into(), Err(e)));
+                        return;
+                    }
+                };
+                let mut own = Conn { rt, client, store, token, via };
+                while !stop.load(Relaxed) {
+                    let Some(r) = records.get(next.fetch_add(1, Relaxed)) else { break };
+                    if tx.send((name_of(r), update(&mut own, ns, r))).is_err() {
+                        break;
+                    }
                 }
-                batch.push((name_of(r), step));
+            });
+        }
+        drop(tx);
+        let mut since = std::time::Instant::now();
+        for (name, result) in rx {
+            match result {
+                Ok(Some(step)) => {
+                    if batch.is_empty() {
+                        since = std::time::Instant::now();
+                    }
+                    batch.push((name, step));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    failed += 1;
+                    eprintln!("{ns} {name}: {e}");
+                }
             }
-            Ok(None) => {}
-            Err(e) => {
-                failed += 1;
-                eprintln!("{ns} {}: {e}", name_of(r));
+            if batch.len() >= BATCH || (!batch.is_empty() && since.elapsed() >= BATCH_TIME) {
+                let n = batch.len();
+                let ok = commit(conn, ns, &mut batch);
+                done += ok;
+                failed += n - ok;
+            }
+            // A turn's worth: what's under way finishes, nothing new starts.
+            if done + failed + batch.len() >= TURN && !stop.load(Relaxed) {
+                stop.store(true, Relaxed);
+                more = true;
             }
         }
-        if batch.len() >= BATCH || (!batch.is_empty() && since.elapsed() >= BATCH_TIME) {
-            let n = batch.len();
-            let ok = commit(conn, ns, &mut batch);
-            done += ok;
-            failed += n - ok;
-        }
-    }
+    });
     let n = batch.len();
     let ok = commit(conn, ns, &mut batch);
     done += ok;
@@ -301,7 +341,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let flag = |name: &str| args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone());
     for a in &args {
-        if a.starts_with("--") && !["--store", "--token-file", "--via", "--ns", "--every", "--once"].contains(&a.as_str()) {
+        if a.starts_with("--") && !["--store", "--token-file", "--via", "--ns", "--every", "--once", "--jobs"].contains(&a.as_str()) {
             usage();
         }
     }
@@ -313,8 +353,9 @@ fn main() {
     let every = Duration::from_secs(flag("--every").and_then(|s| s.parse().ok()).unwrap_or(5));
     let once = args.iter().any(|a| a == "--once");
     let via = flag("--via");
+    let jobs = flag("--jobs").and_then(|s| s.parse().ok()).filter(|&n| n >= 1).unwrap_or(DEFAULT_JOBS);
 
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a tokio runtime");
+    let rt = runtime();
     let client = loop {
         match Conn::open(&rt, &store, &token, &via) {
             Ok(c) => break c,
@@ -356,7 +397,7 @@ fn main() {
                 continue;
             }
             let mut more = false;
-            match scan(&mut conn, &ns) {
+            match scan(&mut conn, &ns, jobs) {
                 Ok((0, 0, _)) => {}
                 Ok((done, failed, m)) => {
                     more = m;
