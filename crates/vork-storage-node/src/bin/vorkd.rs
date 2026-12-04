@@ -8117,8 +8117,8 @@ async fn place_plan(d: &Daemon, plan: std::collections::BTreeMap<PeerId, Vec<Fil
 }
 
 /// One holder's part of a placement pass, at most: this many chunks (about
-/// 4 GiB of 16 KiB chunks); the files after them wait for the next pass,
-/// 20 s on. Listed whole, a 120 GB import (9 million chunks, their tokens
+/// 4 GiB of 16 KiB chunks), or the room it offers if that's less; the files
+/// after them wait for the next pass, 20 s on. Listed whole, a 120 GB import (9 million chunks, their tokens
 /// and files, for two holders at once) took 7 GB of memory before the first
 /// lease, ran a NAS out of it, and kept upkeep waiting for the day the
 /// pushes would take.
@@ -8135,16 +8135,24 @@ async fn place_at(d: &Daemon, peer: PeerId, mut files: Vec<FileRef>) -> Result<V
         let mut chunks: Vec<(Cid, ChunkToken)> = Vec::new();
         let mut taken = 0;
         let mut gone = Vec::new();
+        // At most what the holder says it has room for: a pass a chunk over
+        // its offer (4 GiB offered, 4 GiB and one file asked) is refused and
+        // the holder avoided for an hour.
+        let room = d.offers.lock().unwrap().get(&peer).map(|r| (*r / vork_store::LEASE_CHUNK_ESTIMATE) as usize);
+        let cap = room.map_or(PLACE_PASS_CHUNKS, |r| r.min(PLACE_PASS_CHUNKS));
         for (i, f) in files.iter().enumerate() {
-            if chunks.len() >= PLACE_PASS_CHUNKS {
-                break;
-            }
-            taken += 1;
             // Deleted or evicted since the plan was made: nothing to send.
             let Ok(fc) = file_chunks(&d.store, f) else {
+                taken += 1;
                 gone.push(i);
                 continue;
             };
+            // A file that would take the pass over: the next pass, unless
+            // it's the first (then the offer check below says no).
+            if !chunks.is_empty() && chunks.len() + fc.len() > cap {
+                break;
+            }
+            taken += 1;
             for (cid, token) in fc {
                 let r = roots.entry(cid).or_default();
                 if r.is_empty() {
