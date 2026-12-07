@@ -84,7 +84,9 @@ services:
     #     target: /libraries
     #     bind: { propagation: rshared, create_host_path: true }
   # Its page: anyone on the network may reach the port, only a browser
-  # let in by the pairing link may use it.
+  # let in by the pairing link may use it, or one of your own devices over
+  # vØrk (198.18.0.0/16: the node gives addresses there to its owner's
+  # devices only).
   vork-storage-web:
     <<: *storage
     container_name: vork-storage-web
@@ -96,6 +98,7 @@ services:
       VORK_WEB_LISTEN: 0.0.0.0:8741
       VORK_WEB_ALLOW: 0.0.0.0/0,::/0
       VORK_WEB_PAIRING: "1"
+      VORK_WEB_TRUST: 198.18.0.0/16
     command: ["/data/bin/vork-web", "--store", "/data/store"]
   # Describes new files (types, dates, thumbnails) as they come.
   vork-storage-extract:

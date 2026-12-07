@@ -2,7 +2,7 @@
 //! without a screen. One page and a JSON API over the same `core::api`
 //! calls the Android and Haiku front ends make.
 //!
-//!     vork-web [--listen ADDR:PORT] [--allow CIDR,…] [--host NAME,…] [--pairing] [--framed] [--media-token-file FILE] [--store DIR]
+//!     vork-web [--listen ADDR:PORT] [--allow CIDR,…] [--host NAME,…] [--pairing] [--trust CIDR,…] [--framed] [--media-token-file FILE] [--store DIR]
 //!     vork-web --pair-link            (prints the pairing link again)
 //!
 //! On a desktop, vØrk storage's own window (`vork-storage-window`) shows the
@@ -14,7 +14,11 @@
 //!   networks may use it.
 //! - `--pairing` (`VORK_WEB_PAIRING=1`), for networks others share too: a
 //!   browser is let in once by a pairing link printed in the log
-//!   (`/pair/<token>`), and then holds a session cookie.
+//!   (`/pair/<token>`), and then holds a session cookie. `--trust`
+//!   (`VORK_WEB_TRUST`) names networks let in without one: `198.18.0.0/16`
+//!   is the owner's own devices over vØrk (a node gives addresses there to
+//!   its owner's devices only; others get `198.19`), so on a machine whose
+//!   vØrk node is the owner's, their devices need no pairing link.
 //! - It's opened by an IP address or `localhost`; a name (`truenas.local`)
 //!   only if given with `--host` (`VORK_WEB_HOSTS`): another site's page
 //!   can't reach it through a name it points at this machine (DNS rebinding).
@@ -101,6 +105,8 @@ struct State {
     listen: String,
     /// Browsers must be let in by a pairing link (else the allowed networks are trusted).
     pairing: bool,
+    /// Networks let in without pairing.
+    trust: Vec<Net>,
     /// Names (besides IP addresses and `localhost`) it may be opened by.
     hosts: Vec<String>,
     /// Hashes of the sessions let in.
@@ -165,6 +171,9 @@ impl State {
 
     fn signed_in(&self, req: &Request) -> bool {
         if !self.pairing {
+            return true;
+        }
+        if req.remote_addr().is_some_and(|a| self.trust.iter().any(|n| n.contains(a.ip()))) {
             return true;
         }
         let Some(session) = cookie(req, COOKIE) else { return false };
@@ -308,6 +317,7 @@ const NOT_PAIRED: &str = r#"<!doctype html><meta charset="utf-8"><meta name="vie
 fn main() {
     let mut listen = std::env::var("VORK_WEB_LISTEN").unwrap_or_else(|_| "127.0.0.1:8741".into());
     let mut allow = std::env::var("VORK_WEB_ALLOW").unwrap_or_else(|_| "127.0.0.1/8,::1/128".into());
+    let mut trust = std::env::var("VORK_WEB_TRUST").unwrap_or_default();
     let mut print_link = false;
     let mut pairing = std::env::var("VORK_WEB_PAIRING").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("yes") || v.eq_ignore_ascii_case("true"));
     let mut hosts: Vec<String> = std::env::var("VORK_WEB_HOSTS").unwrap_or_default().split(',').map(|h| h.trim().to_string()).filter(|h| !h.is_empty()).collect();
@@ -322,6 +332,7 @@ fn main() {
             "--store" => std::env::set_var("VORK_STORE", args.next().expect("--store DIR")),
             "--pair-link" => print_link = true,
             "--pairing" => pairing = true,
+            "--trust" => trust = args.next().expect("--trust CIDR,…"),
             "--framed" => framed = true,
             "--media-token-file" => {
                 let f = args.next().expect("--media-token-file FILE");
@@ -329,7 +340,7 @@ fn main() {
             }
             "--host" => hosts.extend(args.next().expect("--host NAME,…").split(',').map(|h| h.trim().to_string()).filter(|h| !h.is_empty())),
             "-h" | "--help" => {
-                println!("vork-web [--listen ADDR:PORT] [--allow CIDR,…] [--host NAME,…] [--pairing] [--framed] [--media-token-file FILE] [--store DIR] | --pair-link");
+                println!("vork-web [--listen ADDR:PORT] [--allow CIDR,…] [--host NAME,…] [--pairing] [--trust CIDR,…] [--framed] [--media-token-file FILE] [--store DIR] | --pair-link");
                 return;
             }
             other => {
@@ -343,12 +354,16 @@ fn main() {
         eprintln!("vork-web: --allow: {e}");
         std::process::exit(2);
     });
+    let trust = parse_allow(&trust).unwrap_or_else(|e| {
+        eprintln!("vork-web: --trust: {e}");
+        std::process::exit(2);
+    });
     let dir = vork_desktop_core::default_store().join("web");
     std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
     let sessions = std::fs::read_to_string(dir.join("sessions")).unwrap_or_default().lines().map(str::to_string).collect();
     // A token too short to be one is none.
     let media_token = media_token.map(|t| t.trim().to_string()).filter(|t| t.len() >= 16);
-    let state = Arc::new(State { dir, allow, listen: listen.clone(), pairing, hosts, sessions: Mutex::new(sessions), media_token });
+    let state = Arc::new(State { dir, allow, listen: listen.clone(), pairing, trust, hosts, sessions: Mutex::new(sessions), media_token });
     if print_link {
         println!("{}", state.pair_link());
         return;
@@ -361,6 +376,10 @@ fn main() {
     println!("vork-web on http://{listen}/, for {}", nets.join(", "));
     if state.pairing {
         println!("pairing link (open it once in the browser to let in; a new one follows each use): {}", state.pair_link());
+        if !state.trust.is_empty() {
+            let t: Vec<String> = state.trust.iter().map(|n| format!("{}/{}", n.0, n.1)).collect();
+            println!("let in without pairing: {}", t.join(", "));
+        }
     } else {
         println!("no pairing: anyone on the allowed networks may use it (--pairing asks for a pairing link)");
     }
