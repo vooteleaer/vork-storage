@@ -20,4 +20,4 @@ cloud-filter = { path = "vendor/cloud-filter" }
 # against a checkout of vØrk beside this one instead:
 #     cargo build --config 'patch."https://github.com/vooteleaer/vork".vork-api.path="../vork/crates/vork-api"'
 [workspace.dependencies]
-vork-api = { git = "https://github.com/vooteleaer/vork", tag = "v0.8.0" }
+vork-api = { git = "https://github.com/vooteleaer/vork", tag = "v0.9.0" }
