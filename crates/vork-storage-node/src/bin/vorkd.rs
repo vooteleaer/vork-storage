@@ -5642,6 +5642,12 @@ async fn read_range_fetching(d: &Daemon, file: &FileRef, range: std::ops::Range<
 /// [`read_range_fetching`]) without reading it.
 async fn ensure_local(d: &Daemon, file: &FileRef, range: std::ops::Range<u64>, ns: Option<&str>, wait: Duration) -> Result<(), String> {
     let deadline = Instant::now() + wait;
+    // All here (the usual case): nothing to ask anyone. Finding whom to ask
+    // costs more than the read itself (a query of the library, and a look
+    // at every own lease), so it's left until something is missing.
+    if manifest::missing_for_range(&*d.store, file, range.clone()).map_err(|e| e.to_string())?.is_empty() {
+        return Ok(());
+    }
     let mut peers: Vec<PeerId> = match ns {
         // Its members, then the nodes they say hold copies (ADR-0035).
         Some(ns) => {
