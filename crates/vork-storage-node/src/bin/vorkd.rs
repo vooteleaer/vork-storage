@@ -1155,6 +1155,8 @@ struct Daemon {
     ns_seen: Mutex<HashMap<String, u64>>,
     /// Joined libraries still looking for a checkpoint to start from.
     ns_seeking: Mutex<std::collections::HashSet<String>>,
+    /// What a sync is fetching of each library's index now ([`NsView::index`]).
+    ns_progress: Mutex<HashMap<String, libvork::IndexProgress>>,
     /// When a storage-less node last tried to fetch its own chain back, per
     /// library: tried again only after a while (an old chain whose commits
     /// were never placed can't come back).
@@ -2365,6 +2367,7 @@ async fn serve(store: Arc<SlabStore>, identity: node::IdentitySecret, endpoint: 
         ns_cache: Mutex::new(HashMap::new()),
         ns_views: Mutex::new(HashMap::new()),
         own_tried: Mutex::new(HashMap::new()),
+        ns_progress: Mutex::new(HashMap::new()),
         ns_seeking: Mutex::new(if args.no_storage { store.ns_names().unwrap_or_default().into_iter().collect() } else { std::collections::HashSet::new() }),
         announced: Mutex::new(std::collections::HashSet::new()),
         announced_wake: Notify::new(),
@@ -4337,13 +4340,29 @@ fn parse_writer(s: &str) -> Result<[u8; 32], String> {
 /// seconds) or the library is busy now (being merged), else made anew.
 fn ns_view_now(d: &Daemon, ns: &str) -> Result<NsView, String> {
     let last = d.ns_views.lock().unwrap().get(ns).cloned();
-    if let Some((view, made)) = last {
+    if let Some((mut view, made)) = last {
         let busy = ns_entry_get(d, ns).is_some_and(|e| e.try_lock().is_err());
         if busy || made.elapsed() < NS_VIEW_FRESH {
+            // The progress as it is now, not as it was when the view was made.
+            view.index = d.ns_progress.lock().unwrap().get(ns).cloned();
             return Ok(view);
         }
     }
     ns_view(d, ns)
+}
+
+/// Says how far a sync has fetched `ns`'s index (shown as a progress bar).
+fn progress(d: &Daemon, ns: &str, step: &str, done: u64, total: Option<u64>) {
+    d.ns_progress.lock().unwrap().insert(ns.to_string(), libvork::IndexProgress { step: step.into(), done, total });
+}
+
+/// Clears a library's progress when the sync that set it ends, however it ends.
+struct ProgressDone<'a>(&'a Daemon, &'a str);
+
+impl Drop for ProgressDone<'_> {
+    fn drop(&mut self) {
+        self.0.ns_progress.lock().unwrap().remove(self.1);
+    }
 }
 
 /// How long a library's view is answered as it was.
@@ -4404,6 +4423,7 @@ fn ns_view_made(d: &Daemon, ns: &str) -> Result<NsView, String> {
             merged.nodes.values().filter_map(|n| own.get(n).map(|name| (hex(n), name.clone()))).collect()
         },
         last_seen_ms: d.ns_seen.lock().unwrap().get(ns).copied(),
+        index: d.ns_progress.lock().unwrap().get(ns).cloned(),
     })
 }
 
@@ -4636,6 +4656,7 @@ async fn sync_ns(d: &Daemon, ns: &str) -> Result<(), String> {
     if peers.is_empty() {
         return Ok(());
     }
+    let _progress = ProgressDone(d, ns);
     let (addr, own) = (current_addr(d, ns)?, own_writer(d, ns)?);
     let ns_id = addr.ns_id();
     let mut changed = false;
@@ -4744,7 +4765,9 @@ async fn sync_ns(d: &Daemon, ns: &str) -> Result<(), String> {
             if gaps.contains(&w) {
                 println!("library {ns}: writer {}…'s chain here has a gap; fetching it again", &hex(&w)[..12]);
             }
-            let got = match fetch_chain(d, link, &addr, (head.commit, seed), &w, floors.get(&w).copied(), held_to, walk).await {
+            // How many commits are coming, when it's known: from the version held to this one.
+            let expect = if walk == Walk::ToHeld { known_seq.map(|k| head.seq.saturating_sub(k)) } else { None };
+            let got = match fetch_chain(d, link, &addr, (head.commit, seed), &w, floors.get(&w).copied(), held_to, walk, Some((ns, expect))).await {
                 Ok(got) => got,
                 Err(e) => {
                     eprintln!("library {ns}: writer {}… from <{}>: {e}", &hex(&w)[..12], hex(&peer));
@@ -4956,7 +4979,15 @@ async fn fetch_chain(
     mut floor: Option<Cid>,
     held_to: Option<Cid>,
     walk: Walk,
+    // The library, for its progress, and how many commits are expected.
+    shown: Option<(&str, Option<u64>)>,
 ) -> Result<ChainFetch, String> {
+    let step = match walk {
+        Walk::ToCheckpoint => "Looking for where its history starts",
+        Walk::Whole => "Fetching its whole history",
+        Walk::ToHeld => "Fetching its changes",
+    };
+    let _progress = shown.map(|(ns, _)| ProgressDone(d, ns));
     let mut next = Some(last);
     let mut out = ChainFetch { commits: 0, checkpoint: None, stopped: "at the chain's start".into() };
     let mut seq = None;
@@ -5004,6 +5035,9 @@ async fn fetch_chain(
         }
         d.store.register_serving(&keep).map_err(|e| e.to_string())?;
         out.commits += 1;
+        if let Some((ns, expect)) = shown {
+            progress(d, ns, step, out.commits as u64, expect.map(|e| e.max(out.commits as u64)));
+        }
         if walk == Walk::ToCheckpoint && out.checkpoint.is_none() {
             let ops = manifest::read_all(&*d.store, &commit.root).ok().and_then(|b| OpsFile::decode(&b).ok());
             if let Some(f) = ops.and_then(|o| o.ops.iter().rev().find_map(|op| if let Op::Checkpoint(f) = op { Some(*f) } else { None })) {
@@ -5027,26 +5061,34 @@ async fn fetch_chain(
 /// Takes a fetched checkpoint as this node's starting point: fetches its
 /// state tree, checks that it loads, keeps it and resumes from it.
 async fn install_checkpoint(d: &Daemon, ns: &str, link: LinkId, file: &FileRef) -> Result<(), String> {
+    // Called outside a sync too: its progress goes with it.
+    let _progress = ProgressDone(d, ns);
     let (creator, _) = d.store.ns_info(ns).map_err(|e| e.to_string())?.ok_or_else(|| format!("no library {ns}"))?;
     let cp = manifest::read_all(&*d.store, file)
         .map_err(|e| e.to_string())
         .and_then(|b| Checkpoint::decode(&b).map_err(|e| e.to_string()))?;
     let lazy = d.store.ns_lazy(ns).map_err(|e| e.to_string())?;
     if let Some(root) = cp.state.filter(|_| !lazy) {
+        // The tree's parts come a level at a time: the total grows to the
+        // real one as each level names the next.
+        let mut got = 0u64;
         loop {
             let missing = prolly::missing(&*d.store, &root).map_err(|e| e.to_string())?;
             if missing.is_empty() {
                 break;
             }
+            progress(d, ns, "Fetching its records", got, Some(got + missing.len() as u64));
             let round = seek_round(&d.transport, link, &missing, false, Duration::from_secs(60)).await?;
             if round.got.is_empty() {
                 return Err("peer lacks part of the checkpoint's state".into());
             }
+            got += round.got.len() as u64;
             for (i, ct, _) in round.got {
                 d.store.insert(&missing[i].0, &ct, tier::PINNED).map_err(|e| e.to_string())?;
             }
         }
     }
+    progress(d, ns, "Reading its records", 0, None);
     if !lazy {
         cp.load(&*d.store, &creator).map_err(|e| format!("checkpoint doesn't load: {e}"))?;
     }
@@ -5569,7 +5611,7 @@ async fn restore_own(d: &Daemon, ns: &str) -> Result<(), String> {
                 continue;
             }
         };
-        let got = match fetch_chain(d, link, &addr, last, &own, None, None, walk).await {
+        let got = match fetch_chain(d, link, &addr, last, &own, None, None, walk, Some((ns, None))).await {
             Ok(got) => got,
             Err(e) => {
                 last_err = format!("<{}>: {e}", hex(&h));
@@ -7158,7 +7200,10 @@ fn apply_view(d: &Daemon, ns: &str) -> Result<(), String> {
     } else {
         // First time (or after a rebuild): the view is rewritten from the state.
         let records = entry.state.as_ref().map(|s| s.records()).unwrap_or_default();
-        d.store.replace_namespace(ns, &records).map_err(|e| e.to_string())?;
+        progress(d, ns, "Indexing its records", 0, Some(records.len() as u64));
+        let written = d.store.replace_namespace(ns, &records).map_err(|e| e.to_string());
+        d.ns_progress.lock().unwrap().remove(ns);
+        written?;
         entry.view_built = entry.state.is_some();
         changed = true;
         drop(records);

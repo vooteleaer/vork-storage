@@ -274,7 +274,17 @@ pub unsafe fn show(p: &Pages, libs: &[Value], heard: &[HeardLibrary]) {
         let name = if j["favorite"].as_bool().unwrap_or(false) { format!("★ {}", l.name) } else { l.name.clone() };
         let (kept, here) = (j["kept"].as_u64().unwrap_or(0), j["kept_here"].as_u64().unwrap_or(0));
         let coming = j["coming"].as_bool().unwrap_or(false);
-        let on_device = if coming && kept == 0 {
+        let index = j["index"].is_object().then(|| {
+            let i = &j["index"];
+            let step = i["step"].as_str().unwrap_or("Fetching its records");
+            match i["total"].as_u64() {
+                Some(t) => format!("{step}: {} of {}…", number(i["done"].as_u64().unwrap_or(0)), number(t)),
+                None => format!("{step}…"),
+            }
+        });
+        let on_device = if let Some(index) = index {
+            index
+        } else if coming && kept == 0 {
             "fetching its records…".to_string()
         } else if coming {
             format!("fetching {} of {} files…", number(here), number(kept))

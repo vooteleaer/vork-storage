@@ -591,6 +591,39 @@ pub struct NsView {
     /// in segments; None when nothing is kept or from an older vorkd.
     #[serde(default)]
     pub kept_map: Option<String>,
+    /// What a sync is fetching of the library's index now (its history and
+    /// records, before its files): for a progress bar. None when nothing
+    /// is being fetched, or from an older vorkd.
+    #[serde(default)]
+    pub index: Option<IndexProgress>,
+}
+
+/// How far a sync has fetched a library's index ([`NsView::index`]).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct IndexProgress {
+    /// What it does, as a sentence for the user ("Fetching its records").
+    pub step: String,
+    /// How many parts of this step are here.
+    pub done: u64,
+    /// Of how many, when known (it may grow while the step learns more).
+    #[serde(default)]
+    pub total: Option<u64>,
+}
+
+impl IndexProgress {
+    /// The step done, 0.0 to 1.0, when its total is known.
+    pub fn fraction(&self) -> Option<f64> {
+        self.total.filter(|t| *t > 0).map(|t| (self.done as f64 / t as f64).min(1.0))
+    }
+
+    /// "Fetching its records: 1 200 of 5 400", or without a total.
+    pub fn text(&self) -> String {
+        match self.total {
+            Some(t) => format!("{}: {} of {}", self.step, self.done, t),
+            None if self.done > 0 => format!("{}: {}", self.step, self.done),
+            None => self.step.clone(),
+        }
+    }
 }
 
 /// The parts of [`NsView::kept_map`].
@@ -641,7 +674,7 @@ fn yes() -> bool {
 impl NsView {
     /// Coming in: its first sync, or files kept not all here yet.
     pub fn coming(&self) -> bool {
-        self.syncing || self.kept_here.is_some_and(|h| h < self.kept)
+        self.syncing || self.index.is_some() || self.kept_here.is_some_and(|h| h < self.kept)
     }
 }
 

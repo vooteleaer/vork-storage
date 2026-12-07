@@ -275,10 +275,16 @@ pub fn page(me: &Rc<App>, ns: &NsView) -> adw::PreferencesPage {
     if ns.coming() {
         let here = ns.kept_here.unwrap_or(0);
         let row = adw::ActionRow::builder()
-            .title(if ns.syncing && ns.kept == 0 { "Fetching its records…".to_string() } else { format!("Fetching {} of {} files…", here, ns.kept) })
+            .title(match &ns.index {
+                Some(i) => format!("{}…", i.text()),
+                None if ns.syncing && ns.kept == 0 => "Fetching its records…".to_string(),
+                None => format!("Fetching {} of {} files…", here, ns.kept),
+            })
             .build();
         let bar = gtk::ProgressBar::builder().valign(gtk::Align::Center).width_request(200).build();
-        if ns.kept > 0 {
+        if let Some(f) = ns.index.as_ref().and_then(|i| i.fraction()) {
+            bar.set_fraction(f);
+        } else if ns.index.is_none() && ns.kept > 0 {
             bar.set_fraction(here as f64 / ns.kept as f64);
         } else {
             bar.pulse();

@@ -139,8 +139,15 @@ function renderHeader() {
 const live = {
   records: (l) => String(l.records ?? ""),
   peers: (l) => `${l.peers ?? 0}${l.seen ? " · " + l.seen : ""}`,
-  progress: (l) => (l.kept ? `Fetching ${l.kept_here ?? 0} of ${l.kept} files…` : "Syncing…"),
-  width: (l) => (l.kept ? Math.round(100 * (l.kept_here || 0) / l.kept) : 0),
+  // Its index first (history, records), then its files.
+  progress: (l) =>
+    l.index
+      ? `${l.index.step}… ${l.index.total ? `${l.index.done} of ${l.index.total}` : l.index.done || ""}`.trim()
+      : l.kept ? `Fetching ${l.kept_here ?? 0} of ${l.kept} files…` : "Syncing…",
+  width: (l) =>
+    l.index
+      ? (l.index.total ? Math.round((100 * l.index.done) / l.index.total) : 0)
+      : l.kept ? Math.round(100 * (l.kept_here || 0) / l.kept) : 0,
 };
 
 // The content as pieces (kept_map: a digit 0–8 per part, how much of it is
@@ -148,7 +155,7 @@ const live = {
 // doesn't say.
 const PIECE = ["var(--missing)", "var(--partly)", "var(--good)"];
 function fillSegs(box, l) {
-  const map = l.kept_map || "";
+  const map = l.index ? "" : l.kept_map || "";
   if (!map) {
     box.className = "bar";
     box.style.background = "";
