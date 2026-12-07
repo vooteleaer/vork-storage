@@ -238,6 +238,13 @@ pub enum Request {
     /// their digest. Unchanged at the end of the wait: the digest without
     /// records. Over a Link (`--via`) only a changed answer travels.
     LiveQuery { ns: String, terms: Vec<String>, since: String, timeout_ms: u64 },
+    /// What changed in library `ns` since change count `since` (a `Watch`
+    /// answer's): the records changed, as they are now, and the IDs of those
+    /// gone, so a front end updates what it shows instead of reading the
+    /// library again. Answers `ChangesSince` without records when the node
+    /// can't say (`since` is from before it started, or too long ago): then
+    /// read it all.
+    Changes { ns: String, since: u64 },
     /// Starts writing record `id`'s content in place, without sending it whole:
     /// a write session (`WriteAt`, `WriteRead`, `WriteTruncate`, then
     /// `WriteCommit` or `WriteAbort`). The daemon spools written ranges to
@@ -722,6 +729,9 @@ pub enum Response {
     RecoveryRestored { libraries: Vec<String> },
     /// The paths to a library's nodes (`NsPaths`).
     Paths { paths: Vec<PathInfo> },
+    /// What changed since a change count (`Changes`): the count now, the
+    /// records changed (none: read the library again) and those gone.
+    ChangesSince { count: u64, records: Option<Vec<RecordView>>, gone: Vec<String> },
     /// A live query's answer: `records` when it changed, else none.
     LiveRecords { digest: String, records: Option<Vec<RecordView>> },
     Pong {

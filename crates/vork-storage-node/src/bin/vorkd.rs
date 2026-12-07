@@ -1166,8 +1166,15 @@ struct Daemon {
     announced_wake: Notify,
     /// This device's name for keep tags and rules (ADR-0005).
     device: String,
-    /// Per library, how often its records changed here (for `watch`).
+    /// Per library, how often its records changed here (for `watch`),
+    /// counted from `changes_base`.
     changes: Mutex<HashMap<String, u64>>,
+    /// Where counts start: the time this daemon started (ms), so a count is
+    /// never one an earlier run already gave, and `Changes` can tell a count
+    /// from before the start.
+    changes_base: u64,
+    /// Per library, which records the last changes touched (for `Changes`).
+    change_log: Mutex<HashMap<String, ChangeLog>>,
     changed: Notify,
     /// Open write sessions (the local API's WriteBegin … WriteCommit).
     sessions: Mutex<HashMap<u64, WriteSession>>,
@@ -2376,6 +2383,8 @@ async fn serve(store: Arc<SlabStore>, identity: node::IdentitySecret, endpoint: 
         keyring_heard: Mutex::new(HashMap::new()),
         device: args.device.clone(),
         changes: Mutex::new(HashMap::new()),
+        changes_base: now_ms(),
+        change_log: Mutex::new(HashMap::new()),
         changed: Notify::new(),
         sessions: Mutex::new(HashMap::new()),
         commits: Mutex::new(HashMap::new()),
@@ -3028,6 +3037,7 @@ fn authorize(d: &Daemon, s: &AppScope, req: &Request) -> Result<(), String> {
         | Request::RecordHistory { ns, .. }
         | Request::NsInfo { ns }
         | Request::Watch { ns, .. }
+        | Request::Changes { ns, .. }
         | Request::LiveQuery { ns, .. } => read(ns),
         Request::ReadRange { ns: Some(ns), .. } => read(ns),
         Request::WriteAt { session, .. }
@@ -3531,6 +3541,19 @@ async fn handle(d: &Daemon, req: Request) -> Result<Response, String> {
             Ok(Response::Records { records: vec![view(&rec)] })
         }
 
+        Request::Changes { ns, since } => {
+            let (count, ids) = changes_since(d, &ns, since);
+            let Some(ids) = ids else { return Ok(Response::ChangesSince { count, records: None, gone: Vec::new() }) };
+            let (mut records, mut gone) = (Vec::new(), Vec::new());
+            for id in ids {
+                match d.store.get_record(&ns, &id).map_err(|e| e.to_string())? {
+                    Some(r) => records.push(view(&r)),
+                    None => gone.push(hex(&id)),
+                }
+            }
+            Ok(Response::ChangesSince { count, records: Some(records), gone })
+        }
+
         Request::RecordDelete { ns, id } => {
             transaction(d, &ns, vec![TxStep::Delete { id }]).await?;
             Ok(Response::Records { records: Vec::new() })
@@ -3543,7 +3566,7 @@ async fn handle(d: &Daemon, req: Request) -> Result<Response, String> {
                 let notified = d.changed.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                let count = d.changes.lock().unwrap().get(&ns).copied().unwrap_or(0);
+                let count = d.changes.lock().unwrap().get(&ns).copied().unwrap_or(d.changes_base);
                 if count != since {
                     return Ok(Response::Changed { count });
                 }
@@ -7170,6 +7193,8 @@ fn apply_view(d: &Daemon, ns: &str) -> Result<(), String> {
     let mut cache = arc.lock().unwrap();
     let entry = &mut *cache;
     let changed;
+    // The records changed, when known (none: maybe all of them).
+    let mut touched: Vec<RecordId> = Vec::new();
     let dirty = entry.state.as_mut().map(|s| s.take_dirty()).unwrap_or_default();
     // A granter's word that the library is deleted (ADR-0034).
     let says_deleted = |st: &State, id: &RecordId| {
@@ -7197,6 +7222,7 @@ fn apply_view(d: &Daemon, ns: &str) -> Result<(), String> {
         }
         changed = !changes.is_empty();
         d.store.apply_records(ns, &changes).map_err(|e| e.to_string())?;
+        touched = changes.iter().map(|(id, _)| *id).collect();
     } else {
         // First time (or after a rebuild): the view is rewritten from the state.
         let records = entry.state.as_ref().map(|s| s.records()).unwrap_or_default();
@@ -7211,7 +7237,7 @@ fn apply_view(d: &Daemon, ns: &str) -> Result<(), String> {
     }
     drop(cache);
     if changed {
-        ns_changed(d, ns);
+        ns_changed_records(d, ns, (!touched.is_empty()).then_some(touched));
     }
     if deleted {
         library_deleted(d, ns);
@@ -7222,10 +7248,66 @@ fn apply_view(d: &Daemon, ns: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Wakes `watch`es of `ns`: its records changed here.
+/// Wakes `watch`es of `ns`: its records changed here (any of them).
 fn ns_changed(d: &Daemon, ns: &str) {
-    *d.changes.lock().unwrap().entry(ns.to_string()).or_insert(0) += 1;
+    ns_changed_records(d, ns, None);
+}
+
+/// The most record IDs kept per library for `Changes`: beyond, the oldest
+/// changes are forgotten and a front end that far behind reads it all.
+const CHANGE_LOG_MAX: usize = 50_000;
+
+/// The records the last changes of a library touched, by change count.
+#[derive(Default)]
+struct ChangeLog {
+    /// The count from which the log is whole: `Changes` since an earlier one can't be told.
+    from: u64,
+    entries: std::collections::VecDeque<(u64, Vec<RecordId>)>,
+    ids: usize,
+}
+
+/// Wakes `watch`es of `ns`: `records` changed (none: say any may have).
+fn ns_changed_records(d: &Daemon, ns: &str, records: Option<Vec<RecordId>>) {
+    let mut log = d.change_log.lock().unwrap();
+    let count = {
+        let mut counts = d.changes.lock().unwrap();
+        let c = counts.entry(ns.to_string()).or_insert(d.changes_base);
+        *c += 1;
+        *c
+    };
+    let l = log.entry(ns.to_string()).or_insert_with(|| ChangeLog { from: d.changes_base, ..Default::default() });
+    match records {
+        Some(ids) => {
+            l.ids += ids.len();
+            l.entries.push_back((count, ids));
+            while l.ids > CHANGE_LOG_MAX {
+                let Some((c, gone)) = l.entries.pop_front() else { break };
+                l.ids -= gone.len();
+                l.from = c;
+            }
+        }
+        None => *l = ChangeLog { from: count, ..Default::default() },
+    }
+    drop(log);
     d.changed.notify_waiters();
+}
+
+/// What changed in `ns` since count `since`: the count now and the records
+/// touched since (none: can't be told).
+fn changes_since(d: &Daemon, ns: &str, since: u64) -> (u64, Option<Vec<RecordId>>) {
+    let log = d.change_log.lock().unwrap();
+    let count = d.changes.lock().unwrap().get(ns).copied().unwrap_or(d.changes_base);
+    if since == count {
+        return (count, Some(Vec::new()));
+    }
+    let from = log.get(ns).map(|l| l.from).unwrap_or(d.changes_base);
+    if since < from || since > count {
+        return (count, None);
+    }
+    let mut ids: Vec<RecordId> = log.get(ns).map(|l| l.entries.iter().filter(|(c, _)| *c > since).flat_map(|(_, ids)| ids.iter().copied()).collect()).unwrap_or_default();
+    ids.sort_unstable();
+    ids.dedup();
+    (count, Some(ids))
 }
 
 /// Resumes a library from its local checkpoint, if the cache is empty
