@@ -3541,14 +3541,15 @@ async fn handle(d: &Daemon, req: Request) -> Result<Response, String> {
             Ok(Response::Records { records: vec![view(&rec)] })
         }
 
-        Request::Changes { ns, since } => {
+        Request::Changes { ns, since, terms } => {
+            let terms: Vec<vork_store::Term> = terms.iter().map(|t| vork_store::Term::parse(t)).collect::<Result<_, _>>()?;
             let (count, ids) = changes_since(d, &ns, since);
             let Some(ids) = ids else { return Ok(Response::ChangesSince { count, records: None, gone: Vec::new() }) };
             let (mut records, mut gone) = (Vec::new(), Vec::new());
             for id in ids {
                 match d.store.get_record(&ns, &id).map_err(|e| e.to_string())? {
-                    Some(r) => records.push(view(&r)),
-                    None => gone.push(hex(&id)),
+                    Some(r) if terms.iter().all(|t| t.matches(&r)) => records.push(view(&r)),
+                    _ => gone.push(hex(&id)),
                 }
             }
             Ok(Response::ChangesSince { count, records: Some(records), gone })

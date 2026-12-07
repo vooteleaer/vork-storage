@@ -243,8 +243,14 @@ pub enum Request {
     /// gone, so a front end updates what it shows instead of reading the
     /// library again. Answers `ChangesSince` without records when the node
     /// can't say (`since` is from before it started, or too long ago): then
-    /// read it all.
-    Changes { ns: String, since: u64 },
+    /// read it all. With `terms`, as a query's answer: records changed
+    /// that no longer match them are among those gone.
+    Changes {
+        ns: String,
+        since: u64,
+        #[serde(default)]
+        terms: Vec<String>,
+    },
     /// Starts writing record `id`'s content in place, without sending it whole:
     /// a write session (`WriteAt`, `WriteRead`, `WriteTruncate`, then
     /// `WriteCommit` or `WriteAbort`). The daemon spools written ranges to
@@ -1148,6 +1154,70 @@ async fn open_pipe(at: &str) -> io::Result<Stream> {
 /// count as known)`. vorkd answers a watch the moment its library changes
 /// (a write here, or other members' writes merged in), so an app waiting
 /// on this sees a change at once, with no asking every few seconds.
+/// Query answers kept, and brought up to date with what changed since
+/// (`Changes`) instead of asked again whole: a front end that reads a
+/// large library again on every change reads only what changed. With a
+/// vorkd from before `Changes`, each query is asked whole, as before.
+#[derive(Default)]
+pub struct QueryCache {
+    /// By library and terms: the change count of the answer, and its records by ID.
+    answers: std::collections::HashMap<(String, Vec<String>), (u64, std::collections::BTreeMap<String, RecordView>)>,
+    /// Least recently used first, to forget beyond `QUERY_CACHE_MAX`.
+    order: Vec<(String, Vec<String>)>,
+}
+
+/// One [`QueryCache`] for the whole program: its threads (each with a
+/// connection and runtime of its own) share what they read.
+pub fn shared_query_cache() -> &'static std::sync::Mutex<QueryCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<QueryCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+/// The most query answers a [`QueryCache`] keeps.
+const QUERY_CACHE_MAX: usize = 32;
+
+impl QueryCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The records matching `terms` in `ns`, as `Query` answers them.
+    pub async fn query(&mut self, c: &mut Client, ns: &str, terms: &[String]) -> Result<Vec<RecordView>, ClientError> {
+        let key = (ns.to_string(), terms.to_vec());
+        self.order.retain(|k| *k != key);
+        self.order.push(key.clone());
+        if let Some((count, records)) = self.answers.get_mut(&key) {
+            if let Ok(Response::ChangesSince { count: now, records: Some(changed), gone }) = c.call(Request::Changes { ns: ns.into(), since: *count, terms: terms.to_vec() }).await {
+                for id in gone {
+                    records.remove(&id);
+                }
+                for r in changed {
+                    records.insert(r.id.clone(), r);
+                }
+                *count = now;
+                return Ok(records.values().cloned().collect());
+            }
+        }
+        // Whole: the count first, so a change while it's read comes again.
+        let count = match c.call(Request::Watch { ns: ns.into(), since: 0, timeout_ms: 0 }).await? {
+            Response::Changed { count } => count,
+            Response::Error { message } => return Err(ClientError::Daemon(message)),
+            _ => return Err(ClientError::Unexpected),
+        };
+        let records = match c.call(Request::Query { ns: ns.into(), terms: terms.to_vec(), at: None }).await? {
+            Response::Records { records } => records,
+            Response::Error { message } => return Err(ClientError::Daemon(message)),
+            _ => return Err(ClientError::Unexpected),
+        };
+        self.answers.insert(key, (count, records.iter().map(|r| (r.id.clone(), r.clone())).collect()));
+        while self.order.len() > QUERY_CACHE_MAX {
+            let old = self.order.remove(0);
+            self.answers.remove(&old);
+        }
+        Ok(records)
+    }
+}
+
 pub async fn watch_any(watches: Vec<(Client, String, u64)>, timeout: std::time::Duration) -> Result<Option<(String, u64)>, ClientError> {
     let timeout_ms = timeout.as_millis() as u64;
     let mut set = tokio::task::JoinSet::new();
