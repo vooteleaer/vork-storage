@@ -595,11 +595,13 @@ impl Shared {
         let (Ok(u), Ok(l)) = (self.store.usage(), self.store.limits()) else { return false };
         let leaving: u64 = shedding.values().map(|(b, _)| b).sum();
         let leased = u.leased.saturating_sub(leaving);
-        let over = u.pinned + leased > l.hard_max || self.hold_limit.is_some_and(|cap| leased > cap);
+        // Or short of disk: what's left of the volume is for its own data.
+        let short = l.disk_available.saturating_add(leaving) < l.reserve;
+        let over = u.pinned + leased > l.hard_max || self.hold_limit.is_some_and(|cap| leased > cap) || short;
         if over {
             let bytes = held.lease.entries.iter().filter_map(|(c, _)| self.store.chunk_bytes(c).ok().flatten()).sum();
             shedding.insert(*id, (bytes, held.expires));
-            println!("lease {}: renewal refused, over the store limit ({} chunk(s) left to run out)", hex(id), held.lease.entries.len());
+            println!("lease {}: renewal refused, {} ({} chunk(s) left to run out)", hex(id), if short { "short of disk" } else { "over the store limit" }, held.lease.entries.len());
         }
         over
     }

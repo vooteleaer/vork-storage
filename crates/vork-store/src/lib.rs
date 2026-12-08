@@ -776,8 +776,15 @@ impl SlabStore {
         if room >= bytes {
             return Ok(());
         }
-        // Spare yields to everything; cache and hard tiers may displace spare, then cache.
-        let order: &[Tier] = if t == Tier::Spare { &[Tier::Spare] } else { &[Tier::Spare, Tier::Cache] };
+        // Spare yields to everything; cache and hard tiers may displace spare,
+        // then cache. This node's own data comes first: it displaces others'
+        // copies too, last (their owners find them gone at the next proof
+        // and place them elsewhere).
+        let order: &[Tier] = match t {
+            Tier::Spare => &[Tier::Spare],
+            Tier::Pinned => &[Tier::Spare, Tier::Cache, Tier::Leased],
+            _ => &[Tier::Spare, Tier::Cache],
+        };
         self.flush_access()?;
         self.evict(order, bytes - room, Some(class))?;
         if self.has_free_slot(class)? || self.limits()?.room() >= bytes {

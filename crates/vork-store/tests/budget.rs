@@ -169,3 +169,15 @@ fn removed_slots_free_disk_blocks() {
         assert_eq!(st.fetch(&c.cid).unwrap().unwrap(), c.ciphertext);
     }
 }
+
+#[test]
+fn own_data_displaces_others_copies_when_the_disk_is_short() {
+    let (_d, st) = store(Budget { simulate_free: Some(3 * K4), min_free: Some(K4), max_store: Some(u64::MAX), ..Default::default() });
+    let c: Vec<Sealed> = (0..4).map(chunk).collect();
+    st.insert(&c[0].cid, &c[0].ciphertext, tier::SERVING).unwrap();
+    st.insert(&c[1].cid, &c[1].ciphertext, tier::SERVING).unwrap();
+    assert!(matches!(st.insert(&c[2].cid, &c[2].ciphertext, tier::SERVING), Err(StoreError::Full(_))), "no room for more promised data");
+    st.insert(&c[3].cid, &c[3].ciphertext, tier::PINNED).unwrap();
+    assert_eq!(st.tier(&c[3].cid).unwrap(), Some(tier::PINNED));
+    assert_eq!([0, 1].iter().filter(|&&i| st.tier(&c[i].cid).unwrap().is_some()).count(), 1, "one of others' copies made room");
+}
