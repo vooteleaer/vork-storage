@@ -8790,16 +8790,23 @@ async fn upkeep_holder(
     // the holder already has, while the old one runs out.
     let mut gone = std::collections::HashSet::new();
     let (stale, renew): (Vec<usize>, Vec<usize>) = renew.into_iter().partition(|&i| leases[i].stale);
-    for i in stale {
+    // A holder with no room refuses every new lease: once it says so, no more
+    // repacks this round (each costs a stamp; a full holder took one a second).
+    let mut full = false;
+    for &i in &stale {
         if repack(d, holder, &[&leases[i]]).await? {
             gone.insert(i);
+        } else {
+            full = true;
+            println!("upkeep <{}>: no room there for repacked leases; {} stale lease(s) left to run out", hex(holder), stale.len() - gone.len());
+            break;
         }
     }
     // Small leases due together are merged into as few as hold their chunks
     // (one renewal, one receipt and one proof instead of many), the same way.
     let (small, renew): (Vec<usize>, Vec<usize>) = renew.into_iter().partition(|&i| leases[i].lease.entries.len() < SMALL_LEASE);
     let small_chunks: usize = small.iter().map(|&i| leases[i].lease.entries.len()).sum();
-    let renew = if small.len() >= 2 && small_chunks.div_ceil(lease::MAX_CHUNKS) < small.len() {
+    let renew = if !full && small.len() >= 2 && small_chunks.div_ceil(lease::MAX_CHUNKS) < small.len() {
         let group: Vec<&OwnLease> = small.iter().map(|&i| &leases[i]).collect();
         if repack(d, holder, &group).await? {
             println!("upkeep <{}>: {} small lease(s) merged", hex(holder), small.len());
