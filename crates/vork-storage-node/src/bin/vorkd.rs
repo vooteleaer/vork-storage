@@ -95,6 +95,10 @@ struct Shared {
     pull_wake: Notify,
     /// Bits of proof of work asked of every lease offer (0: none).
     stamp_cost: u8,
+    /// Leases whose renewal was refused for want of room, still held until
+    /// they run out: (bytes, expiry). Over its limit, a holder refuses only
+    /// as many as bring it back under, counting these as gone.
+    shedding: std::sync::Mutex<std::collections::HashMap<LeaseId, (u64, u64)>>,
     /// Requests from own devices over a Link, answered by the daemon (ADR-0019).
     api: mpsc::UnboundedSender<ApiCall>,
     invites: mpsc::UnboundedSender<InviteCall>,
@@ -411,6 +415,7 @@ impl RequestEndpoint<Arc<Shared>> for LeaseEndpoint {
     async fn handle(mut context: RequestContext<'_, Arc<Shared>>, _node: &impl NodeApi) -> Result<(), Decline> {
         let s = context.state.clone();
         let renew = |r: &Renewal| match s.store.held_lease(&r.id) {
+            Ok(Some(h)) if s.shed(&r.id, &h) => LeaseStatus::NoRoom,
             Ok(Some(_)) if s.store.renew_lease(r).unwrap_or(false) => LeaseStatus::Accepted,
             Ok(Some(_)) => LeaseStatus::Invalid,
             _ => LeaseStatus::Unknown,
@@ -574,6 +579,29 @@ impl Shared {
         let (Ok(u), Ok(l)) = (self.store.usage(), self.store.limits()) else { return 0 };
         let fits = u.leased + l.room().min(l.hard_max.saturating_sub(u.hard()));
         self.hold_limit.map_or(fits, |cap| cap.min(fits))
+    }
+
+    /// Whether to refuse renewing held lease `id` for want of room: this
+    /// node holds more than its limit (a lowered `max_store` or hold limit,
+    /// or its own data grew), even counting the leases already refused as
+    /// gone. Those run out, and their owners place the copies elsewhere.
+    fn shed(&self, id: &LeaseId, held: &vork_store::HeldLease) -> bool {
+        let mut shedding = self.shedding.lock().unwrap();
+        let now = now_s();
+        shedding.retain(|_, (_, expires)| *expires > now);
+        if shedding.contains_key(id) {
+            return true;
+        }
+        let (Ok(u), Ok(l)) = (self.store.usage(), self.store.limits()) else { return false };
+        let leaving: u64 = shedding.values().map(|(b, _)| b).sum();
+        let leased = u.leased.saturating_sub(leaving);
+        let over = u.pinned + leased > l.hard_max || self.hold_limit.is_some_and(|cap| leased > cap);
+        if over {
+            let bytes = held.lease.entries.iter().filter_map(|(c, _)| self.store.chunk_bytes(c).ok().flatten()).sum();
+            shedding.insert(*id, (bytes, held.expires));
+            println!("lease {}: renewal refused, over the store limit ({} chunk(s) left to run out)", hex(id), held.lease.entries.len());
+        }
+        over
     }
 
     /// How many more bytes of others' copies this node can take now: what
@@ -2328,6 +2356,7 @@ async fn serve(store: Arc<SlabStore>, identity: node::IdentitySecret, endpoint: 
         hold_limit: args.hold_limit,
         pull_wake: Notify::new(),
         stamp_cost: args.stamp_cost,
+        shedding: Default::default(),
         api: api_tx,
         invites: invite_tx,
     });

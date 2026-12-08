@@ -97,13 +97,17 @@ fn disk_pressure_evicts_spare_then_cache_but_never_pinned() {
 #[test]
 fn store_limit_caps_hard_tiers_only() {
     let (_d, st) = store(Budget { max_store: Some(2 * K4), ..Default::default() });
-    let c: Vec<Sealed> = (0..4).map(chunk).collect();
+    let c: Vec<Sealed> = (0..5).map(chunk).collect();
     st.insert(&c[0].cid, &c[0].ciphertext, tier::PINNED).unwrap();
     st.insert(&c[1].cid, &c[1].ciphertext, tier::SERVING).unwrap();
-    assert!(matches!(st.insert(&c[2].cid, &c[2].ciphertext, tier::PINNED), Err(StoreError::Full(_))));
+    // Full: no more promised data, but its own still fits within the limit
+    // (others' copies are shed by refused renewals, not by refusing its own).
+    assert!(matches!(st.insert(&c[2].cid, &c[2].ciphertext, tier::SERVING), Err(StoreError::Full(_))));
+    st.insert(&c[2].cid, &c[2].ciphertext, tier::PINNED).unwrap();
+    assert!(matches!(st.insert(&c[4].cid, &c[4].ciphertext, tier::PINNED), Err(StoreError::Full(_))), "own data alone at the limit");
     st.insert(&c[3].cid, &c[3].ciphertext, tier::CACHE).unwrap();
     let u = st.usage().unwrap();
-    assert_eq!((u.hard(), u.of(Tier::Cache)), (2 * K4, K4));
+    assert_eq!((u.hard(), u.of(Tier::Cache)), (3 * K4, K4));
 }
 
 #[test]

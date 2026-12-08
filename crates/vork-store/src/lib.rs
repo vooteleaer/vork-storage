@@ -570,6 +570,11 @@ impl SlabStore {
         Ok(removed > 0)
     }
 
+    /// Bytes a chunk takes here (its slot), if it's here.
+    pub fn chunk_bytes(&self, cid: &Cid) -> Result<Option<u64>, StoreError> {
+        Ok(self.lookup(cid)?.map(|v| SLOT_SIZES[v.0 as usize] as u64))
+    }
+
     pub fn tier(&self, cid: &Cid) -> Result<Option<u8>, StoreError> {
         Ok(self.lookup(cid)?.map(|v| v.3))
     }
@@ -752,7 +757,12 @@ impl SlabStore {
     fn admit(&self, t: Tier, class: u8, bytes: u64) -> Result<(), StoreError> {
         let usage = self.usage()?;
         let lim = self.limits_for(&usage)?;
-        if t.hard() && usage.hard() + bytes > lim.hard_max {
+        // This node's own data is limited by itself, not by others' copies
+        // held here: a node over its limit with promised data still writes
+        // its own (the free-space reserve below still holds), and sheds
+        // promised data by refusing renewals (vorkd).
+        let hard_now = if t == Tier::Pinned { usage.pinned } else { usage.hard() };
+        if t.hard() && hard_now + bytes > lim.hard_max {
             return Err(StoreError::Full("store limit for own and promised data"));
         }
         if t == Tier::Cache && usage.cache + bytes > lim.cache_max {
