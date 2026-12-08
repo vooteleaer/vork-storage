@@ -8058,8 +8058,9 @@ async fn lease_upkeep(d: Arc<Daemon>) {
                     let _ = d.store.holder_result(&holder, ok, now_ms());
                 }
                 Ok(None) => {}
-                // Already counted when it went: not a failure per round.
-                Err(e) if e.starts_with(DOWN) => {}
+                // Already counted when it went: not a failure per round, but said
+                // (a holder that times out every round cost a stamp each time).
+                Err(e) if e.starts_with(DOWN) => println!("upkeep <{}>: {e}", hex(&holder)),
                 Err(e) => {
                     eprintln!("upkeep <{}>: {e}", hex(&holder));
                     let _ = d.store.holder_result(&holder, false, now_ms());
