@@ -8178,7 +8178,16 @@ async fn lease_upkeep(d: Arc<Daemon>) {
                 Ok(None) => {}
                 // Already counted when it went: not a failure per round, but said
                 // (a holder that times out every round cost a stamp each time).
-                Err(e) if e.starts_with(DOWN) => println!("upkeep <{}>: {e}", hex(&holder)),
+                // Said once an hour per holder, not every round.
+                Err(e) if e.starts_with(DOWN) => {
+                    static SAID: std::sync::Mutex<Option<HashMap<PeerId, Instant>>> = std::sync::Mutex::new(None);
+                    let mut said = SAID.lock().unwrap();
+                    let said = said.get_or_insert_with(HashMap::new);
+                    if said.get(&holder).is_none_or(|t| t.elapsed() >= Duration::from_secs(3600)) {
+                        said.insert(holder, Instant::now());
+                        println!("upkeep <{}>: {e}", hex(&holder));
+                    }
+                }
                 Err(e) => {
                     eprintln!("upkeep <{}>: {e}", hex(&holder));
                     let _ = d.store.holder_result(&holder, false, now_ms());
