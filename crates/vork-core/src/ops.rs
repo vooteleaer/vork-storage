@@ -150,6 +150,10 @@ pub enum Op {
     /// The writer's checkpoint of the library (ADR-0018): a file a new
     /// member may start from instead of the history. It changes no state.
     Checkpoint(FileRef),
+    /// The signer's own commit `Cid` lost its operations file everywhere: its
+    /// operations are gone, and readers walk past it instead of waiting for
+    /// it. Counts only in the same writer's chain; changes no state.
+    Lost(crate::Cid),
 }
 
 /// One commit's operations.
@@ -294,6 +298,11 @@ pub(crate) fn write_op(out: &mut Vec<u8>, op: &Op) {
             write_str(out, "checkpoint");
             write_block(out, f);
         }
+        Op::Lost(c) => {
+            write_array_len(out, 2);
+            write_str(out, "lost");
+            write_bin(out, c.as_bytes());
+        }
     }
 }
 
@@ -387,6 +396,13 @@ pub(crate) fn read_op(r: &mut Reader) -> Result<Op, RecordError> {
             Op::Rekey(epoch, entries)
         }
         ("checkpoint", 2) => Op::Checkpoint(read_block(r)?),
+        ("lost", 2) => Op::Lost(
+            r.bin()?
+                .try_into()
+                .ok()
+                .and_then(crate::Cid::from_bytes)
+                .ok_or(RecordError::Malformed("lost commit"))?,
+        ),
         _ => return Err(RecordError::Malformed("unknown operation")),
     };
     Ok(op)
@@ -488,7 +504,7 @@ pub fn merge(creator: &WriterKey, chains: &BTreeMap<WriterKey, Vec<WriterCommit>
                 }
             }
             Op::Grant(..) | Op::GrantLimited(..) | Op::Revoke(_) => m.ignored_ops += 1,
-            Op::Checkpoint(_) => {}
+            Op::Checkpoint(_) | Op::Lost(_) => {}
             _ if !has(&rights, &writer, Right::Write) || !rights[&writer].limits.allow(op, time_ms) => m.ignored_ops += 1,
             Op::Set(id, k, v) => {
                 let rec = records.entry(*id).or_insert_with(|| Record { id: *id, attrs: BTreeMap::new(), blocks: Vec::new() });
@@ -676,7 +692,7 @@ impl State {
 
     /// Applies one data operation; any order gives the same state.
     pub fn apply(&mut self, s: Stamp, op: &Op) {
-        if is_control(op) || matches!(op, Op::Checkpoint(_)) {
+        if is_control(op) || matches!(op, Op::Checkpoint(_) | Op::Lost(_)) {
             return;
         }
         if self.high.is_none_or(|h| s > h) {
@@ -1240,6 +1256,7 @@ mod tests {
                 Op::Delete(R),
                 Op::Grant(BOB, vec![Right::Write, Right::Grant, Right::Write]),
                 Op::Revoke(EVE),
+                Op::Lost(crate::Cid::of(b"a commit")),
             ],
         };
         let bytes = f.encode();

@@ -345,6 +345,10 @@ pub enum Request {
     /// Writes a checkpoint of the library now and, if this node holds
     /// `grant`, names it in its chain for new members (ADR-0018).
     NsCheckpoint { ns: String },
+    /// Declares this node's commits whose operations file nobody holds any
+    /// more lost (`lost` operations in its chain), so the other members stop
+    /// waiting for them; what a member or holder still gives back is kept.
+    NsLost { ns: String },
     /// Fetches the library's whole history and checks the checkpoint this
     /// node started from against it (ADR-0018).
     NsVerify { ns: String },

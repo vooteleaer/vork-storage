@@ -76,7 +76,7 @@ fn usage() -> ! {
          vork [--store DIR] follow ADDRESS [--from NODE]... | channels\n\
          vork [--store DIR] rec add LIB [KEY=VALUE]... [--file PATH] | rec set LIB ID [KEY=VALUE]... [--unset KEY]... [--file PATH]\n\
          vork [--store DIR] rec get LIB ID | rec rm LIB ID | rec history LIB ID | rec import LIB < LINES | rec copy LIB TO [TERM]... | query LIB[,LIB]... [--at VERSION] [TERM]... [--search NODE]\n\
-         vork [--store DIR] library address LIB | library info LIB | library paths LIB | library checkpoint LIB | library search LIB | library verify LIB | library keep LIB all|rules | library copies LIB [N] | library join NAME ADDRESS [--from NODE]... [--lazy]\n\
+         vork [--store DIR] library address LIB | library info LIB | library paths LIB | library checkpoint LIB | library lost LIB | library search LIB | library verify LIB | library keep LIB all|rules | library copies LIB [N] | library join NAME ADDRESS [--from NODE]... [--lazy]\n\
          vork [--store DIR] library announce LIB [off] [--name LABEL] [--about TEXT] | heard | library leave LIB [--mine] | library delete LIB --yes\n\
          vork [--store DIR] library grant LIB WRITER [--grant] [--from NODE]... | library revoke LIB WRITER\n\
          vork [--store DIR] share create NAME --from LIB [TERM]... [--id ID]... [--omit KEY]... [--keep KEY]... [--qr] | share list LIB | share rm LIB ID\n\
@@ -595,6 +595,7 @@ Covered ({}): {}", covered.len(), if covered.is_empty() { "none".into() } else {
                 "address" => libvork::Request::NsAddress { ns },
                 "info" => libvork::Request::NsInfo { ns },
                 "checkpoint" => libvork::Request::NsCheckpoint { ns },
+                "lost" => libvork::Request::NsLost { ns },
                 "keep" => libvork::Request::NsKeep { ns, mode: rest.first().cloned().unwrap_or_else(|| usage()) },
                 "copies" => {
                     // The library's own setting, a record every member's node follows.

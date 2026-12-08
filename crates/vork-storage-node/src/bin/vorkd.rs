@@ -4077,6 +4077,56 @@ async fn handle(d: &Daemon, req: Request) -> Result<Response, String> {
             Ok(Response::Namespace(ns_view(d, &ns)?))
         }
 
+        Request::NsLost { ns } => {
+            writable(&ns)?;
+            let addr = current_addr(d, &ns)?;
+            let c = d.store.own_channel(&ns_channel(&ns)).map_err(|e| e.to_string())?.ok_or_else(|| format!("this node hasn't written to {ns}"))?;
+            // This node's own commits whose operations file isn't here and
+            // wasn't declared lost before.
+            let mut declared = std::collections::HashSet::new();
+            let mut missing = Vec::new();
+            let mut next = c.last;
+            while let Some((cid, seed)) = next {
+                let commit = local_commit(d, &addr, &cid, &seed).ok_or_else(|| format!("commit {cid} of this node's own chain isn't here"))?;
+                match local_ops(d, &commit.root) {
+                    Some(ops) => declared.extend(ops.ops.iter().filter_map(|op| if let Op::Lost(c) = op { Some(*c) } else { None })),
+                    None if !declared.contains(&cid) => missing.push((cid, commit.seq, commit.root)),
+                    None => {}
+                }
+                next = commit.prev;
+            }
+            // Only what no member or holder gives back now is lost.
+            let mut lost = Vec::new();
+            let mut found = 0;
+            for (cid, seq, root) in missing {
+                let _ = ensure_local(d, &root, 0..root.size, Some(&ns), Duration::from_secs(60)).await;
+                if local_ops(d, &root).is_some() {
+                    let chunks = file_chunks(&d.store, &root)?;
+                    for (c, _) in &chunks {
+                        if let Some(t) = d.store.tier(c).map_err(|e| e.to_string())? {
+                            d.store.set_tier(c, (t & !tier::CACHE) | tier::PINNED).map_err(|e| e.to_string())?;
+                        }
+                    }
+                    d.store.register_serving(&chunks).map_err(|e| e.to_string())?;
+                    found += 1;
+                } else {
+                    println!("library {ns}: the operations of this node's commit {seq} ({cid}) are nowhere to be had");
+                    lost.push(cid);
+                }
+            }
+            let mut detail = format!("{ns}: {} commit(s) of this node's chain declared lost before", declared.len());
+            if found > 0 {
+                detail += &format!("; {found} operations file(s) fetched back and kept");
+            }
+            if lost.is_empty() {
+                detail += "; nothing (more) lost";
+            } else {
+                write_ops(d, &ns, lost.iter().map(|c| Op::Lost(*c)).collect()).await?;
+                detail += &format!("; {} more declared lost now, their operations gone: the other members walk past them", lost.len());
+            }
+            Ok(Response::Verified { ok: true, detail })
+        }
+
         Request::NsCheckpoint { ns } => {
             writable(&ns)?;
             ns_entry(d, &ns).lock().unwrap().since_checkpoint = CHECKPOINT_EVERY;
@@ -5043,7 +5093,10 @@ async fn fetch_chain(
         if commit.writer != *writer {
             return Err("commit by another writer in this chain".into());
         }
-        if manifest::read_all(&*d.store, &commit.root).is_err() {
+        // Its operations file lost everywhere, as the writer said in a later
+        // commit: walked past, nothing to fetch.
+        let lost = manifest::read_all(&*d.store, &commit.root).is_err() && declared_lost(d, addr, last, &cid).contains(&cid);
+        if !lost && manifest::read_all(&*d.store, &commit.root).is_err() {
             fetch_file(&d.transport, &[link], &commit.root, FetchOpts::default(), &mut CacheTier(&d.store))
                 .await
                 .map_err(|e| e.to_string())?;
@@ -5051,7 +5104,9 @@ async fn fetch_chain(
         // Keep this writer's history here and pass it on to other members.
         d.store.insert(&cid, &ct, tier::PINNED).map_err(|e| e.to_string())?;
         let mut keep = vec![(cid, ChunkToken::for_seed(&seed))];
-        keep.extend(file_chunks(&d.store, &commit.root)?);
+        if !lost {
+            keep.extend(file_chunks(&d.store, &commit.root)?);
+        }
         for (c, _) in &keep {
             if let Some(t) = d.store.tier(c).map_err(|e| e.to_string())? {
                 d.store.set_tier(c, t | tier::PINNED).map_err(|e| e.to_string())?;
@@ -5080,6 +5135,33 @@ async fn fetch_chain(
         next = commit.prev;
     }
     Ok(out)
+}
+
+/// The commits a writer declared lost (`Op::Lost`) in its commits held here
+/// from `last` down to `below` (only a later commit can name one).
+fn declared_lost(d: &Daemon, addr: &ChannelAddr, last: (Cid, vork_core::Seed), below: &Cid) -> std::collections::HashSet<Cid> {
+    let mut out = std::collections::HashSet::new();
+    let mut next = Some(last);
+    while let Some((cid, seed)) = next {
+        if cid == *below {
+            break;
+        }
+        let Some(commit) = local_commit(d, addr, &cid, &seed) else { break };
+        if let Some(ops) = local_ops(d, &commit.root) {
+            out.extend(ops.ops.iter().filter_map(|op| if let Op::Lost(c) = op { Some(*c) } else { None }));
+        }
+        next = commit.prev;
+    }
+    out
+}
+
+fn local_commit(d: &Daemon, addr: &ChannelAddr, cid: &Cid, seed: &vork_core::Seed) -> Option<Commit> {
+    let ct = d.store.fetch(cid).ok().flatten()?;
+    Commit::decode(&open(cid, seed, &ct).ok()?, addr).ok()
+}
+
+fn local_ops(d: &Daemon, root: &FileRef) -> Option<OpsFile> {
+    manifest::read_all(&*d.store, root).ok().filter(|b| OpsFile::is_ops(b)).and_then(|b| OpsFile::decode(&b).ok())
 }
 
 /// Takes a fetched checkpoint as this node's starting point: fetches its
@@ -7099,6 +7181,8 @@ fn walk_ops_chain(
     let mut newer = Vec::new();
     let mut next = last;
     let mut reached_cache = false;
+    // Commits the writer declared lost in the newer ones walked so far.
+    let mut lost = std::collections::HashSet::new();
     while let Some((cid, seed)) = next {
         if Some(cid) == stop {
             reached_cache = true;
@@ -7114,13 +7198,16 @@ fn walk_ops_chain(
         else {
             break;
         };
-        let Some(ops) = manifest::read_all(&*d.store, &commit.root)
+        let ops = match manifest::read_all(&*d.store, &commit.root)
             .ok()
             .filter(|b| OpsFile::is_ops(b))
             .and_then(|b| OpsFile::decode(&b).ok())
-        else {
-            break;
+        {
+            Some(ops) => ops,
+            None if lost.contains(&cid) => OpsFile::default(),
+            None => break,
         };
+        lost.extend(ops.ops.iter().filter_map(|op| if let Op::Lost(c) = op { Some(*c) } else { None }));
         newer.push((commit.seq, cid, Arc::new(WriterCommit { seq: commit.seq, time_ms: commit.time_ms, ops: ops.ops })));
         next = commit.prev;
     }
@@ -8484,7 +8571,11 @@ fn review(
     // Its own copy not counted: enough copies elsewhere, all confirmed?
     let risk_elsewhere = views.iter().map(|h| h.loss).product::<f64>();
     let safe_elsewhere = !views.is_empty() && views.iter().all(|h| h.confirmed) && want.enough(d, risk_elsewhere, views.len(), true, elsewhere);
-    if short && local <= 0.1 && safe_elsewhere {
+    // A library chain's file (its commit attached) stays: small, and a writer
+    // whose copy was evicted lost it everywhere once its holders' leases ran
+    // out (the laptop's Photos chain, 2026-12-08: `Op::Lost`).
+    let chain_file = !d.store.attached(&file.root).unwrap_or_default().is_empty();
+    if short && local <= 0.1 && safe_elsewhere && !chain_file {
         // Then the copy here is only a cache: evictable when room is needed.
         let chunks: Vec<Cid> = file_chunks(&d.store, file).unwrap_or_default().into_iter().map(|(c, _)| c).collect();
         let n = d.store.release_chunks(&chunks).map_err(|e| e.to_string())?;
