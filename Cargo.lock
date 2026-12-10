@@ -2251,6 +2251,7 @@ dependencies = [
 name = "vork-storage-net"
 version = "0.6.0"
 dependencies = [
+ "futures-util",
  "getrandom 0.3.4",
  "hex",
  "sha2",

@@ -24,6 +24,10 @@ use crate::{
 
 /// Items per `get` in a seeking round when batching.
 pub const SEEK_GET_BATCH: usize = 32;
+/// A round's `get`s in flight at once on one link (not for private
+/// requests, which go one at a time): their waits overlap instead of adding
+/// up, as NFS's and Bitswap's do (ADR-0038).
+pub const GETS_IN_FLIGHT: usize = 8;
 /// Wanted chunks a private round asks one peer about at most.
 pub const PRIVATE_SLICE: usize = 16;
 /// A private round adds one decoy `have` for about this many real ones.
@@ -179,17 +183,33 @@ async fn pull<T: Transport>(transport: &T, link: T::Link, wanted: &[(Cid, ChunkT
     }
     round.asked = plan.iter().filter(|i| i.is_some()).count();
 
-    for batch in held.chunks(get_batch) {
-        if per_item {
-            jitter().await;
-        }
+    let ask_get = |batch: &[usize]| {
         let items: Vec<(Cid, [u8; 16])> = batch.iter().map(|&i| (wanted[i].0, wanted[i].1.get_proof(&nonce, &wanted[i].0))).collect();
-        round.requests += 1;
-        let resp = tokio::time::timeout(timeout, transport.request(link, GET_ENDPOINT, encode_request(&items)))
-            .await
-            .map_err(|_| "get: timed out".to_string())??;
-        let got = decode_response(&resp, items.len()).map_err(|e| e.to_string())?;
-        for (&i, item) in batch.iter().zip(got) {
+        let n = items.len();
+        let req = transport.request(link, GET_ENDPOINT, encode_request(&items));
+        async move {
+            let resp = tokio::time::timeout(timeout, req).await.map_err(|_| "get: timed out".to_string())??;
+            decode_response(&resp, n).map_err(|e| e.to_string())
+        }
+    };
+    let batches: Vec<&[usize]> = held.chunks(get_batch).collect();
+    round.requests += batches.len();
+    let answers: Vec<Result<Vec<Option<Vec<u8>>>, String>> = if per_item {
+        let mut out = Vec::new();
+        for batch in &batches {
+            jitter().await;
+            out.push(ask_get(batch).await);
+        }
+        out
+    } else {
+        use futures_util::StreamExt;
+        // Made first, then run a window at a time (a closure inside the
+        // stream would tie it to a borrow the caller can't prove Send for).
+        let asks: Vec<_> = batches.iter().map(|b| ask_get(b)).collect();
+        futures_util::stream::iter(asks).buffered(GETS_IN_FLIGHT).collect().await
+    };
+    for (batch, got) in batches.iter().zip(answers) {
+        for (&i, item) in batch.iter().zip(got?) {
             if let Some(ct) = item
                 && wanted[i].0.verify(&ct)
             {

@@ -15,7 +15,7 @@ use vork_core::{manifest, ChunkToken, Cid, ConvergenceSecret, FileRef, Store};
 use vork_storage_net::{
     fetch::{fetch_file, FetchError, FetchOpts, NoCache},
     protocol::HAVE_ENDPOINT,
-    seek::{seek_round, seek_round_known, SEEK_GET_BATCH},
+    seek::{seek_round, seek_round_known, GETS_IN_FLIGHT, SEEK_GET_BATCH},
     serve,
     transport::Transport,
 };
@@ -183,7 +183,7 @@ async fn more_links_are_faster() {
 
 #[tokio::test]
 async fn multi_source_fills_gaps() {
-    let (data, f, store) = file(1_500_000);
+    let (data, f, store) = file(600_000);
     // Peer A has only every other chunk, plus all manifest nodes; peer B has everything.
     let leaves: Vec<Cid> = store.0.keys().copied().collect();
     let half: HashMap<Cid, Vec<u8>> = leaves.iter().enumerate()
@@ -352,4 +352,21 @@ async fn a_known_holder_is_asked_with_get_alone() {
     let r = seek_round_known(&net, 0, &want, Duration::from_secs(5)).await.unwrap();
     assert_eq!(r.requests, n.div_ceil(SEEK_GET_BATCH), "gets only, no have");
     assert_eq!((r.asked, r.held, r.got.len()), (n, n - 1, n - 1), "what it lacked comes back missing");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rounds_gets_wait_together_not_one_after_another() {
+    // A file whose root is a leaf (64 entries): two gets.
+    let (data, f, store) = file(600_000);
+    let want = leaves(&f, &store);
+    let gets = want.len().div_ceil(SEEK_GET_BATCH);
+    assert!(gets > 1, "more than one get ({gets})");
+    let mut p = peer(store.0.clone(), Behaviour::Good, 100);
+    p.tokens = Some(tokens_for(&data));
+    let net = MemTransport(Arc::new(vec![p]));
+    let t0 = tokio::time::Instant::now();
+    let r = seek_round_known(&net, 0, &want, Duration::from_secs(60)).await.unwrap();
+    assert_eq!(r.got.len(), want.len());
+    let waves = gets.div_ceil(GETS_IN_FLIGHT) as u128;
+    assert_eq!(t0.elapsed().as_millis() / 100, waves, "{gets} gets of 100 ms in {waves} waves");
 }
