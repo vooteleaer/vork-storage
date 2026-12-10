@@ -5827,11 +5827,14 @@ async fn ensure_local(d: &Daemon, file: &FileRef, range: std::ops::Range<u64>, n
     if manifest::missing_for_range(&*d.store, file, range.clone()).map_err(|e| e.to_string())?.is_empty() {
         return Ok(());
     }
+    let mut t = Timing::new();
     let mut peers: Vec<PeerId> = match ns {
         // Its members, then the nodes they say hold copies (ADR-0035).
         Some(ns) => {
             let mut p = d.store.ns_peers(ns).map_err(|e| e.to_string())?;
+            t.mark("members");
             p.extend(ns_holders(d, ns).into_iter().filter(|h| !p.contains(h)).collect::<Vec<_>>());
+            t.mark("holders");
             p
         }
         None => Vec::new(),
@@ -5841,6 +5844,7 @@ async fn ensure_local(d: &Daemon, file: &FileRef, range: std::ops::Range<u64>, n
             peers.push(h.peer);
         }
     }
+    t.mark("hints");
     // This node's own file: the nodes holding it for this node (a
     // storage-less node's only copies).
     for o in d.store.own_leases_for(&file.root).unwrap_or_default() {
@@ -5848,19 +5852,58 @@ async fn ensure_local(d: &Daemon, file: &FileRef, range: std::ops::Range<u64>, n
             peers.push(o.holder);
         }
     }
-    fetch_range(d, file, Some(range), &peers, deadline, tier::CACHE).await
+    t.mark("own leases");
+    let r = fetch_range(d, file, Some(range.clone()), &peers, deadline, tier::CACHE, &mut t).await;
+    t.report(&format!("read {}..{} of {}", range.start, range.end, file.root));
+    r
+}
+
+/// Where a slow read's time went: logged when it took over [`Timing::SLOW`].
+struct Timing {
+    start: Instant,
+    last: Instant,
+    steps: Vec<(String, Duration)>,
+}
+
+impl Timing {
+    const SLOW: Duration = Duration::from_secs(2);
+
+    fn new() -> Timing {
+        let now = Instant::now();
+        Timing { start: now, last: now, steps: Vec::new() }
+    }
+
+    fn mark(&mut self, what: &str) {
+        let now = Instant::now();
+        let took = now - self.last;
+        self.last = now;
+        match self.steps.iter_mut().find(|(w, _)| w == what) {
+            Some((_, d)) => *d += took,
+            None => self.steps.push((what.to_string(), took)),
+        }
+    }
+
+    fn report(&self, what: &str) {
+        let total = self.start.elapsed();
+        if total < Self::SLOW {
+            return;
+        }
+        let steps: Vec<String> = self.steps.iter().filter(|(_, d)| d.as_millis() > 0).map(|(w, d)| format!("{w} {} ms", d.as_millis())).collect();
+        eprintln!("slow {what}: {} ms ({})", total.as_millis(), steps.join(", "));
+    }
 }
 
 /// Fetches what `range` of `file` needs (None: the whole file, padding
 /// included) from `peers` (ranked by the holder map) until `deadline`,
 /// storing arrivals in `tier`.
-async fn fetch_range(d: &Daemon, file: &FileRef, range: Option<std::ops::Range<u64>>, peers: &[PeerId], deadline: Instant, tier: u8) -> Result<(), String> {
+async fn fetch_range(d: &Daemon, file: &FileRef, range: Option<std::ops::Range<u64>>, peers: &[PeerId], deadline: Instant, tier: u8, t: &mut Timing) -> Result<(), String> {
     loop {
         let missing = match &range {
             Some(r) => manifest::missing_for_range(&*d.store, file, r.clone()),
             None => manifest::missing_whole(&*d.store, file),
         }
         .map_err(|e| e.to_string())?;
+        t.mark("missing");
         if missing.is_empty() {
             return Ok(());
         }
@@ -5870,6 +5913,7 @@ async fn fetch_range(d: &Daemon, file: &FileRef, range: Option<std::ops::Range<u
         // Chunks are at most 256 KiB; most are far smaller. A rough upper bound.
         let bytes_needed = missing.len() as u64 * 64 * 1024;
         let ranked = d.rank_sources(&file.root, peers, bytes_needed);
+        t.mark("rank");
         let mut progressed = false;
         let mut too_slow = false;
         // Several holders known and much to fetch: a part from each at once.
@@ -5881,6 +5925,7 @@ async fn fetch_range(d: &Daemon, file: &FileRef, range: Option<std::ops::Range<u
             .collect();
         if holders.len() >= 2 && missing.len() >= SPREAD_MIN_CHUNKS {
             progressed = fetch_spread(d, &file.root, &missing, &holders, deadline, tier).await?;
+            t.mark("spread");
         }
         for (peer, _) in &ranked {
             if progressed {
@@ -5898,10 +5943,12 @@ async fn fetch_range(d: &Daemon, file: &FileRef, range: Option<std::ops::Range<u
             let link = match tokio::time::timeout(left, d.link_to(peer)).await {
                 Ok(Ok(l)) => l,
                 _ => {
+                    t.mark("link (failed)");
                     d.source_failed(&file.root, peer);
                     continue;
                 }
             };
+            t.mark("link");
             let t0 = Instant::now();
             let round = match seek_round(&d.transport, link, &missing, d.private_requests, left).await {
                 Ok(r) => r,
@@ -5914,14 +5961,17 @@ async fn fetch_range(d: &Daemon, file: &FileRef, range: Option<std::ops::Range<u
             d.saw_holding(&file.root, peer, round.asked, round.held);
             let bytes: u64 = round.got.iter().map(|(_, ct, _)| ct.len() as u64).sum();
             let _ = d.store.record_transfer(peer, bytes, t0.elapsed().as_millis() as u64);
+            t.mark(&format!("seek <{}> ({} requests)", &hex(peer)[..8], round.requests));
             let chunks: Vec<(Cid, Vec<u8>)> = round.got.into_iter().map(|(i, ct, _)| (missing[i].0, ct)).collect();
             progressed |= !chunks.is_empty();
             d.store.insert_batch(&chunks, tier).map_err(|e| e.to_string())?;
+            t.mark("insert");
         }
         // Nobody has it yet (a member may still be pulling it from its
         // writer): look again within the wait, as the mount promises.
         if !progressed && !too_slow && Instant::now() + Duration::from_secs(2) < deadline {
             tokio::time::sleep(Duration::from_secs(2)).await;
+            t.mark("nobody had it, waiting");
             continue;
         }
         if !progressed {
@@ -6315,7 +6365,7 @@ async fn spare_pass(d: &Daemon) -> Result<(), String> {
         }
         println!("spare: copying {} ({size} B) of {ns} from {} peer(s)", file.root, peers.len());
         let deadline = Instant::now() + Duration::from_secs(300);
-        if let Err(e) = fetch_range(d, &file, None, &peers, deadline, tier::SPARE).await {
+        if let Err(e) = fetch_range(d, &file, None, &peers, deadline, tier::SPARE, &mut Timing::new()).await {
             println!("spare: {}: {e}", file.root);
             continue;
         }

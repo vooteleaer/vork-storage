@@ -9,7 +9,13 @@
 //! ```text
 //! OWN_LEASES    lease_id → holder (16) ‖ n (u16) ‖ root (33) × n ‖ stale (1) ‖ expires (8) ‖ receipt_until (8)
 //!               ‖ proof (1) ‖ lease bytes
+//! OWN_ROOTS     root (33) ‖ lease_id → ()   which own leases keep a file
 //! ```
+//! OWN_ROOTS is an index of OWN_LEASES, written in the same transactions and
+//! built anew whenever the store opens (a node that ran an older binary in
+//! between left it behind): finding a file's leases is then a range read, not
+//! a pass over every own lease, which a read fetching from others did three
+//! times (seconds each on a node with many leases).
 //! A lease may serve several files (ADR-0014: mixed leases hide file boundaries);
 //! `roots` lists them. When a file stops being kept there, the lease turns
 //! *stale* and is repacked at its next renewal instead of renewed.
@@ -32,6 +38,7 @@ use crate::{tier, wants::PeerId, SlabStore, StoreError, SERVE};
 const LEASES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("leases");
 const LEASE_CHUNKS: TableDefinition<&[u8], ()> = TableDefinition::new("lease_chunks");
 pub(crate) const OWN_LEASES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("own_leases_v2");
+const OWN_ROOTS: TableDefinition<&[u8], ()> = TableDefinition::new("own_lease_roots");
 
 /// Quota estimate per leased chunk: data chunks are at most the 16 KiB class.
 pub const LEASE_CHUNK_ESTIMATE: u64 = 16 * 1024;
@@ -40,6 +47,45 @@ pub(crate) fn open_tables(w: &redb::WriteTransaction) -> Result<(), StoreError> 
     w.open_table(LEASES)?;
     w.open_table(LEASE_CHUNKS)?;
     w.open_table(OWN_LEASES)?;
+    rebuild_own_roots(w)?;
+    Ok(())
+}
+
+/// OWN_ROOTS made anew from OWN_LEASES.
+pub(crate) fn rebuild_own_roots(w: &redb::WriteTransaction) -> Result<(), StoreError> {
+    w.delete_table(OWN_ROOTS)?;
+    let leases = w.open_table(OWN_LEASES)?;
+    let mut roots = w.open_table(OWN_ROOTS)?;
+    for e in leases.iter()? {
+        let (k, v) = e?;
+        for r in own_value_roots(v.value()) {
+            roots.insert([r, k.value()].concat().as_slice(), ())?;
+        }
+    }
+    Ok(())
+}
+
+/// Puts own lease `o` in OWN_LEASES, keeping OWN_ROOTS in step.
+fn put_own(w: &redb::WriteTransaction, o: &OwnLease) -> Result<(), StoreError> {
+    let id = o.lease.id.as_slice();
+    drop_own(w, id)?;
+    w.open_table(OWN_LEASES)?.insert(id, own_value(o).as_slice())?;
+    let mut roots = w.open_table(OWN_ROOTS)?;
+    for r in &o.roots {
+        roots.insert([r.as_bytes().as_slice(), id].concat().as_slice(), ())?;
+    }
+    Ok(())
+}
+
+/// Takes own lease `id` out of OWN_LEASES and OWN_ROOTS.
+fn drop_own(w: &redb::WriteTransaction, id: &[u8]) -> Result<(), StoreError> {
+    let old: Option<Vec<u8>> = w.open_table(OWN_LEASES)?.remove(id)?.map(|v| v.value().to_vec());
+    if let Some(v) = old {
+        let mut roots = w.open_table(OWN_ROOTS)?;
+        for r in own_value_roots(&v) {
+            roots.remove([r, id].concat().as_slice())?;
+        }
+    }
     Ok(())
 }
 
@@ -436,7 +482,7 @@ impl SlabStore {
             proof: ProofState::Unchecked,
         };
         let w = self.write()?;
-        w.open_table(OWN_LEASES)?.insert(lease.id.as_slice(), own_value(&own).as_slice())?;
+        put_own(&w, &own)?;
         w.commit()?;
         Ok(())
     }
@@ -451,14 +497,18 @@ impl SlabStore {
     /// Leases this node gave out that keep chunks of `root`.
     pub fn own_leases_for(&self, root: &Cid) -> Result<Vec<OwnLease>, StoreError> {
         let r = self.db.begin_read()?;
-        let t = r.open_table(OWN_LEASES)?;
+        let roots = r.open_table(OWN_ROOTS)?;
+        let leases = r.open_table(OWN_LEASES)?;
+        let key = root.as_bytes();
         let mut found = Vec::new();
-        for e in t.iter()? {
-            let (_, v) = e?;
-            let v = v.value();
-            // The roots come first in the value: only a match is parsed.
-            if own_value_roots(v).any(|r| r == root.as_bytes()) {
-                found.push(parse_own_value(v));
+        for e in roots.range(key.as_slice()..)? {
+            let (k, _) = e?;
+            let k = k.value();
+            if !k.starts_with(key) {
+                break;
+            }
+            if let Some(v) = leases.get(&k[key.len()..])? {
+                found.push(parse_own_value(v.value()));
             }
         }
         Ok(found)
@@ -481,7 +531,7 @@ impl SlabStore {
     /// Stops tracking an own lease (it's not renewed and runs out).
     pub fn remove_own_lease(&self, id: &LeaseId) -> Result<(), StoreError> {
         let w = self.write()?;
-        w.open_table(OWN_LEASES)?.remove(id.as_slice())?;
+        drop_own(&w, id.as_slice())?;
         w.commit()?;
         Ok(())
     }
@@ -497,16 +547,13 @@ impl SlabStore {
             .filter(|o| holder.is_none_or(|h| o.holder == *h))
             .collect();
         let w = self.write()?;
-        {
-            let mut t = w.open_table(OWN_LEASES)?;
-            for mut o in affected.iter().cloned() {
-                o.roots.retain(|r| r != root);
-                if o.roots.is_empty() {
-                    t.remove(o.lease.id.as_slice())?;
-                } else {
-                    o.stale = true;
-                    t.insert(o.lease.id.as_slice(), own_value(&o).as_slice())?;
-                }
+        for mut o in affected.iter().cloned() {
+            o.roots.retain(|r| r != root);
+            if o.roots.is_empty() {
+                drop_own(&w, o.lease.id.as_slice())?;
+            } else {
+                o.stale = true;
+                put_own(&w, &o)?;
             }
         }
         w.commit()?;
@@ -515,7 +562,7 @@ impl SlabStore {
 
     pub fn update_own_lease(&self, own: &OwnLease) -> Result<(), StoreError> {
         let w = self.write()?;
-        w.open_table(OWN_LEASES)?.insert(own.lease.id.as_slice(), own_value(own).as_slice())?;
+        put_own(&w, own)?;
         w.commit()?;
         Ok(())
     }

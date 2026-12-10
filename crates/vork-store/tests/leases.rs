@@ -342,3 +342,24 @@ fn placement_carries_over_to_a_fresh_store_with_attached_chunks() {
     assert_eq!((own.len(), own[0].holder, own[0].lease.id), (1, [4; 16], l.id));
     assert_eq!(fresh.import_placement(&[9, 9, 9]).unwrap(), 0, "unknown version: nothing");
 }
+
+#[test]
+fn a_files_leases_are_found_after_reopening_and_updates() {
+    let (d, st) = store();
+    let (a, b) = (chunk(1).cid, chunk(2).cid);
+    let (_, mixed) = lease(1, &[chunk(1), chunk(2)], 1000);
+    st.record_own_lease(&mixed, &[7; 16], &[a, b]).unwrap();
+    // An update that changes its roots: the old root no longer finds it.
+    let mut o = st.own_leases_for(&a).unwrap().remove(0);
+    o.roots = vec![b];
+    st.update_own_lease(&o).unwrap();
+    assert!(st.own_leases_for(&a).unwrap().is_empty());
+    assert_eq!(st.own_leases_for(&b).unwrap().len(), 1);
+    // Reopened (the index is made anew): the same answers.
+    drop(st);
+    let st = SlabStore::open(d.path()).unwrap();
+    assert!(st.own_leases_for(&a).unwrap().is_empty());
+    assert_eq!(st.own_leases_for(&b).unwrap().len(), 1);
+    st.remove_own_lease(&mixed.id).unwrap();
+    assert!(st.own_leases_for(&b).unwrap().is_empty());
+}

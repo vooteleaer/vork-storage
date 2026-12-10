@@ -66,6 +66,7 @@ impl SlabStore {
                 tables[*t].insert(*k, *v)?;
             }
         }
+        crate::leases::rebuild_own_roots(&w)?;
         w.commit()?;
         Ok(rows.len())
     }
