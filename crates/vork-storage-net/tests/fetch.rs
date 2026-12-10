@@ -15,7 +15,7 @@ use vork_core::{manifest, ChunkToken, Cid, ConvergenceSecret, FileRef, Store};
 use vork_storage_net::{
     fetch::{fetch_file, FetchError, FetchOpts, NoCache},
     protocol::HAVE_ENDPOINT,
-    seek::seek_round,
+    seek::{seek_round, seek_round_known, SEEK_GET_BATCH},
     serve,
     transport::Transport,
 };
@@ -338,3 +338,18 @@ async fn have_reveals_nothing_without_the_read_cap() {
     assert_eq!((r.held, r.got.len()), (0, 0), "a prober learns nothing from have or get");
 }
 
+
+#[tokio::test]
+async fn a_known_holder_is_asked_with_get_alone() {
+    let (data, f, store) = file(400_000);
+    let want = leaves(&f, &store);
+    let n = want.len();
+    // It holds all but the last chunk.
+    let held: HashMap<Cid, Vec<u8>> = want[..n - 1].iter().map(|(c, _)| (*c, store.0[c].clone())).collect();
+    let mut p = peer(held, Behaviour::Good, 1);
+    p.tokens = Some(tokens_for(&data));
+    let net = MemTransport(Arc::new(vec![p]));
+    let r = seek_round_known(&net, 0, &want, Duration::from_secs(5)).await.unwrap();
+    assert_eq!(r.requests, n.div_ceil(SEEK_GET_BATCH), "gets only, no have");
+    assert_eq!((r.asked, r.held, r.got.len()), (n, n - 1, n - 1), "what it lacked comes back missing");
+}

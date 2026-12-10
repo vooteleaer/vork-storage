@@ -84,8 +84,29 @@ pub async fn seek_round<T: Transport>(
     per_item: bool,
     timeout: Duration,
 ) -> Result<SeekRound, String> {
+    seek(transport, link, wanted, if per_item { Ask::PerItem } else { Ask::Batched }, timeout).await
+}
+
+/// Like [`seek_round`], to a peer known to hold the file (a receipt, or its
+/// last answer held all it was asked): straight to `get`, no `have` round
+/// trip first (Bitswap's want-block). What it lacks comes back missing and
+/// is asked of others. Not for private requests, which keep their `have`s.
+pub async fn seek_round_known<T: Transport>(transport: &T, link: T::Link, wanted: &[(Cid, Seed)], timeout: Duration) -> Result<SeekRound, String> {
+    seek(transport, link, wanted, Ask::Known, timeout).await
+}
+
+/// How a round asks.
+#[derive(Clone, Copy, PartialEq)]
+enum Ask {
+    Batched,
+    PerItem,
+    /// No `have`: the peer is known to hold it.
+    Known,
+}
+
+async fn seek<T: Transport>(transport: &T, link: T::Link, wanted: &[(Cid, Seed)], ask: Ask, timeout: Duration) -> Result<SeekRound, String> {
     let blind: Vec<(Cid, ChunkToken)> = wanted.iter().map(|(c, s)| (*c, ChunkToken::for_seed(s))).collect();
-    let pulled = pull_round(transport, link, &blind, per_item, timeout).await?;
+    let pulled = pull(transport, link, &blind, ask, timeout).await?;
     let mut round = SeekRound { held: pulled.held, asked: pulled.asked, requests: pulled.requests, got: Vec::new() };
     for (i, ct) in pulled.got {
         let (cid, seed) = wanted[i];
@@ -116,13 +137,21 @@ pub async fn pull_round<T: Transport>(
     per_item: bool,
     timeout: Duration,
 ) -> Result<PullRound, String> {
+    pull(transport, link, wanted, if per_item { Ask::PerItem } else { Ask::Batched }, timeout).await
+}
+
+async fn pull<T: Transport>(transport: &T, link: T::Link, wanted: &[(Cid, ChunkToken)], ask: Ask, timeout: Duration) -> Result<PullRound, String> {
+    let per_item = ask == Ask::PerItem;
     let nonce = transport.link_nonce(link);
     let mut round = PullRound::default();
     let (have_batch, get_batch) = if per_item { (1, 1) } else { (MAX_HAVE, SEEK_GET_BATCH) };
 
     let plan: Vec<Option<usize>> = if per_item { private_plan(wanted.len()) } else { (0..wanted.len()).map(Some).collect() };
     let mut held = Vec::new();
-    for batch in plan.chunks(have_batch) {
+    if ask == Ask::Known {
+        held = (0..wanted.len()).collect();
+    }
+    for batch in plan.chunks(have_batch).filter(|_| ask != Ask::Known) {
         let items: Vec<([u8; HAVE_PREFIX], [u8; 16])> = batch
             .iter()
             .map(|item| match item {
@@ -148,7 +177,6 @@ pub async fn pull_round<T: Transport>(
         let bits = decode_bitmap(&resp, batch.len()).map_err(|e| e.to_string())?;
         held.extend(batch.iter().zip(bits).filter_map(|(i, h)| i.filter(|_| h)));
     }
-    round.held = held.len();
     round.asked = plan.iter().filter(|i| i.is_some()).count();
 
     for batch in held.chunks(get_batch) {
@@ -169,5 +197,7 @@ pub async fn pull_round<T: Transport>(
             }
         }
     }
+    // Known: what it gave is what it holds; else what `have` said.
+    round.held = if ask == Ask::Known { round.got.len() } else { held.len() };
     Ok(round)
 }

@@ -75,7 +75,7 @@ use vork_storage_net::{
         MAX_PUT, MAX_PUT_BYTES, PUT_ENDPOINT, HEAD_ENDPOINT, API_ENDPOINT, MAX_QUERY_TOKENS, QUERY_ENDPOINT, INVITE_ENDPOINT,
         READER_ENDPOINT, MAX_READER_PROOFS, GET_ITEM, encode_request,
     },
-    seek::{pull_round, seek_round},
+    seek::{pull_round, seek_round, seek_round_known},
     transport::{Transport, VorkTransport},
 };
 use vork_store::{tier, Accept, MadeInvite, OwnLease, PeerId, ProofState, Want};
@@ -5927,7 +5927,7 @@ async fn fetch_range(d: &Daemon, file: &FileRef, range: Option<std::ops::Range<u
             progressed = fetch_spread(d, &file.root, &missing, &holders, deadline, tier).await?;
             t.mark("spread");
         }
-        for (peer, _) in &ranked {
+        for (peer, rank) in &ranked {
             if progressed {
                 break; // look again: fetched nodes may reveal more chunks
             }
@@ -5950,7 +5950,14 @@ async fn fetch_range(d: &Daemon, file: &FileRef, range: Option<std::ops::Range<u
             };
             t.mark("link");
             let t0 = Instant::now();
-            let round = match seek_round(&d.transport, link, &missing, d.private_requests, left).await {
+            // A peer known to hold the file: no `have` first (ADR-0038).
+            let known = *rank == vork_store::SourceRank::Holds && !d.private_requests;
+            let asked = if known {
+                seek_round_known(&d.transport, link, &missing, left).await
+            } else {
+                seek_round(&d.transport, link, &missing, d.private_requests, left).await
+            };
+            let round = match asked {
                 Ok(r) => r,
                 Err(_) => {
                     d.drop_link(peer);
@@ -5961,7 +5968,7 @@ async fn fetch_range(d: &Daemon, file: &FileRef, range: Option<std::ops::Range<u
             d.saw_holding(&file.root, peer, round.asked, round.held);
             let bytes: u64 = round.got.iter().map(|(_, ct, _)| ct.len() as u64).sum();
             let _ = d.store.record_transfer(peer, bytes, t0.elapsed().as_millis() as u64);
-            t.mark(&format!("seek <{}> ({} requests)", &hex(peer)[..8], round.requests));
+            t.mark(&format!("seek <{}> ({} requests{})", &hex(peer)[..8], round.requests, if known { ", known" } else { "" }));
             let chunks: Vec<(Cid, Vec<u8>)> = round.got.into_iter().map(|(i, ct, _)| (missing[i].0, ct)).collect();
             progressed |= !chunks.is_empty();
             d.store.insert_batch(&chunks, tier).map_err(|e| e.to_string())?;
