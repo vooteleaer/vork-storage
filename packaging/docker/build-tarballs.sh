@@ -16,9 +16,9 @@ export CARGO_TARGET_DIR=/src/target/linux-build
 export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-gnu-gcc
 export CC_aarch64_unknown_linux_musl=aarch64-linux-gnu-gcc
 for T in ${TARGETS:-x86_64 aarch64}; do
-    cargo build --release --locked -p vork-storage-node -p vork-web -p vork-extract -p vork-fuse --target $T-unknown-linux-musl
+    cargo build --release --locked -p vork-storage-node -p vork-web -p vork-extract -p vork-fuse -p vork-classify --target $T-unknown-linux-musl
     D=/src/target/linux/vork-storage-$T; rm -rf $D; mkdir -p $D
-    for b in vorkd vork-storage vork-storage-run vork-web vork-extractd vork-mount; do cp $CARGO_TARGET_DIR/$T-unknown-linux-musl/release/$b $D/; done
+    for b in vorkd vork-storage vork-storage-run vork-web vork-extractd vork-mount vork-classify; do cp $CARGO_TARGET_DIR/$T-unknown-linux-musl/release/$b $D/; done
     tar czf /src/target/linux/vork-storage-linux-$T.tar.gz -C $D .
 done
 ls -l /src/target/linux

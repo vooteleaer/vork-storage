@@ -1,6 +1,6 @@
 # ADR-0039: vork-classify: what a file is, from online catalogues, with a confidence
 
-- **Status:** proposed, 2026-12-11
+- **Status:** accepted, 2026-12-11. Step music built (676b0ac): tried on the PC (meedia-test, music).
 - **Date:** 2026-12-11
 - **Irreversible:** no. A separate program and attribute conventions; no format, no crypto.
 

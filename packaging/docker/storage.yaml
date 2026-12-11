@@ -106,3 +106,16 @@ services:
     container_name: vork-storage-extract
     depends_on: [vork-storage]
     command: ["/data/bin/vork-extractd", "--store", "/data/store"]
+  # Matches music with MusicBrainz and writes the match, with how sure it
+  # is, into the records; searches for the owner's devices on port 8743
+  # (ADR-0039). It needs the internet. Make its token first, naming the
+  # libraries it may write:
+  #   vork-storage app add classify --library music --write --keys media.*,block:*
+  # and save the token as /data/classify.token.
+  # vork-storage-classify:
+  #   <<: *storage
+  #   container_name: vork-storage-classify
+  #   depends_on: [vork-storage]
+  #   network_mode: bridge
+  #   ports: ["8743:8743"]
+  #   command: ["/data/bin/vork-classify", "--store", "/data/store", "--token-file", "/data/classify.token", "--listen", "0.0.0.0:8743"]
