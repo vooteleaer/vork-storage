@@ -108,6 +108,10 @@ pub fn parse_film(local: &str, english: Option<&str>) -> Result<Film, String> {
         if (f.title.is_empty() || untranslated) && !e.title.is_empty() {
             f.title = e.title;
         }
+        // Its poster then in English too, not in the original's language.
+        if untranslated && e.poster.is_some() {
+            f.poster = e.poster.clone();
+        }
         f.imdb = f.imdb.or(e.imdb);
         f.poster = f.poster.or(e.poster);
     }
@@ -288,6 +292,7 @@ mod tests {
         let f = parse_film(&fixture("tmdb-movie-snow-et.json"), Some(&fixture("tmdb-movie-snow-en.json"))).unwrap();
         assert_eq!(f.title, "Society of the Snow");
         assert_eq!(f.original_title, "La sociedad de la nieve");
+        assert_eq!(f.poster.as_deref(), Some("/2e853FDVSIso600RqAMunPxiZjq.jpg"), "the English poster, not the original's");
     }
 
     #[test]
