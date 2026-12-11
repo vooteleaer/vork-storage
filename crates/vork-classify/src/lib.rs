@@ -5,3 +5,4 @@
 
 pub mod album;
 pub mod score;
+pub mod catalogue;
