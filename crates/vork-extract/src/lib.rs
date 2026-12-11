@@ -35,6 +35,11 @@ pub fn is_extracted_key(key: &str) -> bool {
 /// What a file holds.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Extracted {
+    /// A video one recorded oneself (a phone's or a camera's), not a film:
+    /// the record's `media.kind = "personal"` when it says nothing yet.
+    pub personal: bool,
+    /// A recorder's metadata seen (a phone's or a camera's keys).
+    recorded: bool,
     pub attrs: Vec<(String, AttrValue)>,
     /// `image`, `audio`, `video`, `document` or `text`: the record's `type`
     /// when it has none.
@@ -80,7 +85,15 @@ pub fn extract<R: Read + Seek>(r: &mut R, size: u64, name: Option<&str>) -> Extr
     match out.kind {
         Some("image") => image(r, &head, &mut out),
         Some("audio") => media(r, &mut out, true),
-        Some("video") => media(r, &mut out, false),
+        Some("video") => {
+            media(r, &mut out, false);
+            if matches!(mime.as_str(), "video/mp4" | "video/quicktime" | "video/3gpp" | "video/x-m4v") {
+                quicktime(r, size, &mut out);
+            }
+            if personal_video(&out, name) {
+                out.personal = true;
+            }
+        }
         Some("document") if mime == "application/pdf" => pdf(r, &head, size, &mut out),
         Some("document") => packaged(r, &mime, &mut out),
         Some("text") if mime == "text/markdown" => {
@@ -267,6 +280,231 @@ fn media<R: Read + Seek>(r: &mut R, out: &mut Extracted, tags: bool) {
     if let Some(y) = tag.get_string(&ItemKey::Year).or_else(|| tag.get_string(&ItemKey::RecordingDate)).and_then(|d| d.get(..4)?.parse::<i64>().ok()) {
         out.set("audio.year", AttrValue::Int(y));
     }
+}
+
+/// The largest `moov` read: a long recording's sample tables can be big,
+/// but the metadata wanted is a few bytes of it.
+const MAX_MOOV: u64 = 32 << 20;
+
+/// An MP4/QuickTime video's recording time, camera and place: from the
+/// `moov` box (read alone, wherever it is in the file): `mvhd`'s creation
+/// time, `udta`'s `©xyz`/`©mak`/`©mod` (Android, Samsung, older Apple) and
+/// `meta`'s `keys` + `ilst` (`com.apple.quicktime.*`, `com.android.*`).
+fn quicktime<R: Read + Seek>(r: &mut R, size: u64, out: &mut Extracted) {
+    let Some(moov) = find_box(r, 0, size, b"moov").and_then(|(start, len)| {
+        if len > MAX_MOOV {
+            return None;
+        }
+        let mut buf = vec![0u8; len as usize];
+        (r.seek(SeekFrom::Start(start)).is_ok() && read_full(r, &mut buf).is_ok()).then_some(buf)
+    }) else {
+        return;
+    };
+    let mut meta = Meta::default();
+    for (kind, body) in boxes(&moov) {
+        match kind {
+            b"mvhd" => meta.created = mvhd_time(body),
+            b"udta" => udta(body, &mut meta),
+            b"meta" => meta_keys(body, &mut meta),
+            _ => {}
+        }
+    }
+    let taken = meta.keys.iter().find(|(k, _)| k == "com.apple.quicktime.creationdate").map(|(_, v)| iso_local(v)).or(meta.created);
+    if let Some(t) = taken {
+        out.text("taken", t);
+    }
+    let key = |name: &str| meta.keys.iter().find(|(k, _)| k == name).map(|(_, v)| v.trim().to_string()).filter(|v| !v.is_empty());
+    let make = key("com.apple.quicktime.make").or_else(|| key("com.android.manufacturer")).or(meta.make.clone());
+    let model = key("com.apple.quicktime.model").or_else(|| key("com.android.model")).or(meta.model.clone());
+    let camera: Vec<String> = [make, model].into_iter().flatten().collect();
+    if !camera.is_empty() {
+        let joined = if camera.len() == 2 && camera[1].starts_with(&camera[0]) { camera[1].clone() } else { camera.join(" ") };
+        out.text("camera", joined);
+    }
+    if let Some((lat, lon)) = key("com.apple.quicktime.location.ISO6709").or(meta.xyz.clone()).as_deref().and_then(iso6709) {
+        out.set("geo", AttrValue::List(vec![AttrValue::Float(lat), AttrValue::Float(lon)]));
+    }
+    // Written by phones' and cameras' recorders, never by an encoder.
+    out.recorded = meta.keys.iter().any(|(k, _)| k.starts_with("com.apple.quicktime.") || k.starts_with("com.android.")) || meta.xyz.is_some() || meta.make.is_some();
+}
+
+#[derive(Default)]
+struct Meta {
+    created: Option<String>,
+    xyz: Option<String>,
+    make: Option<String>,
+    model: Option<String>,
+    keys: Vec<(String, String)>,
+}
+
+/// The first top-level box of type `want` in `[from, end)`: its body's
+/// offset and length, read box header by box header.
+fn find_box<R: Read + Seek>(r: &mut R, mut at: u64, end: u64, want: &[u8; 4]) -> Option<(u64, u64)> {
+    while at + 8 <= end {
+        r.seek(SeekFrom::Start(at)).ok()?;
+        let mut h = [0u8; 16];
+        read_full(r, &mut h[..8]).ok()?;
+        let mut len = u32::from_be_bytes(h[..4].try_into().unwrap()) as u64;
+        let mut header = 8;
+        if len == 1 {
+            read_full(r, &mut h[8..16]).ok()?;
+            len = u64::from_be_bytes(h[8..16].try_into().unwrap());
+            header = 16;
+        } else if len == 0 {
+            len = end - at;
+        }
+        if len < header {
+            return None;
+        }
+        if &h[4..8] == want {
+            return Some((at + header, len - header));
+        }
+        at = at.checked_add(len)?;
+    }
+    None
+}
+
+/// The boxes in `buf`, as (type, body).
+fn boxes(buf: &[u8]) -> impl Iterator<Item = (&[u8; 4], &[u8])> {
+    let mut at = 0usize;
+    std::iter::from_fn(move || {
+        let h = buf.get(at..at + 8)?;
+        let mut len = u32::from_be_bytes(h[..4].try_into().unwrap()) as usize;
+        let mut header = 8;
+        if len == 1 {
+            len = u64::from_be_bytes(buf.get(at + 8..at + 16)?.try_into().unwrap()) as usize;
+            header = 16;
+        } else if len == 0 {
+            len = buf.len() - at;
+        }
+        if len < header || at + len > buf.len() {
+            return None;
+        }
+        let kind: &[u8; 4] = h[4..8].try_into().unwrap();
+        let body = &buf[at + header..at + len];
+        at += len;
+        Some((kind, body))
+    })
+}
+
+/// `mvhd`'s creation time (seconds since 1904, UTC), when it's set.
+fn mvhd_time(b: &[u8]) -> Option<String> {
+    let secs = match *b.first()? {
+        0 => u32::from_be_bytes(b.get(4..8)?.try_into().ok()?) as i64,
+        1 => u64::from_be_bytes(b.get(4..12)?.try_into().ok()?) as i64,
+        _ => return None,
+    };
+    let unix = secs - 2_082_844_800;
+    // Unset (0) or nonsense: left out. 2001 and later only.
+    (unix > 978_307_200 && unix < 4_102_444_800).then(|| utc_iso(unix))
+}
+
+/// `2026-07-14T18:22:05` from seconds since 1970.
+fn utc_iso(secs: i64) -> String {
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}", rem / 3600, rem / 60 % 60, rem % 60)
+}
+
+/// `2026-07-14T18:22:05+0300` → `2026-07-14T18:22:05` (the local time, as
+/// a photo's EXIF time is).
+fn iso_local(t: &str) -> String {
+    t.trim().chars().take(19).collect()
+}
+
+/// `udta`'s QuickTime text atoms: a 16-bit length, a language, the text.
+fn udta(b: &[u8], meta: &mut Meta) {
+    for (kind, body) in boxes(b) {
+        let text = || {
+            let len = u16::from_be_bytes(body.get(..2)?.try_into().ok()?) as usize;
+            let s = String::from_utf8_lossy(body.get(4..4 + len)?).trim_matches(char::from(0)).trim().to_string();
+            (!s.is_empty()).then_some(s)
+        };
+        match kind {
+            b"\xa9xyz" => meta.xyz = text(),
+            b"\xa9mak" => meta.make = text(),
+            b"\xa9mod" => meta.model = text(),
+            b"meta" => meta_keys(body, meta),
+            _ => {}
+        }
+    }
+}
+
+/// A `meta` box's `keys` and `ilst`: names, then values by the names'
+/// 1-based indexes. Apple's `meta` is a full box (4 bytes of version and
+/// flags first); QuickTime's isn't.
+fn meta_keys(b: &[u8], meta: &mut Meta) {
+    let body = if b.get(4..8) == Some(b"hdlr") || b.get(4..8) == Some(b"keys") { b } else { b.get(4..).unwrap_or_default() };
+    let mut names = Vec::new();
+    for (kind, inner) in boxes(body) {
+        if kind == b"keys" {
+            // Version and flags, a count, then (size, namespace, name) each.
+            let mut at = 8;
+            while let Some(h) = inner.get(at..at + 8) {
+                let len = u32::from_be_bytes(h[..4].try_into().unwrap()) as usize;
+                let Some(name) = (len >= 8).then(|| inner.get(at + 8..at + len)).flatten() else { break };
+                names.push(String::from_utf8_lossy(name).into_owned());
+                at += len;
+            }
+        }
+    }
+    for (kind, inner) in boxes(body) {
+        if kind != b"ilst" {
+            continue;
+        }
+        for (index, item) in boxes(inner) {
+            let i = u32::from_be_bytes(*index) as usize;
+            let Some(name) = i.checked_sub(1).and_then(|i| names.get(i)) else { continue };
+            for (dk, data) in boxes(item) {
+                // `data`: type (1 = UTF-8), locale, value.
+                if dk == b"data" && data.get(..4) == Some(&[0, 0, 0, 1]) {
+                    if let Some(v) = data.get(8..) {
+                        meta.keys.push((name.clone(), String::from_utf8_lossy(v).into_owned()));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// ISO 6709 `+59.4370+024.7536+036.000/` → (59.437, 24.7536).
+fn iso6709(s: &str) -> Option<(f64, f64)> {
+    let s = s.trim();
+    let starts: Vec<usize> = s.char_indices().filter(|(_, c)| *c == '+' || *c == '-').map(|(i, _)| i).collect();
+    let field = |n: usize| -> Option<f64> {
+        let a = *starts.get(n)?;
+        let b = starts.get(n + 1).copied().unwrap_or_else(|| s.find('/').unwrap_or(s.len()));
+        s.get(a..b)?.parse().ok()
+    };
+    let (lat, lon) = (field(0)?, field(1)?);
+    ((-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon) && (lat, lon) != (0.0, 0.0)).then_some((lat, lon))
+}
+
+/// Whether a video is one's own recording: a recorder's metadata in it,
+/// or a phone's or camera's file name (`VID_20231201_123456.mp4`,
+/// `PXL_…`, `20231201_123456.mp4`, `MVI_1234.MOV`).
+fn personal_video(out: &Extracted, name: Option<&str>) -> bool {
+    if out.recorded || out.attrs.iter().any(|(k, _)| k == "camera" || k == "geo") {
+        return true;
+    }
+    let Some(name) = name else { return false };
+    let file = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
+    let upper = stem.to_ascii_uppercase();
+    if ["VID_", "VID-", "PXL_", "IMG_", "MVI_", "MOV_", "DSC_", "GOPR", "GX0", "DJI_", "SCREEN_RECORDING", "SCREENRECORD"].iter().any(|p| upper.starts_with(p)) {
+        return true;
+    }
+    // `20231201_123456` (Samsung and others).
+    let b = stem.as_bytes();
+    b.len() >= 15 && b[..8].iter().all(u8::is_ascii_digit) && (b[8] == b'_' || b[8] == b'-') && b[9..15].iter().all(u8::is_ascii_digit)
 }
 
 /// A PDF's title, author and page count: from its document information
@@ -662,5 +900,82 @@ mod tests {
         assert!(is_extracted_key("exif.iso") && is_extracted_key("audio.artist") && is_extracted_key("mime") && is_extracted_key(MARKER));
         assert!(is_extracted_key("block:thumb") && !is_extracted_key("blocks"));
         assert!(!is_extracted_key("album") && !is_extracted_key("path") && !is_extracted_key("mimetype"));
+    }
+
+    fn bx(kind: &[u8], body: &[u8]) -> Vec<u8> {
+        let mut v = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+        v.extend_from_slice(kind);
+        v.extend_from_slice(body);
+        v
+    }
+
+    /// An MP4 as a phone writes one: `ftyp`, `mdat`, then `moov` with
+    /// `mvhd`, `udta` (`©xyz`) and Apple-style `meta` keys.
+    fn phone_mp4() -> Vec<u8> {
+        let mut mvhd = vec![0u8; 100];
+        // 2023-12-01T12:34:56Z in seconds since 1904.
+        mvhd[4..8].copy_from_slice(&((1_701_434_096i64 + 2_082_844_800) as u32).to_be_bytes());
+        let text = |s: &str| {
+            let mut v = (s.len() as u16).to_be_bytes().to_vec();
+            v.extend_from_slice(&[0x15, 0xc7]);
+            v.extend_from_slice(s.as_bytes());
+            v
+        };
+        let udta = bx(b"udta", &bx(b"\xa9xyz", &text("+59.4370+024.7536/")));
+        let key = |name: &str| bx(b"mdta", name.as_bytes());
+        let mut keys = vec![0, 0, 0, 0, 0, 0, 0, 2];
+        keys.extend(key("com.android.manufacturer"));
+        keys.extend(key("com.android.model"));
+        let data = |s: &str| {
+            let mut v = vec![0, 0, 0, 1, 0, 0, 0, 0];
+            v.extend_from_slice(s.as_bytes());
+            bx(b"data", &v)
+        };
+        let mut ilst = bx(&1u32.to_be_bytes(), &data("Google"));
+        ilst.extend(bx(&2u32.to_be_bytes(), &data("Pixel 7")));
+        let mut meta = bx(b"hdlr", &[0u8; 25]);
+        meta.extend(bx(b"keys", &keys));
+        meta.extend(bx(b"ilst", &ilst));
+        let mut moov = bx(b"mvhd", &mvhd);
+        moov.extend(udta);
+        moov.extend(bx(b"meta", &meta));
+        let mut file = bx(b"ftyp", b"isom\0\0\x02\0isomiso2mp41");
+        file.extend(bx(b"mdat", &[0u8; 5000]));
+        file.extend(bx(b"moov", &moov));
+        file
+    }
+
+    #[test]
+    fn phone_video_metadata() {
+        let f = phone_mp4();
+        let e = extract(&mut std::io::Cursor::new(&f), f.len() as u64, Some("DCIM/a1b2.mp4"));
+        assert_eq!(e.kind, Some("video"));
+        assert_eq!(get(&e, "taken"), Some(&AttrValue::Str("2023-12-01T12:34:56".into())));
+        assert_eq!(get(&e, "camera"), Some(&AttrValue::Str("Google Pixel 7".into())));
+        assert_eq!(get(&e, "geo"), Some(&AttrValue::List(vec![AttrValue::Float(59.437), AttrValue::Float(24.7536)])));
+        assert!(e.personal);
+    }
+
+    #[test]
+    fn films_and_phone_names() {
+        // An encoder's MP4: a creation time, no recorder's metadata.
+        let mut mvhd = vec![0u8; 100];
+        mvhd[4..8].copy_from_slice(&((1_701_434_096i64 + 2_082_844_800) as u32).to_be_bytes());
+        let mut f = bx(b"ftyp", b"isom\0\0\x02\0isomiso2mp41");
+        f.extend(bx(b"moov", &bx(b"mvhd", &mvhd)));
+        let film = extract(&mut std::io::Cursor::new(&f), f.len() as u64, Some("Movies/Some Film (2023)/Some Film.mp4"));
+        assert!(get(&film, "taken").is_some());
+        assert!(!film.personal);
+        let named = extract(&mut std::io::Cursor::new(&f), f.len() as u64, Some("Camera/VID_20231201_123456.mp4"));
+        assert!(named.personal);
+        let samsung = extract(&mut std::io::Cursor::new(&f), f.len() as u64, Some("20231201_123456.mp4"));
+        assert!(samsung.personal);
+    }
+
+    #[test]
+    fn iso6709_forms() {
+        assert_eq!(iso6709("+59.4370+024.7536+036.000/"), Some((59.437, 24.7536)));
+        assert_eq!(iso6709("-33.8688+151.2093/"), Some((-33.8688, 151.2093)));
+        assert_eq!(iso6709("+00.0000+000.0000/"), None);
     }
 }

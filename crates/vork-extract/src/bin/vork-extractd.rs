@@ -127,6 +127,10 @@ fn attr<'a>(r: &'a RecordView, key: &str) -> Option<&'a AttrValue> {
 /// day, and Music Assistant re-reading the whole library after each).
 const BATCH: usize = 100;
 
+/// Added to a video's marker: videos marked before recording metadata and
+/// `media.kind` were read are read again once.
+const VIDEO_MARK: &str = "-v2";
+
 /// A batch is committed after this long even if it isn't full, so a few new
 /// files don't wait for the rest.
 const BATCH_TIME: Duration = Duration::from_secs(15);
@@ -135,10 +139,11 @@ const BATCH_TIME: Duration = Duration::from_secs(15);
 /// transaction step (thumbnails are stored already). `Ok(None)`: they were.
 fn update(conn: &mut Conn, ns: &str, r: &RecordView) -> Result<Option<TxStep>, String> {
     let Some(cap) = r.blocks.first() else { return Ok(None) };
-    let mark = marker(cap);
     // A video described before ffmpeg was here gets its thumbnails now.
     let is_video = matches!(attr(r, "type"), Some(AttrValue::Str(t)) if t.starts_with("video/"));
     let video_wants_thumbs = is_video && attr(r, "block:thumb").is_none() && vork_extract::ffmpeg_available();
+    // Videos are read again once for their recording metadata and kind.
+    let mark = if is_video { format!("{}{VIDEO_MARK}", marker(cap)) } else { marker(cap) };
     if matches!(attr(r, MARKER), Some(AttrValue::Str(m)) if *m == mark) && !video_wants_thumbs {
         return Ok(None);
     }
@@ -178,7 +183,13 @@ fn update(conn: &mut Conn, ns: &str, r: &RecordView) -> Result<Option<TxStep>, S
             attrs.push(("type".into(), AttrValue::Str(mime.clone())));
         }
     }
+    let mark = if found.kind == Some("video") && !mark.ends_with(VIDEO_MARK) { format!("{mark}{VIDEO_MARK}") } else { mark };
     attrs.push((MARKER.into(), AttrValue::Str(mark)));
+    // One's own video, not a film: said once, when nothing says yet (a
+    // person's or a classifier's word is kept). An Immich import is.
+    if found.kind == Some("video") && attr(r, "media.kind").is_none() && (found.personal || attr(r, "immich.id").is_some()) {
+        attrs.push(("media.kind".into(), AttrValue::Str("personal".into())));
+    }
     // Thumbnails: stored, then named by role after the content (ADR-0026).
     let orientation = found.attrs.iter().find_map(|(k, v)| match (k.as_str(), v) {
         ("exif.orientation", AttrValue::Int(o)) => Some(*o),
