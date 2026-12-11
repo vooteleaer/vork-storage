@@ -41,6 +41,14 @@ pub fn save(path: &Path, s: &Settings) -> Result<(), String> {
     std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// Waits up to `every` for a save: whether one came. Saves that came
+/// meanwhile count once (each would otherwise start a full pass).
+pub fn wait_for_wake(rx: &std::sync::mpsc::Receiver<()>, every: std::time::Duration) -> bool {
+    let woke = rx.recv_timeout(every).is_ok();
+    while rx.try_recv().is_ok() {}
+    woke
+}
+
 impl Settings {
     /// The scrapers chosen for a library, in their order, each once.
     pub fn scrapers(&self, address: &str) -> Vec<String> {
@@ -102,5 +110,15 @@ mod tests {
         s.libraries.insert("a".into(), Library { name: String::new(), tasks: vec![t("musicbrainz"), t("discogs"), t("musicbrainz")] });
         assert_eq!(s.scrapers("a"), vec!["musicbrainz".to_string(), "discogs".to_string()]);
         assert!(s.scrapers("other").is_empty());
+    }
+
+    #[test]
+    fn saves_while_busy_wake_once() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        for _ in 0..5 {
+            tx.send(()).unwrap();
+        }
+        assert!(wait_for_wake(&rx, std::time::Duration::from_millis(10)));
+        assert!(!wait_for_wake(&rx, std::time::Duration::from_millis(10)));
     }
 }

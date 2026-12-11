@@ -189,7 +189,7 @@ fn main() {
             break;
         }
         // A save from the settings page: every chosen library looked at again.
-        if woken.recv_timeout(every).is_ok() {
+        if vork_classify::settings::wait_for_wake(&woken, every) {
             seen.clear();
         }
     }

@@ -27,6 +27,18 @@ pub fn trusted(ip: IpAddr) -> bool {
     }
 }
 
+/// The name the request was sent to: an address, `localhost` or a
+/// `.vork` name. A page whose own name was made to point here (DNS
+/// rebinding) comes with its own name, and is refused.
+pub fn host_ok(host: Option<&str>) -> bool {
+    let Some(host) = host.map(str::trim) else { return false };
+    if host.starts_with('[') {
+        return host[1..].split(']').next().is_some_and(|a| a.parse::<std::net::Ipv6Addr>().is_ok());
+    }
+    let name = host.rsplit_once(':').filter(|(_, p)| p.chars().all(|c| c.is_ascii_digit())).map_or(host, |(n, _)| n).trim_end_matches('.').to_ascii_lowercase();
+    name.parse::<std::net::Ipv4Addr>().is_ok() || name == "localhost" || name.ends_with(".vork")
+}
+
 /// A request a web page can't send without asking first: a page may post
 /// plain text to any address, but JSON needs the server's consent (CORS).
 fn json_request(content_type: Option<&str>) -> bool {
@@ -202,7 +214,8 @@ pub fn serve(addr: &str, mut conn: Conn, all: Vec<(String, Arc<dyn Catalogue + S
     let html = tiny_http::Header::from_bytes("Content-Type", "text/html; charset=utf-8").expect("a header");
     let cats: Vec<Arc<dyn Catalogue + Send + Sync>> = all.iter().map(|(_, c)| c.clone()).collect();
     for mut req in server.incoming_requests() {
-        if !req.remote_addr().is_some_and(|a| trusted(a.ip())) {
+        let host = req.headers().iter().find(|h| h.field.equiv("Host")).map(|h| h.value.as_str().to_string());
+        if !req.remote_addr().is_some_and(|a| trusted(a.ip())) || !host_ok(host.as_deref()) {
             let _ = req.respond(tiny_http::Response::from_string("{}").with_status_code(403));
             continue;
         }
@@ -408,5 +421,18 @@ mod tests {
         assert_eq!(by_source(&cats, "b:release/x").map(|(c, id)| (c.name(), id)), Some(("b", "x")));
         assert!(by_source(&cats, "discogs:release/x").is_none());
         assert!(by_source(&cats, "nonsense").is_none());
+    }
+
+    #[test]
+    fn only_addresses_and_own_names_as_host() {
+        assert!(host_ok(Some("198.18.109.235:8743")));
+        assert!(host_ok(Some("127.0.0.1:8743")));
+        assert!(host_ok(Some("localhost:8743")));
+        assert!(host_ok(Some("[::1]:8743")));
+        assert!(host_ok(Some("truenas.vork:8743")));
+        assert!(host_ok(Some("truenas.vork")));
+        assert!(!host_ok(Some("evil.example.com:8743")));
+        assert!(!host_ok(Some("vork.example.com")));
+        assert!(!host_ok(None));
     }
 }
