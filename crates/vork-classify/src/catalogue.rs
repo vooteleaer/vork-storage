@@ -36,22 +36,47 @@ impl MusicBrainz {
         MusicBrainz { agent, last: Mutex::new(None) }
     }
 
-    /// A MusicBrainz answer, a second after the last request.
+    /// A MusicBrainz answer, a second after the last request; tried again
+    /// a few times while MusicBrainz says it's busy.
     fn get(&self, url: &str) -> Result<String, String> {
-        {
-            let mut last = self.last.lock().unwrap();
-            if let Some(at) = *last {
-                let wait = SPACING.saturating_sub(at.elapsed());
-                if !wait.is_zero() {
-                    std::thread::sleep(wait);
+        retrying(BUSY_WAIT, || {
+            {
+                let mut last = self.last.lock().unwrap();
+                if let Some(at) = *last {
+                    let wait = SPACING.saturating_sub(at.elapsed());
+                    if !wait.is_zero() {
+                        std::thread::sleep(wait);
+                    }
                 }
+                *last = Some(Instant::now());
             }
-            *last = Some(Instant::now());
-        }
-        match self.agent.get(url).call() {
-            Ok(r) => r.into_string().map_err(|e| format!("MusicBrainz: {e}")),
-            Err(ureq::Error::Status(code, _)) => Err(format!("MusicBrainz answered {code}")),
-            Err(e) => Err(format!("MusicBrainz: {e}")),
+            match self.agent.get(url).call() {
+                Ok(r) => r.into_string().map_err(|e| (None, format!("MusicBrainz: {e}"))),
+                Err(ureq::Error::Status(code, _)) => Err((Some(code), format!("MusicBrainz answered {code}"))),
+                Err(e) => Err((None, format!("MusicBrainz: {e}"))),
+            }
+        })
+    }
+}
+
+/// The first wait after a busy answer; doubled each time.
+const BUSY_WAIT: Duration = Duration::from_secs(2);
+/// Tries after the first while busy.
+const BUSY_TRIES: u32 = 3;
+
+/// `f` until it isn't refused as busy (503) or rate-limited (429), at most
+/// [`BUSY_TRIES`] more times, waiting `wait`, then twice that, and so on.
+fn retrying<T>(wait: Duration, mut f: impl FnMut() -> Result<T, (Option<u16>, String)>) -> Result<T, String> {
+    let mut tries = 0;
+    loop {
+        match f() {
+            Ok(v) => return Ok(v),
+            Err((Some(503 | 429), e)) if tries < BUSY_TRIES => {
+                std::thread::sleep(wait * 2u32.pow(tries));
+                tries += 1;
+                let _ = e;
+            }
+            Err((_, e)) => return Err(e),
         }
     }
 }
@@ -170,6 +195,28 @@ mod tests {
         let ids = parse_search(include_str!("../tests/fixtures/mb-search.json")).unwrap();
         assert_eq!(ids.len(), 10);
         assert_eq!(ids[0], "1e0f2bf5-25b3-4c77-924b-fe5728f88161");
+    }
+
+    #[test]
+    fn busy_is_tried_again_and_missing_is_not() {
+        let mut calls = 0;
+        let r = retrying(Duration::ZERO, || {
+            calls += 1;
+            if calls < 3 { Err((Some(503), "busy".into())) } else { Ok(7) }
+        });
+        assert_eq!((r, calls), (Ok(7), 3));
+        let mut calls = 0;
+        let r: Result<u8, String> = retrying(Duration::ZERO, || {
+            calls += 1;
+            Err((Some(404), "gone".into()))
+        });
+        assert_eq!((r.is_err(), calls), (true, 1));
+        let mut calls = 0;
+        let r: Result<u8, String> = retrying(Duration::ZERO, || {
+            calls += 1;
+            Err((Some(503), "busy".into()))
+        });
+        assert_eq!((r.is_err(), calls), (true, 4));
     }
 
     #[test]

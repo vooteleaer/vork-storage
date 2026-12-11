@@ -6,55 +6,20 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use libvork::{Client, Request, Response};
+use libvork::{Request, Response};
+use vork_classify::conn::Conn;
 use vork_classify::album::{albums, Album};
 use vork_classify::catalogue::{Catalogue, MusicBrainz};
 use vork_classify::write::{checked_steps, decide, needs_work, steps, Outcome};
 
 fn usage() -> ! {
-    eprintln!("vork-classify [--store DIR] [--token-file FILE] [--via NODE] [--ns NS[,NS]] [--every SECS] [--once]");
+    eprintln!("vork-classify [--store DIR] [--token-file FILE] [--via NODE] [--ns NS[,NS]] [--every SECS] [--once] [--listen ADDR]");
     std::process::exit(2)
 }
 
 /// A library unchanged is still looked at this often: unsure matches are
 /// tried again after a while.
 const LOOK_AGAIN: Duration = Duration::from_secs(24 * 3600);
-
-struct Conn {
-    rt: tokio::runtime::Runtime,
-    client: Client,
-    store: PathBuf,
-    token: Option<String>,
-    via: Option<String>,
-}
-
-impl Conn {
-    fn open(rt: &tokio::runtime::Runtime, store: &PathBuf, token: &Option<String>, via: &Option<String>) -> Result<Client, String> {
-        rt.block_on(async {
-            match token {
-                Some(t) => Client::connect_app(store, t).await,
-                None => Client::connect(store).await,
-            }
-        })
-        .map(|c| c.via(via.clone()))
-        .map_err(|e| e.to_string())
-    }
-
-    fn call(&mut self, req: Request) -> Result<Response, String> {
-        let r = match self.rt.block_on(self.client.call(req.clone())) {
-            Ok(r) => r,
-            Err(_) => {
-                // The daemon restarted: connect again once.
-                self.client = Self::open(&self.rt, &self.store, &self.token, &self.via)?;
-                self.rt.block_on(self.client.call(req)).map_err(|e| e.to_string())?
-            }
-        };
-        match r {
-            Response::Error { message } => Err(message),
-            r => Ok(r),
-        }
-    }
-}
 
 fn writable(conn: &mut Conn, ns: &str) -> bool {
     match conn.call(Request::NsInfo { ns: ns.into() }) {
@@ -123,7 +88,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let flag = |name: &str| args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone());
     for a in &args {
-        if a.starts_with("--") && !["--store", "--token-file", "--via", "--ns", "--every", "--once"].contains(&a.as_str()) {
+        if a.starts_with("--") && !["--store", "--token-file", "--via", "--ns", "--every", "--once", "--listen"].contains(&a.as_str()) {
             usage();
         }
     }
@@ -146,12 +111,25 @@ fn main() {
             }
             Err(e) => {
                 eprintln!("vork-classify: {e}; trying again");
-                std::thread::sleep(every);
+                std::thread::sleep(every.min(Duration::from_secs(10)));
             }
         }
     };
     let mut conn = Conn { rt, client, store, token, via };
-    let cat = MusicBrainz::new(&format!("vork-classify/{} ( https://github.com/vooteleaer/vork-storage )", env!("CARGO_PKG_VERSION")));
+    let cat = std::sync::Arc::new(MusicBrainz::new(&format!("vork-classify/{} ( https://github.com/vooteleaer/vork-storage )", env!("CARGO_PKG_VERSION"))));
+    // Searches and choices from the owner's devices, on a connection of their own.
+    if let Some(addr) = flag("--listen") {
+        let (cat, store, token, via) = (cat.clone(), conn.store.clone(), conn.token.clone(), conn.via.clone());
+        std::thread::spawn(move || loop {
+            match Conn::connect(store.clone(), token.clone(), via.clone()).and_then(|c| vork_classify::serve::serve(&addr, c, cat.clone())) {
+                Ok(()) => break,
+                Err(e) => {
+                    eprintln!("vork-classify: {e}");
+                    std::thread::sleep(Duration::from_secs(30));
+                }
+            }
+        });
+    }
     eprintln!("vork-classify: watching {}", only.as_ref().map_or("every library".into(), |o| o.join(", ")));
 
     // Each library's change count, and when, at the last look.
@@ -174,7 +152,7 @@ fn main() {
                 continue;
             }
             if writable(&mut conn, &ns) {
-                match scan(&mut conn, &cat, &ns) {
+                match scan(&mut conn, cat.as_ref(), &ns) {
                     Ok((0, 0)) => {}
                     Ok((done, failed)) => eprintln!("{ns}: {done} album(s) looked at{}", if failed > 0 { format!(", {failed} to try again") } else { String::new() }),
                     Err(e) => eprintln!("{ns}: {e}"),
