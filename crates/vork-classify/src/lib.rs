@@ -12,3 +12,4 @@ pub mod serve;
 pub mod settings;
 pub mod libraries;
 pub mod video;
+pub mod tmdb;

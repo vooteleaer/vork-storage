@@ -73,7 +73,7 @@ impl MusicBrainz {
 }
 
 /// The first wait after a busy answer; doubled each time.
-const BUSY_WAIT: Duration = Duration::from_secs(2);
+pub(crate) const BUSY_WAIT: Duration = Duration::from_secs(2);
 /// Tries after the first while busy (2 + 4 + … + 32 s: MusicBrainz's
 /// global limiter refuses everyone for seconds at a time).
 const BUSY_TRIES: u32 = 5;
@@ -85,7 +85,7 @@ pub fn busy(e: &str) -> bool {
 
 /// `f` until it isn't refused as busy (503) or rate-limited (429), at most
 /// [`BUSY_TRIES`] more times, waiting `wait`, then twice that, and so on.
-fn retrying<T>(wait: Duration, mut f: impl FnMut() -> Result<T, (Option<u16>, String)>) -> Result<T, String> {
+pub(crate) fn retrying<T>(wait: Duration, mut f: impl FnMut() -> Result<T, (Option<u16>, String)>) -> Result<T, String> {
     let mut tries = 0;
     loop {
         match f() {
@@ -105,7 +105,7 @@ fn phrase(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-fn encode(s: &str) -> String {
+pub(crate) fn encode(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
