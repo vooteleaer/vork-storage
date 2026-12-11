@@ -112,11 +112,13 @@ services:
   # libraries it may write:
   #   vork-storage app add classify --library music --write --keys media.*,block:*,@content
   # (@content: to store covers as blocks; it never changes a file's content).
-  # and save the token as /data/classify.token.
+  # and save the token as /data/classify.token. Libraries the token may
+  # write are chosen, with their scrapers, on the settings page at
+  # http://<this node's vØrk address>:8743/ (own devices only).
   # vork-storage-classify:
   #   <<: *storage
   #   container_name: vork-storage-classify
   #   depends_on: [vork-storage]
   #   network_mode: bridge
   #   ports: ["8743:8743"]
-  #   command: ["/data/bin/vork-classify", "--store", "/data/store", "--token-file", "/data/classify.token", "--listen", "0.0.0.0:8743"]
+  #   command: ["/data/bin/vork-classify", "--store", "/data/store", "--token-file", "/data/classify.token", "--settings", "/data/classify.json", "--listen", "0.0.0.0:8743"]

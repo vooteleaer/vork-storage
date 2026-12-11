@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>vork-classify</title>
+<style>
+  body { font: 15px/1.5 system-ui, sans-serif; margin: 0 auto; max-width: 46rem; padding: 1.5rem; color: #1d1d1f; background: #fafafa; }
+  h1 { font-size: 1.4rem; margin: 0 0 .25rem; }
+  p.lead { color: #555; margin: 0 0 1.5rem; }
+  .lib { background: #fff; border: 1px solid #ddd; border-radius: 8px; padding: .9rem 1rem; margin-bottom: .75rem; }
+  .lib h2 { font-size: 1.05rem; margin: 0; display: flex; gap: .5rem; align-items: baseline; }
+  .addr { font: 12px ui-monospace, monospace; color: #888; overflow-wrap: anywhere; }
+  .ro { font-size: .8rem; color: #8a5a00; background: #fff4d6; border-radius: 4px; padding: 0 .4rem; }
+  label { display: inline-flex; gap: .35rem; margin: .5rem 1.2rem 0 0; align-items: center; }
+  .other { color: #666; font-size: .85rem; margin-top: .4rem; }
+  .status { font-size: .85rem; color: #2a7a2a; margin-left: .5rem; }
+  .status.err { color: #b00020; }
+  @media (prefers-color-scheme: dark) {
+    body { background: #161618; color: #eee; } .lib { background: #222; border-color: #333; }
+    p.lead, .other { color: #aaa; } .ro { background: #4a3a10; color: #ffd98a; }
+  }
+</style>
+</head>
+<body>
+<h1>vork-classify</h1>
+<p class="lead">Which libraries are matched with which catalogues. Every chosen scraper tries each album; the highest score is written. Libraries this program can only read are left alone.</p>
+<div id="libs">Loading…</div>
+<script>
+const $ = (t, p = {}, ...c) => { const e = Object.assign(document.createElement(t), p); e.append(...c); return e; };
+async function load() {
+  const box = document.getElementById('libs');
+  let data;
+  try {
+    const r = await fetch('/settings');
+    data = await r.json();
+    if (!r.ok) throw new Error(data.error || r.status);
+  } catch (e) { box.textContent = 'Could not load the settings: ' + e.message; return; }
+  box.textContent = '';
+  if (!data.libraries.length) box.textContent = 'This program sees no libraries: its token names none.';
+  for (const lib of data.libraries) {
+    const status = $('span', { className: 'status' });
+    const head = $('h2', {}, lib.name, lib.writable ? '' : $('span', { className: 'ro' }, 'read-only'), status);
+    const card = $('div', { className: 'lib' }, head, $('div', { className: 'addr' }, lib.address));
+    const others = lib.tasks.filter(t => t.type !== 'scraper');
+    const checks = [];
+    for (const s of data.scrapers) {
+      const on = lib.tasks.some(t => t.type === 'scraper' && t.scraper === s.id);
+      const box = $('input', { type: 'checkbox', checked: on, disabled: !lib.writable });
+      box.dataset.id = s.id;
+      checks.push(box);
+      box.addEventListener('change', async () => {
+        // The scrapers ticked, in the order they were; other tasks as they were.
+        const kept = lib.tasks.filter(t => t.type === 'scraper' && checks.some(c => c.checked && c.dataset.id === t.scraper));
+        const added = checks.filter(c => c.checked && !kept.some(t => t.scraper === c.dataset.id)).map(c => ({ type: 'scraper', scraper: c.dataset.id }));
+        const tasks = [...kept, ...added, ...others];
+        status.className = 'status'; status.textContent = 'Saving…';
+        try {
+          const r = await fetch('/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ address: lib.address, tasks }) });
+          const a = await r.json();
+          if (!r.ok) throw new Error(a.error || r.status);
+          lib.tasks = tasks;
+          status.textContent = 'Saved';
+        } catch (e) { box.checked = !box.checked; status.className = 'status err'; status.textContent = 'Not saved: ' + e.message; }
+      });
+      card.append($('label', {}, box, s.name));
+    }
+    if (others.length) card.append($('div', { className: 'other' }, 'Also: ' + others.map(t => t.type).join(', ') + ' (not run by this version)'));
+    box.append(card);
+  }
+}
+load();
+</script>
+</body>
+</html>

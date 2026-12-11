@@ -10,6 +10,7 @@ use libvork::{Request, Response};
 #[derive(Debug, Clone, PartialEq)]
 pub struct Lib {
     pub name: String,
+    /// Its creator key ([`library_key`]).
     pub address: String,
     pub writable: bool,
 }
@@ -27,6 +28,14 @@ pub fn chosen(s: &Settings, libs: &[Lib]) -> Vec<(String, Vec<String>)> {
         .collect()
 }
 
+/// What a library is known by in the settings: its creator key, from its
+/// address (`vork-ch:1:<creator>:<read key>`). Never the read key, which
+/// would let anyone who saw the settings read the library.
+pub fn library_key(address: &str) -> Option<String> {
+    let mut parts = address.split(':');
+    (parts.next() == Some("vork-ch") && parts.next() == Some("1")).then(|| parts.next()).flatten().filter(|k| !k.is_empty()).map(str::to_string)
+}
+
 /// The libraries the token lets this program see: `me` and those whose
 /// info it may not ask are left out.
 pub fn list(conn: &mut Conn) -> Vec<Lib> {
@@ -40,7 +49,7 @@ pub fn list(conn: &mut Conn) -> Vec<Lib> {
         .filter_map(|n| match conn.call(Request::NsInfo { ns: n.clone() }) {
             Ok(Response::Namespace(v)) => {
                 let writable = v.writers.iter().any(|(w, rights)| *w == v.own_writer && rights.iter().any(|r| r == "write"));
-                Some(Lib { name: n, address: v.address, writable })
+                Some(Lib { name: n, address: library_key(&v.address)?, writable })
             }
             _ => None,
         })
@@ -85,5 +94,11 @@ mod tests {
     #[test]
     fn libraries_not_in_the_settings_do_nothing() {
         assert!(chosen(&Settings::default(), &[lib("musik", "addr1", true)]).is_empty());
+    }
+
+    #[test]
+    fn a_library_is_known_by_its_creator_key_not_its_read_key() {
+        assert_eq!(library_key("vork-ch:1:0f19bf:847e7e").as_deref(), Some("0f19bf"));
+        assert_eq!(library_key("nonsense"), None);
     }
 }
