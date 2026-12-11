@@ -14,7 +14,7 @@
 - Settings file: `--settings FILE`, default `<store>/classify.json`; keyed by library address; task `{"type":"scraper","scraper":"musicbrainz"}`; unknown types and scrapers kept as written and skipped.
 - Only libraries whose `NsInfo` answers and whose writers give this node `write` are written; an `NsInfo` error means not available (not "try", as now).
 - A library not in the settings does nothing. `--ns` overrides: MusicBrainz on the named libraries, settings ignored.
-- Tie: the current source's scraper stays, else the first in the list. Any scraper failing → the album is decided nothing this pass.
+- Tie: the current source's scraper stays, else the first in the list. A scraper failing doesn't hold the others back: the best match among those that answered is written; only when no scraper matched and one failed is it an error (left for the next pass).
 - `POST /settings` JSON only (415 otherwise), own devices only (`trusted`), as `/choose`.
 - Code comments and commits in English; commits end with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
 
@@ -53,7 +53,7 @@
 - Produces: `pub fn source(cat: &str, release: &str) -> String` → `"<cat>:release/<release>"`; recordings `"<cat>:recording/<id>"`. `write_release(..)` and `steps(..)` gain a first parameter `catalogue: &str`. `pub fn decide_all(album: &Album, cats: &[Arc<dyn Catalogue + Send + Sync>]) -> Result<(Outcome, usize), String>` — the outcome and the index of the catalogue that gave it (0 for Wait/NotFound).
 - Tie rule: equal scores → the catalogue named by the prefix (before `:`) of the album's first track's `source`, if among the tied; else the lowest index.
 
-- [ ] **Step 1: Failing tests** in `write.rs`: `the_highest_score_wins` (fake "a" gives a 0.2 release, fake "b" a 1.0 one → index 1, score 1.0); `a_tie_keeps_the_current_source` (both 1.0, album's tracks `source = "b:release/x"` → index 1); `a_tie_without_a_source_takes_the_first` (both 1.0, no source → index 0); `one_failing_scraper_decides_nothing` (a fails → Err); `sources_name_the_scraper` (`steps("discogs", ..)` writes `media.source = "discogs:release/<id>"`). Existing tests updated to pass `"musicbrainz"`.
+- [ ] **Step 1: Failing tests** in `write.rs`: `the_highest_score_wins` (fake "a" gives a 0.2 release, fake "b" a 1.0 one → index 1, score 1.0); `a_tie_keeps_the_current_source` (both 1.0, album's tracks `source = "b:release/x"` → index 1); `a_tie_without_a_source_takes_the_first` (both 1.0, no source → index 0); `a_failing_scraper_doesnt_hold_back_the_others` (a fails, b gives 0.2 → index 1, score 0.2); `a_failure_without_any_match_is_an_error` (a fails, b finds nothing → Err); `sources_name_the_scraper` (`steps("discogs", ..)` writes `media.source = "discogs:release/<id>"`). Existing tests updated to pass `"musicbrainz"`.
 - [ ] **Step 2:** `cargo test -p vork-classify` → the new tests FAIL (compile errors first, then assertion failures once stubs exist).
 - [ ] **Step 3:** Implement; `serve.rs` search answer uses `source(cat.name(), id)`.
 - [ ] **Step 4:** `cargo test -p vork-classify` → all pass.
