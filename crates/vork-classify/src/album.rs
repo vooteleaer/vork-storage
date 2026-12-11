@@ -78,6 +78,50 @@ pub fn track(r: &RecordView) -> Option<Track> {
     })
 }
 
+/// A name folded for comparing: lower case, letters and digits only.
+pub(crate) fn fold(s: &str) -> String {
+    s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+/// A disc's own folder: `CD1`, `Disc 2`, `disk3`.
+fn is_disc_folder(name: &str) -> bool {
+    let n = name.trim().to_lowercase();
+    ["cd", "disc", "disk"].iter().any(|p| n.strip_prefix(p).map(str::trim_start).is_some_and(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit())))
+}
+
+/// The album's folder: the track's folder, or its parent when the track's
+/// folder is a disc's.
+fn album_folder(path: &str) -> &str {
+    let folder = path.rsplit_once('/').map_or("", |(f, _)| f);
+    match folder.rsplit_once('/') {
+        Some((parent, name)) if is_disc_folder(name) => parent,
+        _ => folder,
+    }
+}
+
+/// Records grouped into albums: by the album's folder, its title and its
+/// album artist. Records whose tags name no album are left out.
+pub fn albums(records: &[RecordView]) -> Vec<Album> {
+    let mut groups: std::collections::BTreeMap<String, Vec<Track>> = Default::default();
+    for t in records.iter().filter_map(track) {
+        let key = format!("{}\0{}\0{}", album_folder(&t.path), fold(&t.album), t.album_artist.as_deref().map(fold).unwrap_or_default());
+        groups.entry(key).or_default().push(t);
+    }
+    groups
+        .into_iter()
+        .map(|(key, mut tracks)| {
+            tracks.sort_by(|a, b| (a.disc, a.number, &a.path).cmp(&(b.disc, b.number, &b.path)));
+            let first = &tracks[0];
+            let artist = first.album_artist.clone().unwrap_or_else(|| {
+                if tracks.iter().all(|t| fold(&t.artist) == fold(&first.artist)) { first.artist.clone() } else { "Various Artists".into() }
+            });
+            // The key without the album artist: stable if tags gain one.
+            let key = key.rsplit_once('\0').map_or(key.clone(), |(k, _)| k.to_string());
+            Album { key, title: first.album.clone(), artist, tracks }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -90,6 +134,48 @@ mod tests {
     }
     pub(crate) fn i(v: i64) -> AttrValue {
         AttrValue::Int(v)
+    }
+
+    fn track_rec(id: &str, path: &str, album: &str, artist: &str, disc: i64, n: i64) -> RecordView {
+        rec(id, &[("path", s(path)), ("audio.album", s(album)), ("audio.artist", s(artist)), ("audio.disc", i(disc)), ("audio.track", i(n)), ("duration", i(200))])
+    }
+
+    fn compilation_records() -> Vec<RecordView> {
+        let mut a = track_rec("1", "/Comp/Hits/01.flac", "Hits", "X", 1, 1);
+        let mut b = track_rec("2", "/Comp/Hits/02.flac", "Hits", "Y", 1, 2);
+        a.attrs.push(("audio.albumartist".into(), s("Various Artists")));
+        b.attrs.push(("audio.albumartist".into(), s("Various Artists")));
+        vec![a, b]
+    }
+
+    fn two_greatest_hits() -> Vec<RecordView> {
+        vec![track_rec("1", "/A/Greatest Hits/01.flac", "Greatest Hits", "A", 1, 1), track_rec("2", "/B/Greatest Hits/01.flac", "Greatest Hits", "B", 1, 1)]
+    }
+
+    #[test]
+    fn discs_in_sibling_folders_are_one_album() {
+        let a = albums(&[track_rec("1", "/A/Album/CD1/01.flac", "Album", "A", 1, 1), track_rec("2", "/A/Album/CD2/01.flac", "Album", "A", 2, 1)]);
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].tracks.len(), 2);
+    }
+
+    #[test]
+    fn compilation_is_one_album() {
+        let a = albums(&compilation_records());
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].artist, "Various Artists");
+    }
+
+    #[test]
+    fn compilation_without_album_artist_is_one_album() {
+        let a = albums(&[track_rec("1", "/Comp/Hits/01.flac", "Hits", "X", 1, 1), track_rec("2", "/Comp/Hits/02.flac", "Hits", "Y", 1, 2)]);
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].artist, "Various Artists");
+    }
+
+    #[test]
+    fn same_title_in_two_folders_is_two_albums() {
+        assert_eq!(albums(&two_greatest_hits()).len(), 2);
     }
 
     #[test]
