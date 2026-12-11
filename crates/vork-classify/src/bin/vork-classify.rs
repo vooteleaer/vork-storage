@@ -43,7 +43,7 @@ fn classify(conn: &mut Conn, cat: &dyn Catalogue, ns: &str, album: &Album, recor
             let cover = cover_cap(cat, &release.id, &mut |data| conn.put(data, &first));
             // Checked against the records as they are now, one album at a time.
             let _writing = WRITES.lock().unwrap_or_else(|e| e.into_inner());
-            let s = write_release(album, &release, score, cover.as_deref(), records, &mut |id| conn.record(ns, id), false);
+            let s = write_release("musicbrainz", album, &release, score, cover.as_deref(), records, &mut |id| conn.record(ns, id), false);
             if s.is_empty() {
                 return Ok(None);
             }

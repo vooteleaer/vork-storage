@@ -9,12 +9,25 @@ use std::time::{Duration, Instant};
 
 /// Where releases are looked for.
 pub trait Catalogue {
+    /// Its name in settings and in what it writes (`<name>:release/<id>`).
+    fn name(&self) -> &'static str;
     /// Releases that may be this album: ids, best first.
     fn search(&self, artist: &str, title: &str, tracks: Option<usize>) -> Result<Vec<String>, String>;
     /// One release with its tracks.
     fn release(&self, id: &str) -> Result<Release, String>;
     /// A release's front cover; None when it has none.
     fn cover(&self, id: &str) -> Result<Option<Vec<u8>>, String>;
+}
+
+/// The scrapers this build has: (name in settings, what people see).
+pub const SCRAPERS: &[(&str, &str)] = &[("musicbrainz", "MusicBrainz (music)")];
+
+/// A scraper by its name in settings; None for one this build hasn't.
+pub fn scraper(name: &str, user_agent: &str) -> Option<std::sync::Arc<dyn Catalogue + Send + Sync>> {
+    match name {
+        "musicbrainz" => Some(std::sync::Arc::new(MusicBrainz::new(user_agent))),
+        _ => None,
+    }
 }
 
 const MUSICBRAINZ: &str = "https://musicbrainz.org/ws/2";
@@ -102,6 +115,9 @@ fn encode(s: &str) -> String {
 }
 
 impl Catalogue for MusicBrainz {
+    fn name(&self) -> &'static str {
+        "musicbrainz"
+    }
     fn search(&self, artist: &str, title: &str, tracks: Option<usize>) -> Result<Vec<String>, String> {
         let mut q = format!("release:\"{}\"", phrase(title));
         if !artist.is_empty() {
@@ -229,5 +245,12 @@ mod tests {
     #[test]
     fn a_busy_answer_is_an_error() {
         assert!(parse_search(r#"{"error": "The MusicBrainz web server is currently busy."}"#).is_err());
+    }
+
+    #[test]
+    fn scrapers_are_found_by_name() {
+        assert_eq!(scraper("musicbrainz", "test").map(|c| c.name()), Some("musicbrainz"));
+        assert!(scraper("discogs", "test").is_none());
+        assert!(SCRAPERS.iter().all(|(n, _)| scraper(n, "test").is_some()));
     }
 }

@@ -45,7 +45,7 @@ pub fn search_answer(album: &Album, cat: &dyn Catalogue, q: &str) -> Result<Valu
     Ok(Value::Array(
         found
             .into_iter()
-            .map(|(r, s)| json!({"source": format!("musicbrainz:release/{}", r.id), "title": r.title, "artist": r.artist, "year": r.year, "tracks": r.tracks.len(), "score": s}))
+            .map(|(r, s)| json!({"source": crate::write::source(cat.name(), &r.id), "title": r.title, "artist": r.artist, "year": r.year, "tracks": r.tracks.len(), "score": s}))
             .collect(),
     ))
 }
@@ -100,7 +100,7 @@ fn choose(conn: &mut Conn, cat: &dyn Catalogue, body: &str) -> Result<Value, (u1
     let cover = cover_cap(cat, id, &mut |data| conn.put(data, &first));
     let s = score(&album, &release);
     let _writing = WRITES.lock().unwrap_or_else(|e| e.into_inner());
-    let steps = write_release(&album, &release, s, cover.as_deref(), &records, &mut |rid| conn.record(&ns, rid), true);
+    let steps = write_release("musicbrainz", &album, &release, s, cover.as_deref(), &records, &mut |rid| conn.record(&ns, rid), true);
     conn.call(Request::Transaction { ns, steps }).map_err(|e| (502, e))?;
     Ok(json!({"ok": true}))
 }
@@ -158,6 +158,7 @@ mod tests {
     }
 
     impl Catalogue for Two {
+            fn name(&self) -> &'static str { "musicbrainz" }
         fn search(&self, _: &str, _: &str, _: Option<usize>) -> Result<Vec<String>, String> {
             Ok(vec!["deluxe".into(), "plain".into()])
         }
