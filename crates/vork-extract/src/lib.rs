@@ -34,10 +34,13 @@ pub fn is_extracted_key(key: &str) -> bool {
 
 /// Added to the marker of a file of this type, so files described before
 /// something new was read from them are read once more: videos for their
-/// recording metadata and kind, audio for its MusicBrainz IDs.
+/// recording metadata and kind, audio for its MusicBrainz IDs; videos but
+/// MP4s once more for their lengths (lofty guessed them from other bytes).
 pub fn reread_suffix(mime: &str) -> &'static str {
-    if mime.starts_with("video/") {
+    if matches!(mime, "video/mp4" | "video/quicktime" | "video/3gpp" | "video/x-m4v") {
         "-v2"
+    } else if mime.starts_with("video/") {
+        "-v3"
     } else if mime.starts_with("audio/") {
         "-a2"
     } else {
@@ -124,9 +127,19 @@ pub fn extract<R: Read + Seek>(r: &mut R, size: u64, name: Option<&str>) -> Extr
         Some("image") => image(r, &head, &mut out),
         Some("audio") => media(r, &mut out, true),
         Some("video") => {
-            media(r, &mut out, false);
-            if matches!(mime.as_str(), "video/mp4" | "video/quicktime" | "video/3gpp" | "video/x-m4v") {
-                quicktime(r, size, &mut out);
+            // Lengths only from what says them: lofty knows MP4s, and guesses
+            // nonsense from other containers' bytes (as MPEG audio frames).
+            match mime.as_str() {
+                "video/mp4" | "video/quicktime" | "video/3gpp" | "video/x-m4v" => {
+                    media(r, &mut out, false);
+                    quicktime(r, size, &mut out);
+                }
+                "video/x-matroska" | "video/webm" => {
+                    if let Some(secs) = matroska_secs(&head) {
+                        out.set("duration", AttrValue::Int(secs.round() as i64));
+                    }
+                }
+                _ => {}
             }
             if personal_video(&out, name) {
                 out.personal = true;
@@ -274,6 +287,68 @@ fn gps(exif: &exif::Exif) -> Option<(f64, f64)> {
     };
     let (lat, lon) = (degrees(Tag::GPSLatitude, Tag::GPSLatitudeRef)?, degrees(Tag::GPSLongitude, Tag::GPSLongitudeRef)?);
     (lat.is_finite() && lon.is_finite() && (lat, lon) != (0.0, 0.0)).then_some((lat, lon))
+}
+
+/// An EBML variable-size integer at `b[i..]`: (value, its length). An
+/// element's ID keeps its length marker; a size doesn't.
+fn vint(b: &[u8], i: usize, id: bool) -> Option<(u64, usize)> {
+    let first = *b.get(i)?;
+    let len = first.leading_zeros() as usize + 1;
+    if len > 8 {
+        return None;
+    }
+    let mut v = if id { first as u64 } else { first as u64 & (0xFF >> len) };
+    for k in 1..len {
+        v = (v << 8) | *b.get(i + k)? as u64;
+    }
+    Some((v, len))
+}
+
+/// A Matroska (or WebM) file's length in seconds, from its Segment's Info
+/// in the file's first bytes; None when it isn't there before the media.
+fn matroska_secs(head: &[u8]) -> Option<f64> {
+    let mut i = 0;
+    loop {
+        let (id, il) = vint(head, i, true)?;
+        let (size, sl) = vint(head, i + il, false)?;
+        let body = i + il + sl;
+        let unknown = size == (1u64 << (7 * sl)) - 1;
+        match id {
+            // The Segment: its children next.
+            0x1853_8067 => i = body,
+            // Info: TimecodeScale (ns a tick, a millisecond unless said) and Duration (ticks).
+            0x1549_A966 => {
+                let stop = if unknown { head.len() } else { body.checked_add(size as usize)?.min(head.len()) };
+                let (mut scale, mut ticks) = (1_000_000u64, None);
+                let mut j = body;
+                while j < stop {
+                    let (cid, cl) = vint(head, j, true)?;
+                    let (cs, csl) = vint(head, j + cl, false)?;
+                    let start = j + cl + csl;
+                    let data = head.get(start..start.checked_add(cs as usize)?)?;
+                    match cid {
+                        0x2A_D7B1 => scale = data.iter().fold(0u64, |a, x| (a << 8) | *x as u64),
+                        0x4489 => {
+                            ticks = match data.len() {
+                                4 => Some(f32::from_be_bytes(data.try_into().ok()?) as f64),
+                                8 => Some(f64::from_be_bytes(data.try_into().ok()?)),
+                                _ => None,
+                            }
+                        }
+                        _ => {}
+                    }
+                    j = start + cs as usize;
+                }
+                let secs = ticks? * scale as f64 / 1e9;
+                return (secs.is_finite() && secs > 0.0).then_some(secs);
+            }
+            // A Cluster: the media began without an Info.
+            0x1F43_B675 => return None,
+            // The EBML header, SeekHead, Void, …: passed over.
+            _ if unknown => return None,
+            _ => i = body.checked_add(size as usize)?,
+        }
+    }
 }
 
 /// A recording's length, and with `tags`, its title, artist and album.
@@ -1032,6 +1107,11 @@ mod tests {
     #[test]
     fn videos_and_audio_are_read_again_once() {
         assert_eq!(reread_suffix("video/mp4"), "-v2");
+        // Lengths lofty guessed from other containers: read once more.
+        assert_eq!(reread_suffix("video/x-matroska"), "-v3");
+        assert_eq!(reread_suffix("video/webm"), "-v3");
+        assert_eq!(reread_suffix("video/x-msvideo"), "-v3");
+        assert_eq!(reread_suffix("video/quicktime"), "-v2");
         assert_eq!(reread_suffix("audio/flac"), "-a2");
         assert_eq!(reread_suffix("image/jpeg"), "");
     }
@@ -1087,6 +1167,75 @@ mod tests {
         let e = extract(&mut Cursor::new(&v), v.len() as u64, None);
         assert_eq!(e.kind, Some("audio"));
         assert_eq!(get(&e, "duration"), Some(&AttrValue::Int(1)));
+    }
+
+    /// A Matroska file's start: EBML header, a Segment of unknown size,
+    /// a Void, Info (`scale` ns a tick, `ticks` long, as `f64`), then `rest`.
+    fn matroska(scale: Option<u32>, ticks: Option<f64>, rest: &[u8]) -> Vec<u8> {
+        let mut v = vec![0x1A, 0x45, 0xDF, 0xA3];
+        // EBML header: DocType "matroska".
+        let doc = [0x42u8, 0x82, 0x88, b'm', b'a', b't', b'r', b'o', b's', b'k', b'a'];
+        v.push(0x80 | doc.len() as u8);
+        v.extend_from_slice(&doc);
+        v.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+        v.extend_from_slice(&[0xEC, 0x83, 0, 0, 0]);
+        let mut info = Vec::new();
+        if let Some(sc) = scale {
+            info.extend_from_slice(&[0x2A, 0xD7, 0xB1, 0x84]);
+            info.extend_from_slice(&sc.to_be_bytes());
+        }
+        if let Some(t) = ticks {
+            info.extend_from_slice(&[0x44, 0x89, 0x88]);
+            info.extend_from_slice(&t.to_be_bytes());
+        }
+        v.extend_from_slice(&[0x15, 0x49, 0xA9, 0x66, 0x80 | info.len() as u8]);
+        v.extend_from_slice(&info);
+        v.extend_from_slice(rest);
+        v
+    }
+
+    #[test]
+    fn matroska_length_from_its_info() {
+        let v = matroska(Some(1_000_000), Some(2_795_000.0), &[0u8; 4096]);
+        let e = extract(&mut Cursor::new(&v), v.len() as u64, Some("/Series/X/S01E01.mkv"));
+        assert_eq!(e.kind, Some("video"));
+        assert_eq!(get(&e, "duration"), Some(&AttrValue::Int(2795)));
+        // The default tick is a millisecond.
+        let v = matroska(None, Some(60_000.0), &[0u8; 4096]);
+        assert_eq!(get(&extract(&mut Cursor::new(&v), v.len() as u64, None), "duration"), Some(&AttrValue::Int(60)));
+    }
+
+    #[test]
+    fn matroska_without_a_length_gets_none_guessed() {
+        // What follows looks like MPEG audio frames: no length from them.
+        let frames: Vec<u8> = std::iter::repeat_n([0xFFu8, 0xFB, 0x90, 0x64].iter().copied().chain(std::iter::repeat_n(0u8, 413)), 200).flatten().collect();
+        let v = matroska(Some(1_000_000), None, &frames);
+        assert_eq!(get(&extract(&mut Cursor::new(&v), v.len() as u64, None), "duration"), None);
+    }
+
+    #[test]
+    fn matroska_length_of_a_real_file() {
+        if !ffmpeg_available() {
+            eprintln!("no ffmpeg here: skipped");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("vork-mkv-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["t.mkv", "t.webm"] {
+            let file = dir.join(name);
+            let codec: &[&str] = if name.ends_with("webm") { &["-c:v", "libvpx-vp9", "-deadline", "realtime"] } else { &[] };
+            let made = std::process::Command::new(ffmpeg())
+                .args(["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=duration=7:size=160x120:rate=10"])
+                .args(codec)
+                .arg(&file)
+                .status()
+                .unwrap();
+            assert!(made.success());
+            let bytes = std::fs::read(&file).unwrap();
+            let e = extract(&mut Cursor::new(&bytes), bytes.len() as u64, Some(name));
+            assert_eq!(get(&e, "duration"), Some(&AttrValue::Int(7)), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
