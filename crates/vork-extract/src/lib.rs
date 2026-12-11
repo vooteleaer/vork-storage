@@ -813,8 +813,10 @@ fn ffmpeg_command(input: &str, protocols: &str, at: &str) -> std::process::Comma
     let mut c = std::process::Command::new(ffmpeg());
     c.args(["-nostdin", "-v", "error", "-protocol_whitelist", protocols, "-format_whitelist", VIDEO_FORMATS, "-ss", at, "-i", input])
         .args(["-frames:v", "1", "-vf", "scale='min(1600,iw)':-2", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+        .stdin(std::process::Stdio::null());
+    if std::env::var_os("VORK_EXTRACT_DEBUG").is_none() {
+        c.stderr(std::process::Stdio::null());
+    }
     c
 }
 
@@ -1064,7 +1066,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vork-video-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mp4 = dir.join("test.mp4");
-        let made = std::process::Command::new("ffmpeg")
+        let made = std::process::Command::new(ffmpeg())
             .args(["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=duration=2:size=640x360:rate=10", "-pix_fmt", "yuv420p"])
             .arg(&mp4)
             .status()

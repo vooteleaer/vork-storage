@@ -169,6 +169,9 @@ fn update(conn: &mut Conn, ns: &str, r: &RecordView) -> Result<Option<TxStep>, S
                 _ => None,
             });
             picture = vork_extract::video_frame_from(&mut content, size, secs).unwrap_or_default();
+            if picture.is_empty() && std::env::var_os("VORK_EXTRACT_DEBUG").is_some() {
+                eprintln!("{ns} {}: no frame from ffmpeg", name_of(r));
+            }
         }
         (found, picture)
     };
