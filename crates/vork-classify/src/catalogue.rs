@@ -61,8 +61,14 @@ impl MusicBrainz {
 
 /// The first wait after a busy answer; doubled each time.
 const BUSY_WAIT: Duration = Duration::from_secs(2);
-/// Tries after the first while busy.
-const BUSY_TRIES: u32 = 3;
+/// Tries after the first while busy (2 + 4 + … + 32 s: MusicBrainz's
+/// global limiter refuses everyone for seconds at a time).
+const BUSY_TRIES: u32 = 5;
+
+/// A refusal for being busy, not a failure: worth waiting out.
+pub fn busy(e: &str) -> bool {
+    e.ends_with("answered 503") || e.ends_with("answered 429")
+}
 
 /// `f` until it isn't refused as busy (503) or rate-limited (429), at most
 /// [`BUSY_TRIES`] more times, waiting `wait`, then twice that, and so on.
@@ -216,7 +222,8 @@ mod tests {
             calls += 1;
             Err((Some(503), "busy".into()))
         });
-        assert_eq!((r.is_err(), calls), (true, 4));
+        assert_eq!((r.is_err(), calls), (true, 6));
+        assert!(busy("MusicBrainz answered 503") && busy("MusicBrainz answered 429") && !busy("MusicBrainz: connection refused"));
     }
 
     #[test]

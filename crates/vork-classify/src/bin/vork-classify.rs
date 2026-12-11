@@ -75,8 +75,14 @@ fn scan(conn: &mut Conn, cat: &dyn Catalogue, ns: &str, again: bool) -> Result<(
                 done += 1;
             }
             Ok(None) => {}
+            Err(e) if vork_classify::catalogue::busy(&e) => {
+                // MusicBrainz busy past the retries: a pause, then on.
+                eprintln!("{ns} {}: {e}; tried again next time", album.title);
+                failed += 1;
+                std::thread::sleep(Duration::from_secs(60));
+            }
             Err(e) => {
-                // MusicBrainz down or refusing: the rest waits for the next pass.
+                // Down or unreachable: the rest waits for the next pass.
                 eprintln!("{ns} {}: {e}; the rest next time", album.title);
                 failed += 1;
                 break;
