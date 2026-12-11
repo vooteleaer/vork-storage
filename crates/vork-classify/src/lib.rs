@@ -1,0 +1,6 @@
+//! vork-classify: matches music albums in chosen libraries against
+//! MusicBrainz and writes the result into each track's record, with how
+//! sure the match is (ADR-0039). It reads records' attributes only, never
+//! their content.
+
+pub mod album;
