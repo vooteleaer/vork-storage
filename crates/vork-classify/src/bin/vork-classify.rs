@@ -1,7 +1,7 @@
-//! vork-classify: matches music albums in the libraries it may write
-//! with the scrapers its settings choose for each, and writes the best
-//! match into the tracks' records, with how sure it is (ADR-0039). It
-//! reads attributes only.
+//! vork-classify: matches music albums, films and episodes in the
+//! libraries it may write with the scrapers its settings choose for each,
+//! and writes the best match into the records, with how sure it is
+//! (ADR-0039). It reads attributes only.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -13,12 +13,15 @@ use vork_classify::conn::Conn;
 use vork_classify::album::{albums, Album};
 use vork_classify::catalogue::{scraper, Catalogue, SCRAPERS};
 use vork_classify::libraries::{chosen, list};
+use vork_classify::tmdb::{Tmdb, VideoCatalogue};
+use vork_classify::video::videos;
+use vork_classify::vmatch::{checked_step, decide_video, video_needs_work, video_step, Lookups, VOutcome};
 use vork_classify::write::{checked_steps, cover_cap, decide_all, needs_work, write_release, Outcome, WRITES};
 
 type Cats = Vec<Arc<dyn Catalogue + Send + Sync>>;
 
 fn usage() -> ! {
-    eprintln!("vork-classify [--store DIR] [--token-file FILE] [--via NODE] [--settings FILE] [--ns NS[,NS]] [--every SECS] [--once] [--again] [--listen ADDR]");
+    eprintln!("vork-classify [--store DIR] [--token-file FILE] [--via NODE] [--settings FILE] [--ns NS[,NS]] [--every SECS] [--once] [--again] [--listen ADDR] [--tmdb-key-file FILE]");
     std::process::exit(2)
 }
 
@@ -91,11 +94,86 @@ fn scan(conn: &mut Conn, cats: &Cats, ns: &str, again: bool) -> Result<(usize, u
     Ok((done, failed))
 }
 
+/// Matches one video and writes the result: what happened, for the log.
+fn classify_video(conn: &mut Conn, cat: &dyn VideoCatalogue, ns: &str, v: &vork_classify::video::Video, snapshot: &libvork::RecordView, lookups: &mut Lookups, posters: &mut HashMap<String, Option<String>>) -> Result<Option<String>, String> {
+    let outcome = decide_video(v, cat, lookups)?;
+    let poster_path = match &outcome {
+        VOutcome::NotFound => {
+            let _writing = WRITES.lock().unwrap_or_else(|e| e.into_inner());
+            conn.call(Request::Transaction { ns: ns.into(), steps: vec![checked_step(v)] })?;
+            return Ok(Some("not found".into()));
+        }
+        VOutcome::Film { film, .. } => film.poster.clone(),
+        VOutcome::Episode { series, .. } => series.poster.clone(),
+    };
+    // A poster stored once, shared by every record that shows it.
+    let poster = match poster_path {
+        Some(p) => match posters.get(&p) {
+            Some(cap) => cap.clone(),
+            None => {
+                let cap = cat.image(&p).ok().flatten().and_then(|data| conn.put(data, &v.id).ok());
+                posters.insert(p, cap.clone());
+                cap
+            }
+        },
+        None => None,
+    };
+    // Checked against the record as it is now: its file unchanged, no person's choice meanwhile.
+    let _writing = WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(now) = conn.record(ns, &v.id) else { return Ok(None) };
+    if now.blocks.first() != snapshot.blocks.first() || vork_classify::video::video(&now).is_some_and(|n| n.by_person) {
+        return Ok(None);
+    }
+    let Some(step) = video_step(cat.name(), &outcome, poster.as_deref(), &now, false) else { return Ok(None) };
+    conn.call(Request::Transaction { ns: ns.into(), steps: vec![step] })?;
+    let (score, source) = match &outcome {
+        VOutcome::Film { film, score } => (*score, format!("{}:movie/{}", cat.name(), film.id)),
+        VOutcome::Episode { series, season, episode, score } => (*score, format!("{}:tv/{}/season/{season}/episode/{}", cat.name(), series.id, episode.number)),
+        VOutcome::NotFound => unreachable!(),
+    };
+    Ok(Some(format!("matched {score:.2} ({source})")))
+}
+
+/// Looks at every film and episode of a library: (matched or looked for, failed).
+fn scan_videos(conn: &mut Conn, cat: &dyn VideoCatalogue, ns: &str, again: bool) -> Result<(usize, usize), String> {
+    let records = match conn.call(Request::Query { ns: ns.into(), terms: vec!["type^=video/".into()], at: None })? {
+        Response::Records { records } => records,
+        _ => return Ok((0, 0)),
+    };
+    let now = vork_classify::write::now_ms();
+    let (mut lookups, mut posters) = (Lookups::default(), HashMap::new());
+    let (mut done, mut failed) = (0, 0);
+    for v in videos(&records) {
+        if !video_needs_work(&v, now, again) {
+            continue;
+        }
+        let Some(snapshot) = records.iter().find(|r| r.id == v.id) else { continue };
+        match classify_video(conn, cat, ns, &v, snapshot, &mut lookups, &mut posters) {
+            Ok(Some(what)) => {
+                eprintln!("{ns} {}: {what}", v.path);
+                done += 1;
+            }
+            Ok(None) => {}
+            Err(e) if vork_classify::catalogue::busy(&e) => {
+                eprintln!("{ns} {}: {e}; tried again next time", v.path);
+                failed += 1;
+                std::thread::sleep(Duration::from_secs(60));
+            }
+            Err(e) => {
+                eprintln!("{ns} {}: {e}; the rest next time", v.path);
+                failed += 1;
+                break;
+            }
+        }
+    }
+    Ok((done, failed))
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let flag = |name: &str| args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone());
     for a in &args {
-        if a.starts_with("--") && !["--store", "--token-file", "--via", "--settings", "--ns", "--every", "--once", "--again", "--listen"].contains(&a.as_str()) {
+        if a.starts_with("--") && !["--store", "--token-file", "--via", "--settings", "--ns", "--every", "--once", "--again", "--listen", "--tmdb-key-file"].contains(&a.as_str()) {
             usage();
         }
     }
@@ -108,6 +186,11 @@ fn main() {
     let once = args.iter().any(|a| a == "--once");
     let again = args.iter().any(|a| a == "--again");
     let via = flag("--via");
+    // The owner's own TMDB key: never in a library nor in a log.
+    let tmdb_key = flag("--tmdb-key-file")
+        .map(|f| std::fs::read_to_string(&f).unwrap_or_else(|e| panic!("{f}: {e}")).trim().to_string())
+        .or_else(|| std::env::var("VORK_CLASSIFY_TMDB_KEY").ok())
+        .filter(|k| !k.is_empty());
     let settings_path = flag("--settings").map(PathBuf::from).unwrap_or_else(|| store.join("classify.json"));
 
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a tokio runtime");
@@ -128,6 +211,7 @@ fn main() {
     // One of each scraper, shared, so each keeps to its service's rate.
     let ua = format!("vork-classify/{} ( https://github.com/vooteleaer/vork-storage )", env!("CARGO_PKG_VERSION"));
     let all: Vec<(String, Arc<dyn Catalogue + Send + Sync>)> = SCRAPERS.iter().filter_map(|(n, _)| scraper(n, &ua).map(|c| (n.to_string(), c))).collect();
+    let tmdb = tmdb_key.as_deref().map(|k| Tmdb::new(&ua, k));
     let pick = |names: &[String]| -> Cats { names.iter().filter_map(|n| all.iter().find(|(k, _)| k == n).map(|(_, c)| c.clone())).collect() };
     // Saved settings wake the loop.
     let (wake, woken) = mpsc::channel::<()>();
@@ -173,10 +257,23 @@ fn main() {
                 continue;
             }
             eprintln!("{ns}: looking with {}", scrapers.join(", "));
-            match scan(&mut conn, &pick(&scrapers), &ns, again) {
-                Ok((0, 0)) => {}
-                Ok((done, failed)) => eprintln!("{ns}: {done} album(s) looked at{}", if failed > 0 { format!(", {failed} to try again") } else { String::new() }),
-                Err(e) => eprintln!("{ns}: {e}"),
+            let music = pick(&scrapers);
+            if !music.is_empty() {
+                match scan(&mut conn, &music, &ns, again) {
+                    Ok((0, 0)) => {}
+                    Ok((done, failed)) => eprintln!("{ns}: {done} album(s) looked at{}", if failed > 0 { format!(", {failed} to try again") } else { String::new() }),
+                    Err(e) => eprintln!("{ns}: {e}"),
+                }
+            }
+            if scrapers.iter().any(|s| s == "tmdb") {
+                match &tmdb {
+                    None => eprintln!("{ns}: TMDB chosen, but no key (--tmdb-key-file)"),
+                    Some(t) => match scan_videos(&mut conn, t, &ns, again) {
+                        Ok((0, 0)) => {}
+                        Ok((done, failed)) => eprintln!("{ns}: {done} video(s) looked at{}", if failed > 0 { format!(", {failed} to try again") } else { String::new() }),
+                        Err(e) => eprintln!("{ns}: {e}"),
+                    },
+                }
             }
             // Its own writes change the count too.
             let count = match conn.call(Request::Watch { ns: ns.clone(), since: 0, timeout_ms: 0 }) {

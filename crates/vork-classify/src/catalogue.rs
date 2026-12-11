@@ -20,7 +20,7 @@ pub trait Catalogue {
 }
 
 /// The scrapers this build has: (name in settings, what people see).
-pub const SCRAPERS: &[(&str, &str)] = &[("musicbrainz", "MusicBrainz (music)")];
+pub const SCRAPERS: &[(&str, &str)] = &[("musicbrainz", "MusicBrainz (music)"), ("tmdb", "TMDB (films and series)")];
 
 /// A scraper by its name in settings; None for one this build hasn't.
 pub fn scraper(name: &str, user_agent: &str) -> Option<std::sync::Arc<dyn Catalogue + Send + Sync>> {
@@ -251,6 +251,8 @@ mod tests {
     fn scrapers_are_found_by_name() {
         assert_eq!(scraper("musicbrainz", "test").map(|c| c.name()), Some("musicbrainz"));
         assert!(scraper("discogs", "test").is_none());
-        assert!(SCRAPERS.iter().all(|(n, _)| scraper(n, "test").is_some()));
+        // Every scraper is music's or films' and series'.
+        assert!(SCRAPERS.iter().all(|(n, _)| scraper(n, "test").is_some() || *n == "tmdb"));
+        assert!(SCRAPERS.iter().any(|(n, _)| *n == "tmdb"));
     }
 }

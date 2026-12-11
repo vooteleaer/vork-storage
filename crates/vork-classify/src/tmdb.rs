@@ -95,13 +95,17 @@ pub fn parse_film_search(json_text: &str) -> Result<Vec<Film>, String> {
 
 /// A film's details in Estonian, English filling what Estonian lacks.
 pub fn parse_film(local: &str, english: Option<&str>) -> Result<Film, String> {
-    let mut f = film_of(&json(local)?);
+    let v = json(local)?;
+    let mut f = film_of(&v);
+    // Without an Estonian title TMDB gives the original's: English then,
+    // unless the film is Estonian.
+    let untranslated = f.title == f.original_title && v["original_language"].as_str() != Some("et");
     if let Some(en) = english {
         let e = film_of(&json(en)?);
         if f.overview.is_empty() {
             f.overview = e.overview;
         }
-        if f.title.is_empty() {
+        if (f.title.is_empty() || untranslated) && !e.title.is_empty() {
             f.title = e.title;
         }
         f.imdb = f.imdb.or(e.imdb);
@@ -200,8 +204,10 @@ impl Tmdb {
     }
 }
 
-fn query(text: &str, year: Option<i64>, year_key: &str) -> String {
-    let mut q = format!("&query={}", crate::catalogue::encode(text));
+/// A search's query: in English, as files are mostly named, so its
+/// titles can be compared with theirs.
+fn search_query(text: &str, year: Option<i64>, year_key: &str) -> String {
+    let mut q = format!("&query={}&language=en-US", crate::catalogue::encode(text));
     if let Some(y) = year {
         q += &format!("&{year_key}={y}");
     }
@@ -213,7 +219,7 @@ impl VideoCatalogue for Tmdb {
         "tmdb"
     }
     fn search_films(&self, title: &str, year: Option<i64>) -> Result<Vec<Film>, String> {
-        let found = parse_film_search(&self.get("search/movie", &(query(title, year, "year") + "&language=et-EE"))?.unwrap_or_default())?;
+        let found = parse_film_search(&self.get("search/movie", &search_query(title, year, "year"))?.unwrap_or_default())?;
         if found.is_empty() && year.is_some() {
             return self.search_films(title, None);
         }
@@ -224,7 +230,7 @@ impl VideoCatalogue for Tmdb {
         parse_film(&local, Some(&english))
     }
     fn search_series(&self, name: &str, year: Option<i64>) -> Result<Vec<Series>, String> {
-        let found = parse_series_search(&self.get("search/tv", &(query(name, year, "first_air_date_year") + "&language=et-EE"))?.unwrap_or_default())?;
+        let found = parse_series_search(&self.get("search/tv", &search_query(name, year, "first_air_date_year"))?.unwrap_or_default())?;
         if found.is_empty() && year.is_some() {
             return self.search_series(name, None);
         }
@@ -275,6 +281,25 @@ mod tests {
         assert!(f.overview.starts_with("An elite trio of astronauts"), "{}", f.overview);
         assert_eq!(f.imdb.as_deref(), Some("tt12616480"));
         assert_eq!(f.year, Some(2024));
+    }
+
+    #[test]
+    fn a_film_without_an_estonian_title_takes_the_english_not_the_original() {
+        let f = parse_film(&fixture("tmdb-movie-snow-et.json"), Some(&fixture("tmdb-movie-snow-en.json"))).unwrap();
+        assert_eq!(f.title, "Society of the Snow");
+        assert_eq!(f.original_title, "La sociedad de la nieve");
+    }
+
+    #[test]
+    fn an_estonian_film_keeps_its_estonian_title() {
+        let f = parse_film(&fixture("tmdb-movie-jan-et.json"), Some(&fixture("tmdb-movie-jan-en.json"))).unwrap();
+        assert_eq!(f.title, "Jan Uuspõld läheb koju");
+    }
+
+    #[test]
+    fn searches_are_in_english() {
+        assert!(search_query("Society of the Snow", Some(2023), "year").contains("&language=en-US"));
+        assert!(search_query("Society of the Snow", Some(2023), "year").contains("&year=2023"));
     }
 
     #[test]
