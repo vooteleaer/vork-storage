@@ -61,9 +61,6 @@ impl Conn {
 /// Pictures larger than this get no thumbnails (they'd be read whole).
 const MAX_PICTURE: u64 = 64 << 20;
 
-/// Videos larger than this get no thumbnails (they're copied whole for ffmpeg).
-const MAX_VIDEO: u64 = 4 << 30;
-
 /// How much is read from the daemon at a time.
 const PIECE: u64 = 256 << 10;
 
@@ -165,14 +162,13 @@ fn update(conn: &mut Conn, ns: &str, r: &RecordView) -> Result<Option<TxStep>, S
         if found.kind == Some("image") && size <= MAX_PICTURE && content.seek(SeekFrom::Start(0)).is_ok() {
             content.read_to_end(&mut picture).map_err(|e| e.to_string())?;
         }
-        // A video: copied to a temporary file for ffmpeg, a frame taken.
-        if found.kind == Some("video") && size <= MAX_VIDEO && vork_extract::ffmpeg_available() && content.seek(SeekFrom::Start(0)).is_ok() {
-            let tmp = std::env::temp_dir().join(format!("vork-extract-{}", &mark[..mark.len().min(16)]));
-            let copied = std::fs::File::create(&tmp).and_then(|mut f| std::io::copy(&mut content, &mut f));
-            if copied.is_ok() {
-                picture = vork_extract::video_frame(&tmp).unwrap_or_default();
-            }
-            let _ = std::fs::remove_file(&tmp);
+        // A video: a frame taken by ffmpeg, reading only the parts it needs.
+        if found.kind == Some("video") && vork_extract::ffmpeg_available() {
+            let secs = found.attrs.iter().find_map(|(k, v)| match (k.as_str(), v) {
+                ("duration", AttrValue::Int(n)) => Some(*n),
+                _ => None,
+            });
+            picture = vork_extract::video_frame_from(&mut content, size, secs).unwrap_or_default();
         }
         (found, picture)
     };

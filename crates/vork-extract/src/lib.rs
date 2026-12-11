@@ -693,7 +693,7 @@ fn packaged<R: Read + Seek>(r: &mut R, mime: &str, out: &mut Extracted) {
 pub fn ffmpeg_available() -> bool {
     static FOUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *FOUND.get_or_init(|| {
-        std::process::Command::new("ffmpeg")
+        std::process::Command::new(ffmpeg())
             .arg("-version")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -703,29 +703,180 @@ pub fn ffmpeg_available() -> bool {
     })
 }
 
-/// A frame of the video in `path` as JPEG, for its thumbnails (ADR-0026):
-/// one second in (the first frame is often black), or the first frame of a
-/// shorter one, turned as the video says. ffmpeg reads the file only: no
-/// other protocols (a file can name a playlist on the network), no input
-/// from the terminal. None without ffmpeg, or if it can't decode the file.
-pub fn video_frame(path: &std::path::Path) -> Option<Vec<u8>> {
+/// ffmpeg: `VORK_FFMPEG`, else one beside this program (a container's
+/// programs folder), else the one on `PATH`.
+fn ffmpeg() -> std::path::PathBuf {
+    if let Some(p) = std::env::var_os("VORK_FFMPEG") {
+        return p.into();
+    }
+    let name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+    std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join(name))).filter(|p| p.is_file()).unwrap_or_else(|| name.into())
+}
+
+/// The demuxers ffmpeg may use for a video: no playlists (HLS, concat), so
+/// a file can't make it read anything but itself.
+const VIDEO_FORMATS: &str = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,flv,asf,mpeg,mpegps,ogg,mxf,h264,hevc,m4v";
+
+/// A frame of the video in `path` as JPEG, for its thumbnails (ADR-0026).
+pub fn video_frame(path: &std::path::Path, secs: Option<i64>) -> Option<Vec<u8>> {
+    frame_at(&path.to_string_lossy(), "file", secs)
+}
+
+/// A frame of the video `r` (`size` bytes) as JPEG, for its thumbnails
+/// (ADR-0026), without copying it anywhere: ffmpeg reads it from a server
+/// on 127.0.0.1 that serves `r` by ranges, so only the parts it needs (the
+/// index, the frames around one point) are read; a film of 12 GB as well.
+/// `secs`, the video's length, picks the point: a tenth in, past a film's
+/// opening titles (the first frame is often black). None without ffmpeg,
+/// or if it can't decode the video.
+pub fn video_frame_from<R: Read + Seek>(r: &mut R, size: u64, secs: Option<i64>) -> Option<Vec<u8>> {
+    use std::net::TcpListener;
     if !ffmpeg_available() {
         return None;
     }
-    for at in ["1", "0"] {
-        let out = std::process::Command::new("ffmpeg")
-            .args(["-nostdin", "-v", "error", "-protocol_whitelist", "file", "-ss", at, "-i"])
-            .arg(path)
-            .args(["-frames:v", "1", "-vf", "scale='min(1600,iw)':-2", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"])
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()?;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).ok()?;
+    listener.set_nonblocking(true).ok()?;
+    // Only ffmpeg, which is told it, asks for this path.
+    let token = {
+        use std::hash::{BuildHasher, Hasher};
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u64(size);
+        format!("{:016x}", h.finish())
+    };
+    let url = format!("http://127.0.0.1:{}/{token}", listener.local_addr().ok()?.port());
+    for at in seek_points(secs) {
+        let mut child = ffmpeg_command(&url, "http,tcp", &at).stdout(std::process::Stdio::piped()).spawn().ok()?;
+        let mut stdout = child.stdout.take()?;
+        let reader = std::thread::spawn(move || {
+            let mut v = Vec::new();
+            let _ = stdout.read_to_end(&mut v);
+            v
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+        let ok = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status.success(),
+                Ok(None) if std::time::Instant::now() > deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break false;
+                }
+                Ok(None) => {}
+                Err(_) => break false,
+            }
+            match listener.accept() {
+                Ok((stream, _)) => serve_range(stream, r, size, &token),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(std::time::Duration::from_millis(5)),
+                Err(_) => {}
+            }
+        };
+        let out = reader.join().unwrap_or_default();
+        if ok && out.starts_with(&[0xFF, 0xD8]) {
+            return Some(out);
+        }
+    }
+    None
+}
+
+/// Where to take a frame: a tenth in (at most five minutes) for a longer
+/// video, one second in for a short one, the first frame last.
+fn seek_points(secs: Option<i64>) -> Vec<String> {
+    let mut at = Vec::new();
+    if let Some(s) = secs.filter(|s| *s >= 60) {
+        at.push((s / 10).min(300).to_string());
+    }
+    at.push("1".into());
+    at.push("0".into());
+    at
+}
+
+fn ffmpeg_command(input: &str, protocols: &str, at: &str) -> std::process::Command {
+    let mut c = std::process::Command::new(ffmpeg());
+    c.args(["-nostdin", "-v", "error", "-protocol_whitelist", protocols, "-format_whitelist", VIDEO_FORMATS, "-ss", at, "-i", input])
+        .args(["-frames:v", "1", "-vf", "scale='min(1600,iw)':-2", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    c
+}
+
+fn frame_at(input: &str, protocols: &str, secs: Option<i64>) -> Option<Vec<u8>> {
+    if !ffmpeg_available() {
+        return None;
+    }
+    for at in seek_points(secs) {
+        let out = ffmpeg_command(input, protocols, &at).output().ok()?;
         if out.status.success() && out.stdout.starts_with(&[0xFF, 0xD8]) {
             return Some(out.stdout);
         }
     }
     None
+}
+
+/// One HTTP request of ffmpeg's: `GET`/`HEAD` with an optional `Range`,
+/// answered from `r` and closed. Writing stops when ffmpeg hangs up (it
+/// does when it has read enough, or seeks elsewhere).
+fn serve_range<R: Read + Seek>(mut stream: std::net::TcpStream, r: &mut R, size: u64, token: &str) {
+    use std::io::Write;
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(20)));
+    let mut req = Vec::new();
+    let mut byte = [0u8; 1];
+    while !req.ends_with(b"\r\n\r\n") && req.len() < 8192 {
+        match stream.read(&mut byte) {
+            Ok(1) => req.push(byte[0]),
+            _ => return,
+        }
+    }
+    let req = String::from_utf8_lossy(&req);
+    let mut lines = req.lines();
+    let first: Vec<&str> = lines.next().unwrap_or_default().split_whitespace().collect();
+    let (method, path) = (first.first().copied().unwrap_or(""), first.get(1).copied().unwrap_or(""));
+    if path.trim_start_matches('/') != token || !(method == "GET" || method == "HEAD") {
+        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return;
+    }
+    let range = lines.find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.trim().eq_ignore_ascii_case("range").then(|| v.trim().to_string())
+    });
+    let (start, end) = match range.as_deref().and_then(|v| v.strip_prefix("bytes=")).and_then(|v| v.split_once('-')) {
+        Some((a, b)) => {
+            let a: u64 = a.parse().unwrap_or(0);
+            let b: u64 = b.parse().map(|b: u64| b.min(size.saturating_sub(1))).unwrap_or(size.saturating_sub(1));
+            (a, b)
+        }
+        None => (0, size.saturating_sub(1)),
+    };
+    if start >= size {
+        let _ = write!(stream, "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{size}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return;
+    }
+    let len = end + 1 - start;
+    let head = if range.is_some() {
+        format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{size}\r\n")
+    } else {
+        "HTTP/1.1 200 OK\r\n".to_string()
+    };
+    if write!(stream, "{head}Accept-Ranges: bytes\r\nContent-Type: application/octet-stream\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n").is_err() || method == "HEAD" {
+        return;
+    }
+    if r.seek(SeekFrom::Start(start)).is_err() {
+        return;
+    }
+    let mut left = len;
+    let mut buf = vec![0u8; 256 << 10];
+    while left > 0 {
+        let want = left.min(buf.len() as u64) as usize;
+        let n = match r.read(&mut buf[..want]) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => n,
+        };
+        if stream.write_all(&buf[..n]).is_err() {
+            return;
+        }
+        left -= n as u64;
+    }
 }
 
 /// The thumbnail sizes (ADR-0026): the longest side in pixels.
@@ -868,12 +1019,12 @@ mod tests {
             .status()
             .unwrap();
         assert!(made.success());
-        let frame = video_frame(&mp4).expect("a frame");
+        let frame = video_frame(&mp4, None).expect("a frame");
         let img = image::load_from_memory(&frame).unwrap();
         assert_eq!((img.width(), img.height()), (640, 360));
         let (thumb, _) = thumbnails(&frame, None).unwrap();
         assert_eq!(image::load_from_memory(&thumb).unwrap().width(), 320);
-        assert!(video_frame(&dir.join("missing.mp4")).is_none());
+        assert!(video_frame(&dir.join("missing.mp4"), None).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -977,5 +1128,27 @@ mod tests {
         assert_eq!(iso6709("+59.4370+024.7536+036.000/"), Some((59.437, 24.7536)));
         assert_eq!(iso6709("-33.8688+151.2093/"), Some((-33.8688, 151.2093)));
         assert_eq!(iso6709("+00.0000+000.0000/"), None);
+    }
+
+    /// A frame over the range server, of a video ffmpeg itself makes
+    /// (skipped where there's no ffmpeg).
+    #[test]
+    fn video_frame_by_ranges() {
+        if !ffmpeg_available() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("vork-extract-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("v.mp4");
+        let made = std::process::Command::new(ffmpeg())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=duration=3:size=320x240:rate=10", "-pix_fmt", "yuv420p"])
+            .arg(&file)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let bytes = std::fs::read(&file).unwrap();
+        let jpeg = video_frame_from(&mut std::io::Cursor::new(&bytes), bytes.len() as u64, Some(3)).unwrap();
+        assert!(jpeg.starts_with(&[0xFF, 0xD8]));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
