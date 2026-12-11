@@ -25,7 +25,7 @@ The user decided (2026-12-11):
 
 vork-classify:
 - reads records' attributes only (`path`, `name`, `audio.*`, `duration`, `media.*`, `type`), never their content blocks;
-- writes only `media.*` keys and `block:cover`/`block:poster` blocks (its app token allows nothing else: `vork app add classify --ns … --write --keys media.*,block:*`);
+- writes only `media.*` keys and `block:cover`/`block:poster` blocks (its app token: `vork app add classify --library … --write --keys media.*,block:*,@content`; vorkd lets an app store a block only with `@content`, which would also let it replace a file's content: the program never does, and keeps a file's own content block first, checked against the record as it is just before writing);
 - is the only one that asks the catalogues. The phone and the TV never do: what is watched or listened to doesn't leave through them.
 
 ### Attributes

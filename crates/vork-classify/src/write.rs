@@ -2,7 +2,7 @@
 
 use crate::album::Album;
 use crate::catalogue::Catalogue;
-use crate::score::{score, Release};
+use crate::score::{score, Release, ReleaseTrack};
 use libvork::{AttrValue, RecordView, TxStep};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -24,13 +24,17 @@ pub enum Outcome {
 /// wins outright; otherwise the first results of a search are scored.
 /// An error (the catalogue down or refusing) decides nothing.
 pub fn decide(album: &Album, cat: &dyn Catalogue) -> Result<Outcome, String> {
-    if album.tracks.iter().any(|t| t.secs.is_none()) {
+    // A length not read yet: later. One the file hasn't got: it just
+    // doesn't agree.
+    if album.tracks.iter().any(|t| t.secs.is_none() && !t.extracted) {
         return Ok(Outcome::Wait);
     }
     if let Some(id) = album.tracks.iter().find_map(|t| t.mb_release.as_deref()) {
-        // An id MusicBrainz no longer has falls back to searching.
-        if let Ok(release) = cat.release(id) {
-            return Ok(Outcome::Matched { release, score: 1.0 });
+        match cat.release(id) {
+            Ok(release) => return Ok(Outcome::Matched { release, score: 1.0 }),
+            // An id MusicBrainz doesn't know falls back to searching.
+            Err(e) if unknown(&e) => {}
+            Err(e) => return Err(e),
         }
     }
     let mut ids = cat.search(&album.artist, &album.title, Some(album.tracks.len()))?;
@@ -70,10 +74,19 @@ pub fn needs_work(album: &Album, checked_ms: Option<i64>, now_ms: i64, score: Op
         return false;
     }
     let rested = checked_ms.is_none_or(|c| now_ms - c > RETRY_MS);
+    // A file's own release id the match disagrees with: at once.
+    if open.iter().any(|t| t.mb_release.as_ref().is_some_and(|r| t.source.as_deref() != Some(&format!("musicbrainz:release/{r}")))) {
+        return true;
+    }
     if open.iter().any(|t| t.source.is_none()) {
         return rested;
     }
     score.is_some_and(|s| s < SURE) && rested
+}
+
+/// An answer saying the thing asked for isn't there (not a refusal).
+fn unknown(e: &str) -> bool {
+    e.ends_with("answered 404") || e.ends_with("answered 400")
 }
 
 pub fn now_ms() -> i64 {
@@ -91,12 +104,60 @@ fn with_cover(r: &RecordView, cover: &str) -> (Vec<String>, Vec<(String, AttrVal
     (caps, set)
 }
 
+/// Each track's track in the release: the file's own recording id first;
+/// then, when both have as many tracks, the same place (lengths were
+/// scored so); else the same disc and number. None: it has none.
+fn partners<'a>(album: &Album, release: &'a Release) -> Vec<Option<&'a ReleaseTrack>> {
+    let mut theirs: Vec<&ReleaseTrack> = release.tracks.iter().collect();
+    theirs.sort_by_key(|t| (t.disc, t.number));
+    let same_count = theirs.len() == album.tracks.len();
+    album
+        .tracks
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            t.mb_recording
+                .as_deref()
+                .and_then(|r| theirs.iter().find(|rt| rt.recording == r).copied())
+                .or_else(|| if same_count { theirs.get(i).copied() } else { theirs.iter().find(|rt| (rt.disc, rt.number) == (t.disc, t.number)).copied() })
+        })
+        .collect()
+}
+
+/// Writes go one album at a time, a search's and a person's alike, so a
+/// choice made meanwhile is seen before the scan writes over it.
+pub static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The writes for a release, checked against the records as they are
+/// now (`fresh`, read under [`WRITES`]): a track whose file changed since
+/// `snapshot` is left out (its old content isn't put back), and one a
+/// person matched meanwhile is left alone.
+pub fn write_release(album: &Album, release: &Release, score: f64, cover: Option<&str>, snapshot: &[RecordView], fresh: &mut dyn FnMut(&str) -> Option<RecordView>, by_person: bool) -> Vec<TxStep> {
+    let mut album = album.clone();
+    let mut now = Vec::new();
+    for t in album.tracks.iter_mut() {
+        let Some(r) = fresh(&t.id) else { continue };
+        let before = snapshot.iter().find(|s| s.id == t.id).and_then(|s| s.blocks.first());
+        if r.blocks.first() != before {
+            continue;
+        }
+        t.by_person = crate::album::text(&r, "media.by") == Some("person");
+        now.push(r);
+    }
+    steps(&album, release, score, cover, &now, by_person)
+}
+
+/// A release's cover stored, as a block's cap: None when there is none,
+/// or it can't be had or stored (the match is written without it).
+pub fn cover_cap(cat: &dyn Catalogue, release: &str, store: &mut dyn FnMut(Vec<u8>) -> Result<String, String>) -> Option<String> {
+    store(cat.cover(release).ok()??).ok()
+}
+
 /// The writes for an album matched with `release`: one step per track.
 /// Tracks a person matched are left alone, unless this is a person's
 /// choice, which is then marked as theirs and sure.
 pub fn steps(album: &Album, release: &Release, score: f64, cover: Option<&str>, records: &[RecordView], by_person: bool) -> Vec<TxStep> {
-    let mut theirs: Vec<_> = release.tracks.iter().collect();
-    theirs.sort_by_key(|t| (t.disc, t.number));
+    let partners = partners(album, release);
     let checked = now_ms();
     let mut out = Vec::new();
     for (i, t) in album.tracks.iter().enumerate() {
@@ -114,7 +175,7 @@ pub fn steps(album: &Album, release: &Release, score: f64, cover: Option<&str>, 
             attrs.push(("media.year".into(), AttrValue::Int(y)));
         }
         let mut unset = Vec::new();
-        match theirs.get(i) {
+        match partners[i] {
             Some(rt) => {
                 attrs.push(("media.title".into(), AttrValue::Str(rt.title.clone())));
                 attrs.push(("media.recording".into(), AttrValue::Str(format!("musicbrainz:recording/{}", rt.recording))));
@@ -199,6 +260,7 @@ mod tests {
                 source: None,
                 checked: None,
                 matched: None,
+                extracted: true,
             })
             .collect();
         Album { key: "/A/Album\0album".into(), title: "Album".into(), artist: "Artist".into(), tracks }
@@ -232,6 +294,7 @@ mod tests {
     fn album_missing_a_length() -> Album {
         let mut a = ten_track_album();
         a.tracks[3].secs = None;
+        a.tracks[3].extracted = false;
         a
     }
     fn album_with_mb_ids(id: &str) -> Album {
@@ -271,6 +334,144 @@ mod tests {
         assert!(!needs_work(&person, None, now, None));
         // Looked for and not found a day ago: not asked again yet.
         assert!(!needs_work(&fresh, Some(now - DAY), now, None));
+    }
+
+    fn title_of(step: &TxStep) -> Option<String> {
+        match set_attr(step, "media.title") {
+            Some(AttrValue::Str(t)) => Some(t),
+            _ => None,
+        }
+    }
+    fn id_of(step: &TxStep) -> &str {
+        match step {
+            TxStep::Set { id, .. } => id,
+            _ => "",
+        }
+    }
+
+    #[test]
+    fn a_partial_album_pairs_by_track_number() {
+        let mut a = ten_track_album();
+        a.tracks.retain(|t| [1, 2, 3, 7, 9].contains(&t.number));
+        let st = steps(&a, &matching_release(), 0.2, None, &records(), false);
+        let seven = st.iter().find(|s| id_of(s) == format!("{:032x}", 7)).unwrap();
+        assert_eq!(title_of(seven).as_deref(), Some("Song 7"));
+    }
+
+    #[test]
+    fn a_files_own_recording_wins() {
+        let mut a = ten_track_album();
+        a.tracks[8].mb_recording = Some("rec4".into());
+        let st = steps(&a, &matching_release(), 1.0, None, &records(), false);
+        assert_eq!(set_attr(&st[8], "media.recording"), Some(AttrValue::Str("musicbrainz:recording/rec4".into())));
+        assert_eq!(title_of(&st[8]).as_deref(), Some("Song 4"));
+    }
+
+    #[test]
+    fn equal_counts_pair_in_order_across_discs() {
+        let mut two_discs = matching_release();
+        for t in two_discs.tracks.iter_mut().skip(6) {
+            t.disc = 2;
+            t.number -= 6;
+        }
+        let st = steps(&ten_track_album(), &two_discs, 1.0, None, &records(), false);
+        assert_eq!(title_of(&st[7]).as_deref(), Some("Song 8"));
+    }
+
+    #[test]
+    fn a_track_without_a_partner_gets_no_title() {
+        let mut a = ten_track_album();
+        a.tracks.retain(|t| t.number != 2);
+        a.tracks[8].number = 12;
+        let st = steps(&a, &matching_release(), 0.2, None, &records(), false);
+        assert_eq!(title_of(&st[8]), None);
+        let TxStep::Set { unset, .. } = &st[8] else { panic!() };
+        assert!(unset.contains(&"media.title".to_string()));
+    }
+
+    #[test]
+    fn a_changed_file_is_not_written() {
+        let snapshot = records();
+        let mut fresh = |id: &str| {
+            let mut r = snapshot.iter().find(|r| r.id == id).cloned()?;
+            if id == format!("{:032x}", 3) {
+                r.blocks[0] = "new content".into();
+            }
+            Some(r)
+        };
+        let st = write_release(&ten_track_album(), &matching_release(), 1.0, Some("cover"), &snapshot, &mut fresh, false);
+        assert_eq!(st.len(), 9);
+        assert!(st.iter().all(|s| id_of(s) != format!("{:032x}", 3)));
+    }
+
+    #[test]
+    fn a_choice_made_meanwhile_is_kept() {
+        let snapshot = records();
+        let mut fresh = |id: &str| {
+            let mut r = snapshot.iter().find(|r| r.id == id).cloned()?;
+            if id == format!("{:032x}", 5) {
+                r.attrs.push(("media.by".into(), AttrValue::Str("person".into())));
+            }
+            Some(r)
+        };
+        let st = write_release(&ten_track_album(), &matching_release(), 1.0, None, &snapshot, &mut fresh, false);
+        assert!(st.iter().all(|s| id_of(s) != format!("{:032x}", 5)));
+    }
+
+    #[test]
+    fn a_cover_that_cannot_be_stored_still_writes_the_match() {
+        let cap = cover_cap(&Fake::with(release_ok()), "rel-ok", &mut |_| Err("may not write content".into()));
+        assert_eq!(cap, None);
+        struct Covered;
+        impl Catalogue for Covered {
+            fn search(&self, _: &str, _: &str, _: Option<usize>) -> Result<Vec<String>, String> { Ok(vec![]) }
+            fn release(&self, _: &str) -> Result<Release, String> { Err("x".into()) }
+            fn cover(&self, _: &str) -> Result<Option<Vec<u8>>, String> { Ok(Some(vec![1, 2, 3])) }
+        }
+        assert_eq!(cover_cap(&Covered, "r", &mut |d| Ok(format!("cap{}", d.len()))), Some("cap3".into()));
+        assert_eq!(cover_cap(&Covered, "r", &mut |_| Err("no".into())), None);
+    }
+
+    #[test]
+    fn own_id_newer_than_the_match_is_looked_at() {
+        let mut a = ten_track_album();
+        a.tracks.iter_mut().for_each(|t| {
+            t.source = Some("musicbrainz:release/remaster".into());
+            t.mb_release = Some("original".into());
+        });
+        assert!(needs_work(&a, Some(0), 1, Some(1.0)));
+        a.tracks.iter_mut().for_each(|t| t.mb_release = Some("remaster".into()));
+        assert!(!needs_work(&a, Some(0), 1, Some(1.0)));
+    }
+
+    #[test]
+    fn an_outage_while_looking_up_the_files_own_id_is_an_error() {
+        struct Down;
+        impl Catalogue for Down {
+            fn search(&self, _: &str, _: &str, _: Option<usize>) -> Result<Vec<String>, String> { Ok(vec![]) }
+            fn release(&self, _: &str) -> Result<Release, String> { Err("MusicBrainz answered 503".into()) }
+            fn cover(&self, _: &str) -> Result<Option<Vec<u8>>, String> { Ok(None) }
+        }
+        assert!(decide(&album_with_mb_ids("rel-1"), &Down).is_err());
+        struct Gone;
+        impl Catalogue for Gone {
+            fn search(&self, _: &str, _: &str, _: Option<usize>) -> Result<Vec<String>, String> { Ok(vec!["rel-ok".into()]) }
+            fn release(&self, id: &str) -> Result<Release, String> {
+                if id == "rel-ok" { Ok(release("rel-ok", 10)) } else { Err("MusicBrainz answered 404".into()) }
+            }
+            fn cover(&self, _: &str) -> Result<Option<Vec<u8>>, String> { Ok(None) }
+        }
+        let Outcome::Matched { release, .. } = decide(&album_with_mb_ids("stale"), &Gone).unwrap() else { panic!() };
+        assert_eq!(release.id, "rel-ok");
+    }
+
+    #[test]
+    fn a_length_never_read_does_not_wait() {
+        let mut a = album_missing_a_length();
+        a.tracks[3].extracted = true;
+        assert!(matches!(decide(&a, &Fake::with(release_ok())).unwrap(), Outcome::Matched { .. }));
+        a.tracks[3].extracted = false;
+        assert!(matches!(decide(&a, &Fake::with(release_ok())).unwrap(), Outcome::Wait));
     }
 
     #[test]

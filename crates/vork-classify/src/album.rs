@@ -27,6 +27,8 @@ pub struct Track {
     pub checked: Option<i64>,
     /// How sure its match is (`media.match`).
     pub matched: Option<f64>,
+    /// vork-extractd has read the file (its `extracted` marker is set).
+    pub extracted: bool,
 }
 
 /// One album: tracks sorted by disc, number and path.
@@ -68,7 +70,7 @@ pub fn track(r: &RecordView) -> Option<Track> {
         artist: text(r, "audio.artist").unwrap_or_default().to_string(),
         album_artist: text(r, "audio.albumartist").map(str::to_string),
         album,
-        disc: positive("audio.disc").unwrap_or(1),
+        disc: positive("audio.disc").or_else(|| disc_of_folder(&path)).unwrap_or(1),
         number: positive("audio.track").unwrap_or(1),
         secs: positive("duration"),
         mb_release: text(r, "audio.mb.release").map(str::to_string),
@@ -76,6 +78,7 @@ pub fn track(r: &RecordView) -> Option<Track> {
         by_person: text(r, "media.by") == Some("person"),
         source: text(r, "media.source").map(str::to_string),
         checked: int(r, "media.checked"),
+        extracted: text(r, "extracted").is_some(),
         matched: r.attrs.iter().find(|(k, _)| k == "media.match").and_then(|(_, v)| match v {
             AttrValue::Float(f) => Some(*f),
             AttrValue::Int(n) => Some(*n as f64),
@@ -94,6 +97,15 @@ pub(crate) fn fold(s: &str) -> String {
 fn is_disc_folder(name: &str) -> bool {
     let n = name.trim().to_lowercase();
     ["cd", "disc", "disk"].iter().any(|p| n.strip_prefix(p).map(str::trim_start).is_some_and(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit())))
+}
+
+/// The disc a track's folder names (`CD2` → 2), when it is a disc's.
+fn disc_of_folder(path: &str) -> Option<u32> {
+    let folder = path.rsplit_once('/')?.0.rsplit('/').next()?;
+    if !is_disc_folder(folder) {
+        return None;
+    }
+    folder.trim_start_matches(|c: char| !c.is_ascii_digit()).parse().ok()
 }
 
 /// The album's folder: the track's folder, or its parent when the track's
@@ -119,8 +131,21 @@ pub fn albums(records: &[RecordView]) -> Vec<Album> {
         .map(|(key, mut tracks)| {
             tracks.sort_by(|a, b| (a.disc, a.number, &a.path).cmp(&(b.disc, b.number, &b.path)));
             let first = &tracks[0];
+            // Without an album artist: the artist of most of its tracks
+            // (a guest on one doesn't make it a compilation).
             let artist = first.album_artist.clone().unwrap_or_else(|| {
-                if tracks.iter().all(|t| fold(&t.artist) == fold(&first.artist)) { first.artist.clone() } else { "Various Artists".into() }
+                let mut counts: Vec<(String, usize, &str)> = Vec::new();
+                for t in &tracks {
+                    match counts.iter_mut().find(|(k, _, _)| *k == fold(&t.artist)) {
+                        Some(c) => c.1 += 1,
+                        None => counts.push((fold(&t.artist), 1, &t.artist)),
+                    }
+                }
+                counts.sort_by(|a, b| b.1.cmp(&a.1));
+                match counts.first() {
+                    Some((_, n, name)) if *n * 2 > tracks.len() => name.to_string(),
+                    _ => "Various Artists".into(),
+                }
             });
             // The key without the album artist: stable if tags gain one.
             let key = key.rsplit_once('\0').map_or(key.clone(), |(k, _)| k.to_string());
@@ -183,6 +208,31 @@ mod tests {
     #[test]
     fn same_title_in_two_folders_is_two_albums() {
         assert_eq!(albums(&two_greatest_hits()).len(), 2);
+    }
+
+    #[test]
+    fn disc_from_folder_name() {
+        let a = albums(&[
+            rec("1", &[("path", s("/A/Album/CD1/01.flac")), ("audio.album", s("Album")), ("audio.artist", s("A")), ("audio.track", i(1)), ("duration", i(100))]),
+            rec("2", &[("path", s("/A/Album/CD2/01.flac")), ("audio.album", s("Album")), ("audio.artist", s("A")), ("audio.track", i(1)), ("duration", i(200))]),
+            rec("3", &[("path", s("/A/Album/CD1/02.flac")), ("audio.album", s("Album")), ("audio.artist", s("A")), ("audio.track", i(2)), ("duration", i(300))]),
+        ]);
+        let order: Vec<&str> = a[0].tracks.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(order, vec!["1", "3", "2"]);
+        assert_eq!(a[0].tracks[2].disc, 2);
+    }
+
+    #[test]
+    fn one_featured_track_keeps_the_albums_artist() {
+        let mut list: Vec<RecordView> = (1..=9).map(|n| track_rec(&n.to_string(), &format!("/A/Album/{n:02}.flac"), "Album", "Artist", 1, n)).collect();
+        list.push(track_rec("10", "/A/Album/10.flac", "Album", "Artist feat. Guest", 1, 10));
+        assert_eq!(albums(&list)[0].artist, "Artist");
+    }
+
+    #[test]
+    fn a_track_knows_whether_it_was_read() {
+        assert!(!track(&rec("1", &[("path", s("/a.flac")), ("audio.album", s("X"))])).unwrap().extracted);
+        assert!(track(&rec("1", &[("path", s("/a.flac")), ("audio.album", s("X")), ("extracted", s("ab-a2"))])).unwrap().extracted);
     }
 
     #[test]

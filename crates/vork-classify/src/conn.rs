@@ -41,6 +41,22 @@ impl Conn {
 }
 
 impl Conn {
+    /// A record as it is now; None if it's gone.
+    pub fn record(&mut self, ns: &str, id: &str) -> Option<libvork::RecordView> {
+        match self.call(Request::RecordGet { ns: ns.into(), id: id.into() }) {
+            Ok(Response::Records { mut records }) => records.pop(),
+            _ => None,
+        }
+    }
+
+    /// Stores a block for `record` (a cover): its cap.
+    pub fn put(&mut self, data: Vec<u8>, record: &str) -> Result<String, String> {
+        match self.call(Request::Put { data, public: false, compress: false, publish: false, record: Some(record.into()) })? {
+            Response::Put { cap } => Ok(cap),
+            other => Err(format!("unexpected answer to Put: {other:?}")),
+        }
+    }
+
     /// Connects, as an app when `token` is given.
     pub fn connect(store: PathBuf, token: Option<String>, via: Option<String>) -> Result<Conn, String> {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;

@@ -10,7 +10,7 @@ use libvork::{Request, Response};
 use vork_classify::conn::Conn;
 use vork_classify::album::{albums, Album};
 use vork_classify::catalogue::{Catalogue, MusicBrainz};
-use vork_classify::write::{checked_steps, decide, needs_work, steps, Outcome};
+use vork_classify::write::{checked_steps, cover_cap, decide, needs_work, write_release, Outcome, WRITES};
 
 fn usage() -> ! {
     eprintln!("vork-classify [--store DIR] [--token-file FILE] [--via NODE] [--ns NS[,NS]] [--every SECS] [--once] [--again] [--listen ADDR]");
@@ -34,18 +34,16 @@ fn classify(conn: &mut Conn, cat: &dyn Catalogue, ns: &str, album: &Album, recor
     match decide(album, cat)? {
         Outcome::Wait => Ok(None),
         Outcome::NotFound => {
+            let _writing = WRITES.lock().unwrap_or_else(|e| e.into_inner());
             conn.call(Request::Transaction { ns: ns.into(), steps: checked_steps(album) })?;
             Ok(Some("not found".into()))
         }
         Outcome::Matched { release, score } => {
-            let cover = match cat.cover(&release.id)? {
-                Some(data) => match conn.call(Request::Put { data, public: false, compress: false, publish: false, record: Some(album.tracks[0].id.clone()) })? {
-                    Response::Put { cap } => Some(cap),
-                    other => return Err(format!("unexpected answer to Put: {other:?}")),
-                },
-                None => None,
-            };
-            let s = steps(album, &release, score, cover.as_deref(), records, false);
+            let first = album.tracks[0].id.clone();
+            let cover = cover_cap(cat, &release.id, &mut |data| conn.put(data, &first));
+            // Checked against the records as they are now, one album at a time.
+            let _writing = WRITES.lock().unwrap_or_else(|e| e.into_inner());
+            let s = write_release(album, &release, score, cover.as_deref(), records, &mut |id| conn.record(ns, id), false);
             if s.is_empty() {
                 return Ok(None);
             }
@@ -78,8 +76,10 @@ fn scan(conn: &mut Conn, cat: &dyn Catalogue, ns: &str, again: bool) -> Result<(
             }
             Ok(None) => {}
             Err(e) => {
-                eprintln!("{ns} {}: {e}", album.title);
+                // MusicBrainz down or refusing: the rest waits for the next pass.
+                eprintln!("{ns} {}: {e}; the rest next time", album.title);
                 failed += 1;
+                break;
             }
         }
     }

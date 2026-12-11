@@ -110,7 +110,8 @@ services:
   # is, into the records; searches for the owner's devices on port 8743
   # (ADR-0039). It needs the internet. Make its token first, naming the
   # libraries it may write:
-  #   vork-storage app add classify --library music --write --keys media.*,block:*
+  #   vork-storage app add classify --library music --write --keys media.*,block:*,@content
+  # (@content: to store covers as blocks; it never changes a file's content).
   # and save the token as /data/classify.token.
   # vork-storage-classify:
   #   <<: *storage

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use crate::album::albums;
 use crate::conn::Conn;
 use crate::score::score;
-use crate::write::steps;
+use crate::write::{cover_cap, write_release, WRITES};
 use libvork::{Request, Response};
 
 /// The owner's own devices: this machine and vØrk's addresses.
@@ -20,6 +20,12 @@ pub fn trusted(ip: IpAddr) -> bool {
         IpAddr::V4(v4) => v4.is_loopback() || (v4.octets()[0] == 198 && v4.octets()[1] == 18),
         IpAddr::V6(v6) => v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| trusted(IpAddr::V4(v4))),
     }
+}
+
+/// A request a web page can't send without asking first: a page may post
+/// plain text to any address, but JSON needs the server's consent (CORS).
+fn json_request(content_type: Option<&str>) -> bool {
+    content_type.is_some_and(|t| t.split(';').next().is_some_and(|m| m.trim().eq_ignore_ascii_case("application/json")))
 }
 
 /// How many releases a search answers with.
@@ -90,15 +96,12 @@ fn choose(conn: &mut Conn, cat: &dyn Catalogue, body: &str) -> Result<Value, (u1
     let id = source.strip_prefix("musicbrainz:release/").ok_or((400, "not a MusicBrainz release".to_string()))?;
     let (album, records) = find_album(conn, &ns, &key)?;
     let release = cat.release(id).map_err(|e| (502, e))?;
-    let cover = match cat.cover(id).map_err(|e| (502, e))? {
-        Some(data) => match conn.call(Request::Put { data, public: false, compress: false, publish: false, record: Some(album.tracks[0].id.clone()) }).map_err(|e| (502, e))? {
-            Response::Put { cap } => Some(cap),
-            _ => None,
-        },
-        None => None,
-    };
+    let first = album.tracks[0].id.clone();
+    let cover = cover_cap(cat, id, &mut |data| conn.put(data, &first));
     let s = score(&album, &release);
-    conn.call(Request::Transaction { ns, steps: steps(&album, &release, s, cover.as_deref(), &records, true) }).map_err(|e| (502, e))?;
+    let _writing = WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    let steps = write_release(&album, &release, s, cover.as_deref(), &records, &mut |rid| conn.record(&ns, rid), true);
+    conn.call(Request::Transaction { ns, steps }).map_err(|e| (502, e))?;
     Ok(json!({"ok": true}))
 }
 
@@ -117,6 +120,7 @@ pub fn serve(addr: &str, mut conn: Conn, cat: Arc<dyn Catalogue + Send + Sync>) 
                 let ns = param(&url, "ns");
                 find_album(&mut conn, &ns, &param(&url, "album")).and_then(|(album, _)| search_answer(&album, cat.as_ref(), &param(&url, "q")).map_err(|e| (502, e)))
             }
+            (tiny_http::Method::Post, "/choose") if !json_request(req.headers().iter().find(|h| h.field.equiv("Content-Type")).map(|h| h.value.as_str())) => Err((415, "JSON only".into())),
             (tiny_http::Method::Post, "/choose") => {
                 let mut body = String::new();
                 match std::io::Read::read_to_string(&mut std::io::Read::take(req.as_reader(), 64 << 10), &mut body) {
@@ -183,6 +187,7 @@ mod tests {
                 source: None,
                 checked: None,
                 matched: None,
+                extracted: true,
             })
             .collect();
         Album { key: "/A/Album\0album".into(), title: "Album".into(), artist: "Artist".into(), tracks }
@@ -192,6 +197,14 @@ mod tests {
     fn album_keys_come_through_the_url() {
         assert_eq!(param("/search?ns=music&album=%2FA%2FS%C3%B5na%00sona&q=a+b", "album"), "/A/Sõna\0sona");
         assert_eq!(param("/search?ns=music&album=x&q=a+b", "q"), "a b");
+    }
+
+    #[test]
+    fn only_json_is_chosen() {
+        assert!(json_request(Some("application/json")));
+        assert!(json_request(Some("application/json; charset=utf-8")));
+        assert!(!json_request(Some("text/plain")));
+        assert!(!json_request(None));
     }
 
     #[test]

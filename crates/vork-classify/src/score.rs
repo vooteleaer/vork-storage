@@ -80,6 +80,7 @@ mod tests {
                 source: None,
                 checked: None,
                 matched: None,
+                extracted: true,
             })
             .collect();
         Album { key: "/A/Album\0album".into(), title: "Album".into(), artist: "Artist".into(), tracks }
