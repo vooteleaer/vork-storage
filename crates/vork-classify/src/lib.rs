@@ -10,3 +10,4 @@ pub mod catalogue;
 pub mod write;
 pub mod serve;
 pub mod settings;
+pub mod libraries;
