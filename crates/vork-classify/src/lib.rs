@@ -13,3 +13,4 @@ pub mod settings;
 pub mod libraries;
 pub mod video;
 pub mod tmdb;
+pub mod vmatch;

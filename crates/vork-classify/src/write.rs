@@ -135,11 +135,17 @@ pub fn now_ms() -> i64 {
 /// A record's blocks with `cover` as its `block:cover`: the content and
 /// other programs' blocks kept, an older cover replaced.
 fn with_cover(r: &RecordView, cover: &str) -> (Vec<String>, Vec<(String, AttrValue)>) {
-    let others: Vec<(String, AttrValue)> = r.attrs.iter().filter(|(k, _)| k != "block:cover").cloned().collect();
+    with_block(r, "block:cover", cover)
+}
+
+/// A record's blocks with `cap` as its `key` (`block:<name>`): the content
+/// and other programs' blocks kept, an older one of that name replaced.
+pub(crate) fn with_block(r: &RecordView, key: &str, cap: &str) -> (Vec<String>, Vec<(String, AttrValue)>) {
+    let others: Vec<(String, AttrValue)> = r.attrs.iter().filter(|(k, _)| k != key).cloned().collect();
     let content = r.blocks.first().cloned().into_iter().collect();
     let (mut caps, mut set) = vork_extract::merge_blocks(&r.blocks, &others, content, &[]);
-    caps.push(cover.to_string());
-    set.push(("block:cover".into(), AttrValue::Int(caps.len() as i64 - 1)));
+    caps.push(cap.to_string());
+    set.push((key.into(), AttrValue::Int(caps.len() as i64 - 1)));
     (caps, set)
 }
 
