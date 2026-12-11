@@ -79,6 +79,7 @@ mod tests {
                 by_person: false,
                 source: None,
                 checked: None,
+                matched: None,
             })
             .collect();
         Album { key: "/A/Album\0album".into(), title: "Album".into(), artist: "Artist".into(), tracks }

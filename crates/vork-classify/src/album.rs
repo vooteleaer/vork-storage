@@ -25,6 +25,8 @@ pub struct Track {
     pub source: Option<String>,
     /// When it was last matched (`media.checked`, ms since 1970).
     pub checked: Option<i64>,
+    /// How sure its match is (`media.match`).
+    pub matched: Option<f64>,
 }
 
 /// One album: tracks sorted by disc, number and path.
@@ -74,6 +76,11 @@ pub fn track(r: &RecordView) -> Option<Track> {
         by_person: text(r, "media.by") == Some("person"),
         source: text(r, "media.source").map(str::to_string),
         checked: int(r, "media.checked"),
+        matched: r.attrs.iter().find(|(k, _)| k == "media.match").and_then(|(_, v)| match v {
+            AttrValue::Float(f) => Some(*f),
+            AttrValue::Int(n) => Some(*n as f64),
+            _ => None,
+        }),
         path,
     })
 }

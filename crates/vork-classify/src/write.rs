@@ -51,7 +51,28 @@ pub fn decide(album: &Album, cat: &dyn Catalogue) -> Result<Outcome, String> {
     })
 }
 
-pub(crate) fn now_ms() -> i64 {
+/// A match this sure is not looked at again.
+pub const SURE: f64 = 0.9;
+/// How long an unsure match, or an album not found, rests before it is
+/// looked for again.
+pub const RETRY_MS: i64 = 30 * 86_400_000;
+
+/// Whether an album is to be matched now: never when a person chose for
+/// all of it; when it has tracks never matched, unless they were looked
+/// for lately; when its match is unsure and was made over 30 days ago.
+pub fn needs_work(album: &Album, checked_ms: Option<i64>, now_ms: i64, score: Option<f64>) -> bool {
+    let open: Vec<_> = album.tracks.iter().filter(|t| !t.by_person).collect();
+    if open.is_empty() {
+        return false;
+    }
+    let rested = checked_ms.is_none_or(|c| now_ms - c > RETRY_MS);
+    if open.iter().any(|t| t.source.is_none()) {
+        return rested;
+    }
+    score.is_some_and(|s| s < SURE) && rested
+}
+
+pub fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 
@@ -173,6 +194,7 @@ mod tests {
                 by_person: false,
                 source: None,
                 checked: None,
+                matched: None,
             })
             .collect();
         Album { key: "/A/Album\0album".into(), title: "Album".into(), artist: "Artist".into(), tracks }
@@ -227,6 +249,24 @@ mod tests {
             TxStep::Set { attrs, .. } => attrs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()),
             _ => None,
         }
+    }
+
+    #[test]
+    fn album_needs_work() {
+        const DAY: i64 = 86_400_000;
+        let now = 100 * DAY;
+        let fresh = ten_track_album();
+        assert!(needs_work(&fresh, None, now, None));
+        let mut matched = ten_track_album();
+        matched.tracks.iter_mut().for_each(|t| t.source = Some("musicbrainz:release/x".into()));
+        assert!(!needs_work(&matched, Some(now - 31 * DAY), now, Some(1.0)));
+        assert!(needs_work(&matched, Some(now - 31 * DAY), now, Some(0.4)));
+        assert!(!needs_work(&matched, Some(now - DAY), now, Some(0.4)));
+        let mut person = ten_track_album();
+        person.tracks.iter_mut().for_each(|t| t.by_person = true);
+        assert!(!needs_work(&person, None, now, None));
+        // Looked for and not found a day ago: not asked again yet.
+        assert!(!needs_work(&fresh, Some(now - DAY), now, None));
     }
 
     #[test]
