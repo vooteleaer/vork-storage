@@ -4,3 +4,4 @@
 //! their content.
 
 pub mod album;
+pub mod score;
