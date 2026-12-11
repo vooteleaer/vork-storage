@@ -753,6 +753,10 @@ pub fn video_frame_from<R: Read + Seek>(r: &mut R, size: u64, secs: Option<i64>)
             v
         });
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+        // One response at a time: ffmpeg opens a new connection when it
+        // seeks (to a moov at the end) before closing the old one, so a new
+        // one replaces the one being sent.
+        let mut active: Option<Sending> = None;
         let ok = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status.success(),
@@ -764,12 +768,27 @@ pub fn video_frame_from<R: Read + Seek>(r: &mut R, size: u64, secs: Option<i64>)
                 Ok(None) => {}
                 Err(_) => break false,
             }
+            let mut busy = false;
             match listener.accept() {
-                Ok((stream, _)) => serve_range(stream, r, size, &token),
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(std::time::Duration::from_millis(5)),
+                Ok((stream, _)) => {
+                    busy = true;
+                    active = start_response(stream, r, size, &token);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                 Err(_) => {}
             }
+            if let Some(a) = active.as_mut() {
+                match a.step(r) {
+                    Step::Sent => busy = true,
+                    Step::Waiting => {}
+                    Step::Done => active = None,
+                }
+            }
+            if !busy {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
         };
+        drop(active);
         let out = reader.join().unwrap_or_default();
         if ok && out.starts_with(&[0xFF, 0xD8]) {
             return Some(out);
@@ -812,20 +831,69 @@ fn frame_at(input: &str, protocols: &str, secs: Option<i64>) -> Option<Vec<u8>> 
     None
 }
 
-/// One HTTP request of ffmpeg's: `GET`/`HEAD` with an optional `Range`,
-/// answered from `r` and closed. Writing stops when ffmpeg hangs up (it
-/// does when it has read enough, or seeks elsewhere).
-fn serve_range<R: Read + Seek>(mut stream: std::net::TcpStream, r: &mut R, size: u64, token: &str) {
+/// A response being sent: the body's next bytes, read from the video as
+/// the socket takes them.
+struct Sending {
+    stream: std::net::TcpStream,
+    pos: u64,
+    left: u64,
+    buf: Vec<u8>,
+    off: usize,
+}
+
+enum Step {
+    Sent,
+    Waiting,
+    Done,
+}
+
+impl Sending {
+    fn step<R: Read + Seek>(&mut self, r: &mut R) -> Step {
+        use std::io::Write;
+        if self.off == self.buf.len() {
+            if self.left == 0 {
+                return Step::Done;
+            }
+            let want = self.left.min(256 << 10) as usize;
+            self.buf.resize(want, 0);
+            if r.seek(SeekFrom::Start(self.pos)).is_err() {
+                return Step::Done;
+            }
+            match r.read(&mut self.buf) {
+                Ok(0) | Err(_) => return Step::Done,
+                Ok(n) => {
+                    self.buf.truncate(n);
+                    self.off = 0;
+                    self.pos += n as u64;
+                    self.left -= n as u64;
+                }
+            }
+        }
+        match self.stream.write(&self.buf[self.off..]) {
+            Ok(0) => Step::Done,
+            Ok(n) => {
+                self.off += n;
+                Step::Sent
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Step::Waiting,
+            Err(_) => Step::Done,
+        }
+    }
+}
+
+/// Reads one HTTP request of ffmpeg's (`GET`/`HEAD`, an optional `Range`),
+/// answers its head, and returns the body to send, if any.
+fn start_response<R: Read + Seek>(mut stream: std::net::TcpStream, _r: &mut R, size: u64, token: &str) -> Option<Sending> {
     use std::io::Write;
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
-    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(20)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(10)));
     let mut req = Vec::new();
     let mut byte = [0u8; 1];
     while !req.ends_with(b"\r\n\r\n") && req.len() < 8192 {
         match stream.read(&mut byte) {
             Ok(1) => req.push(byte[0]),
-            _ => return,
+            _ => return None,
         }
     }
     let req = String::from_utf8_lossy(&req);
@@ -834,23 +902,20 @@ fn serve_range<R: Read + Seek>(mut stream: std::net::TcpStream, r: &mut R, size:
     let (method, path) = (first.first().copied().unwrap_or(""), first.get(1).copied().unwrap_or(""));
     if path.trim_start_matches('/') != token || !(method == "GET" || method == "HEAD") {
         let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-        return;
+        return None;
     }
     let range = lines.find_map(|l| {
         let (k, v) = l.split_once(':')?;
         k.trim().eq_ignore_ascii_case("range").then(|| v.trim().to_string())
     });
+    let last = size.saturating_sub(1);
     let (start, end) = match range.as_deref().and_then(|v| v.strip_prefix("bytes=")).and_then(|v| v.split_once('-')) {
-        Some((a, b)) => {
-            let a: u64 = a.parse().unwrap_or(0);
-            let b: u64 = b.parse().map(|b: u64| b.min(size.saturating_sub(1))).unwrap_or(size.saturating_sub(1));
-            (a, b)
-        }
-        None => (0, size.saturating_sub(1)),
+        Some((a, b)) => (a.parse().unwrap_or(0), b.parse().map(|b: u64| b.min(last)).unwrap_or(last)),
+        None => (0, last),
     };
-    if start >= size {
+    if start >= size || end < start {
         let _ = write!(stream, "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{size}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-        return;
+        return None;
     }
     let len = end + 1 - start;
     let head = if range.is_some() {
@@ -859,24 +924,10 @@ fn serve_range<R: Read + Seek>(mut stream: std::net::TcpStream, r: &mut R, size:
         "HTTP/1.1 200 OK\r\n".to_string()
     };
     if write!(stream, "{head}Accept-Ranges: bytes\r\nContent-Type: application/octet-stream\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n").is_err() || method == "HEAD" {
-        return;
+        return None;
     }
-    if r.seek(SeekFrom::Start(start)).is_err() {
-        return;
-    }
-    let mut left = len;
-    let mut buf = vec![0u8; 256 << 10];
-    while left > 0 {
-        let want = left.min(buf.len() as u64) as usize;
-        let n = match r.read(&mut buf[..want]) {
-            Ok(0) | Err(_) => return,
-            Ok(n) => n,
-        };
-        if stream.write_all(&buf[..n]).is_err() {
-            return;
-        }
-        left -= n as u64;
-    }
+    stream.set_nonblocking(true).ok()?;
+    Some(Sending { stream, pos: start, left: len, buf: Vec::new(), off: 0 })
 }
 
 /// The thumbnail sizes (ADR-0026): the longest side in pixels.
@@ -1141,13 +1192,17 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("v.mp4");
         let made = std::process::Command::new(ffmpeg())
-            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=duration=3:size=320x240:rate=10", "-pix_fmt", "yuv420p"])
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=duration=20:size=640x480:rate=25", "-pix_fmt", "yuv420p", "-b:v", "8M"])
             .arg(&file)
             .status()
             .unwrap();
         assert!(made.success());
         let bytes = std::fs::read(&file).unwrap();
-        let jpeg = video_frame_from(&mut std::io::Cursor::new(&bytes), bytes.len() as u64, Some(3)).unwrap();
+        // ffmpeg writes the index (moov) last: it reads the start, then
+        // seeks to the end on a new connection before closing the first.
+        let started = std::time::Instant::now();
+        let jpeg = video_frame_from(&mut std::io::Cursor::new(&bytes), bytes.len() as u64, Some(20)).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
         assert!(jpeg.starts_with(&[0xFF, 0xD8]));
         let _ = std::fs::remove_dir_all(&dir);
     }
