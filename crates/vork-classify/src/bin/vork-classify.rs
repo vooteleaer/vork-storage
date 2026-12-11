@@ -13,7 +13,7 @@ use vork_classify::catalogue::{Catalogue, MusicBrainz};
 use vork_classify::write::{checked_steps, decide, needs_work, steps, Outcome};
 
 fn usage() -> ! {
-    eprintln!("vork-classify [--store DIR] [--token-file FILE] [--via NODE] [--ns NS[,NS]] [--every SECS] [--once] [--listen ADDR]");
+    eprintln!("vork-classify [--store DIR] [--token-file FILE] [--via NODE] [--ns NS[,NS]] [--every SECS] [--once] [--again] [--listen ADDR]");
     std::process::exit(2)
 }
 
@@ -56,7 +56,9 @@ fn classify(conn: &mut Conn, cat: &dyn Catalogue, ns: &str, album: &Album, recor
 }
 
 /// Looks at every album of a library: (matched or looked for, failed).
-fn scan(conn: &mut Conn, cat: &dyn Catalogue, ns: &str) -> Result<(usize, usize), String> {
+/// `again`: albums looked for lately are looked for again (after the
+/// matching improved); sure matches and a person's still aren't.
+fn scan(conn: &mut Conn, cat: &dyn Catalogue, ns: &str, again: bool) -> Result<(usize, usize), String> {
     let records = match conn.call(Request::Query { ns: ns.into(), terms: vec!["has:audio.album".into()], at: None })? {
         Response::Records { records } => records,
         _ => return Ok((0, 0)),
@@ -64,7 +66,7 @@ fn scan(conn: &mut Conn, cat: &dyn Catalogue, ns: &str) -> Result<(usize, usize)
     let now = vork_classify::write::now_ms();
     let (mut done, mut failed) = (0, 0);
     for album in albums(&records) {
-        let checked = album.tracks.iter().filter_map(|t| t.checked).min();
+        let checked = if again { None } else { album.tracks.iter().filter_map(|t| t.checked).min() };
         let score = album.tracks.iter().filter(|t| !t.by_person).filter_map(|t| t.matched).reduce(f64::min);
         if !needs_work(&album, checked, now, score) {
             continue;
@@ -88,7 +90,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let flag = |name: &str| args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone());
     for a in &args {
-        if a.starts_with("--") && !["--store", "--token-file", "--via", "--ns", "--every", "--once", "--listen"].contains(&a.as_str()) {
+        if a.starts_with("--") && !["--store", "--token-file", "--via", "--ns", "--every", "--once", "--again", "--listen"].contains(&a.as_str()) {
             usage();
         }
     }
@@ -99,6 +101,7 @@ fn main() {
     let only: Option<Vec<String>> = flag("--ns").map(|s| s.split(',').map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).collect());
     let every = Duration::from_secs(flag("--every").and_then(|s| s.parse().ok()).unwrap_or(60));
     let once = args.iter().any(|a| a == "--once");
+    let again = args.iter().any(|a| a == "--again");
     let via = flag("--via");
 
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a tokio runtime");
@@ -152,7 +155,7 @@ fn main() {
                 continue;
             }
             if writable(&mut conn, &ns) {
-                match scan(&mut conn, cat.as_ref(), &ns) {
+                match scan(&mut conn, cat.as_ref(), &ns, again) {
                     Ok((0, 0)) => {}
                     Ok((done, failed)) => eprintln!("{ns}: {done} album(s) looked at{}", if failed > 0 { format!(", {failed} to try again") } else { String::new() }),
                     Err(e) => eprintln!("{ns}: {e}"),

@@ -33,7 +33,11 @@ pub fn decide(album: &Album, cat: &dyn Catalogue) -> Result<Outcome, String> {
             return Ok(Outcome::Matched { release, score: 1.0 });
         }
     }
-    let ids = cat.search(&album.artist, &album.title, Some(album.tracks.len()))?;
+    let mut ids = cat.search(&album.artist, &album.title, Some(album.tracks.len()))?;
+    if ids.is_empty() {
+        // Part of an album, or tracks added: any edition, scored lower.
+        ids = cat.search(&album.artist, &album.title, None)?;
+    }
     let mut best: Option<(Release, f64)> = None;
     for id in ids.iter().take(LOOKED_UP) {
         let release = cat.release(id)?;
@@ -291,6 +295,28 @@ mod tests {
         list.extend(release_ok());
         let Outcome::Matched { score, release } = decide(&ten_track_album(), &Fake::with(list)).unwrap() else { panic!() };
         assert_eq!((score, release.id.as_str()), (1.0, "rel-ok"));
+    }
+
+    /// A catalogue whose search finds nothing when told the track count.
+    struct Strict(Release);
+
+    impl Catalogue for Strict {
+        fn search(&self, _: &str, _: &str, tracks: Option<usize>) -> Result<Vec<String>, String> {
+            Ok(if tracks.is_some() { vec![] } else { vec![self.0.id.clone()] })
+        }
+        fn release(&self, _: &str) -> Result<Release, String> {
+            Ok(self.0.clone())
+        }
+        fn cover(&self, _: &str) -> Result<Option<Vec<u8>>, String> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn a_partial_album_is_searched_without_its_count() {
+        let Outcome::Matched { release, score } = decide(&ten_track_album(), &Strict(eleven_track_deluxe())).unwrap() else { panic!() };
+        assert_eq!(release.id, "rel-deluxe");
+        assert!((score - 0.2).abs() < 1e-9);
     }
 
     #[test]
