@@ -9,3 +9,4 @@ pub mod score;
 pub mod catalogue;
 pub mod write;
 pub mod serve;
+pub mod settings;
