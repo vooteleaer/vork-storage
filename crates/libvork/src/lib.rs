@@ -1168,6 +1168,9 @@ pub struct QueryCache {
     answers: std::collections::HashMap<(String, Vec<String>), (u64, std::collections::BTreeMap<String, RecordView>)>,
     /// Least recently used first, to forget beyond `QUERY_CACHE_MAX`.
     order: Vec<(String, Vec<String>)>,
+    /// The vorkd doesn't know `Changes` (one from before it closes the
+    /// connection on it): every query is asked whole.
+    no_changes: bool,
 }
 
 /// One [`QueryCache`] for the whole program: its threads (each with a
@@ -1190,16 +1193,25 @@ impl QueryCache {
         let key = (ns.to_string(), terms.to_vec());
         self.order.retain(|k| *k != key);
         self.order.push(key.clone());
-        if let Some((count, records)) = self.answers.get_mut(&key) {
-            if let Ok(Response::ChangesSince { count: now, records: Some(changed), gone }) = c.call(Request::Changes { ns: ns.into(), since: *count, terms: terms.to_vec() }).await {
-                for id in gone {
-                    records.remove(&id);
+        if let Some((count, records)) = self.answers.get_mut(&key).filter(|_| !self.no_changes) {
+            match c.call(Request::Changes { ns: ns.into(), since: *count, terms: terms.to_vec() }).await {
+                Ok(Response::ChangesSince { count: now, records: Some(changed), gone }) => {
+                    for id in gone {
+                        records.remove(&id);
+                    }
+                    for r in changed {
+                        records.insert(r.id.clone(), r);
+                    }
+                    *count = now;
+                    return Ok(records.values().cloned().collect());
                 }
-                for r in changed {
-                    records.insert(r.id.clone(), r);
+                // A vorkd from before `Changes` closes the connection on it:
+                // asked whole from now on, on a new connection (the caller's).
+                Err(e) => {
+                    self.no_changes = true;
+                    return Err(e);
                 }
-                *count = now;
-                return Ok(records.values().cloned().collect());
+                Ok(_) => {}
             }
         }
         // Whole: the count first, so a change while it's read comes again.
