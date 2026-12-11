@@ -11,3 +11,4 @@ pub mod write;
 pub mod serve;
 pub mod settings;
 pub mod libraries;
+pub mod video;
