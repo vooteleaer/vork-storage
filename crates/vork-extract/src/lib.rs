@@ -13,7 +13,7 @@ use libvork::AttrValue;
 
 /// The keys extractors write, for the extractor to take back what new
 /// content no longer has: exact keys, and prefixes ending in `.` or `:`.
-pub const KEYS: &[&str] = &["mime", "width", "height", "taken", "camera", "geo", "duration", "exif.", "audio.", "doc.", "block:"];
+pub const KEYS: &[&str] = &["mime", "width", "height", "taken", "camera", "geo", "duration", "exif.", "audio.", "doc.", "block:thumb", "block:preview"];
 
 /// The marker of the content attributes were taken from.
 pub const MARKER: &str = "extracted";
@@ -30,6 +30,44 @@ pub fn marker(cap: &str) -> String {
 /// Whether `key` is one extractors write.
 pub fn is_extracted_key(key: &str) -> bool {
     key == MARKER || KEYS.iter().any(|k| if k.ends_with('.') || k.ends_with(':') { key.starts_with(k) } else { key == *k })
+}
+
+/// Added to the marker of a file of this type, so files described before
+/// something new was read from them are read once more: videos for their
+/// recording metadata and kind, audio for its MusicBrainz IDs.
+pub fn reread_suffix(mime: &str) -> &'static str {
+    if mime.starts_with("video/") {
+        "-v2"
+    } else if mime.starts_with("audio/") {
+        "-a2"
+    } else {
+        ""
+    }
+}
+
+/// A record's new blocks when a program writes its own: `own` holds the
+/// content's cap first, then one per role in `own_roles`. Blocks other
+/// programs named (`block:cover`, …) are kept after these, renumbered.
+/// The caps and the `block:<role>` attributes to set.
+pub fn merge_blocks(old: &[String], old_attrs: &[(String, AttrValue)], own: Vec<String>, own_roles: &[&str]) -> (Vec<String>, Vec<(String, AttrValue)>) {
+    let mut set: Vec<(String, AttrValue)> = own_roles.iter().enumerate().take(own.len().saturating_sub(1)).map(|(i, role)| (format!("block:{role}"), AttrValue::Int(i as i64 + 1))).collect();
+    let mut others: Vec<(i64, &str)> = old_attrs
+        .iter()
+        .filter_map(|(k, v)| {
+            let role = k.strip_prefix("block:")?;
+            match v {
+                AttrValue::Int(i) if !own_roles.contains(&role) && *i > 0 && (*i as usize) < old.len() => Some((*i, role)),
+                _ => None,
+            }
+        })
+        .collect();
+    others.sort();
+    let mut caps = own;
+    for (i, role) in others {
+        caps.push(old[i as usize].clone());
+        set.push((format!("block:{role}"), AttrValue::Int(caps.len() as i64 - 1)));
+    }
+    (caps, set)
 }
 
 /// What a file holds.
@@ -279,6 +317,12 @@ fn media<R: Read + Seek>(r: &mut R, out: &mut Extracted, tags: bool) {
     }
     if let Some(y) = tag.get_string(&ItemKey::Year).or_else(|| tag.get_string(&ItemKey::RecordingDate)).and_then(|d| d.get(..4)?.parse::<i64>().ok()) {
         out.set("audio.year", AttrValue::Int(y));
+    }
+    if let Some(v) = tag.get_string(&ItemKey::MusicBrainzReleaseId) {
+        out.text("audio.mb.release", v);
+    }
+    if let Some(v) = tag.get_string(&ItemKey::MusicBrainzRecordingId) {
+        out.text("audio.mb.recording", v);
     }
 }
 
@@ -965,6 +1009,39 @@ pub fn thumbnails(bytes: &[u8], orientation: Option<i64>) -> Option<(Vec<u8>, Ve
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn other_programs_blocks_are_kept() {
+        let old = vec!["content".into(), "thumb0".into(), "prev0".into(), "cover".into()];
+        let attrs = vec![("block:thumb".into(), AttrValue::Int(1)), ("block:preview".into(), AttrValue::Int(2)), ("block:cover".into(), AttrValue::Int(3))];
+        let (caps, set) = merge_blocks(&old, &attrs, vec!["content".into(), "thumb1".into(), "prev1".into()], &["thumb", "preview"]);
+        assert_eq!(caps, vec!["content", "thumb1", "prev1", "cover"]);
+        assert!(set.contains(&("block:cover".into(), AttrValue::Int(3))));
+        assert!(set.contains(&("block:thumb".into(), AttrValue::Int(1))));
+    }
+
+    #[test]
+    fn a_cover_added_before_thumbnails_moves_after_them() {
+        let old = vec!["content".into(), "cover".into()];
+        let attrs = vec![("block:cover".into(), AttrValue::Int(1))];
+        let (caps, set) = merge_blocks(&old, &attrs, vec!["content".into(), "t".into(), "p".into()], &["thumb", "preview"]);
+        assert_eq!(caps, vec!["content", "t", "p", "cover"]);
+        assert!(set.contains(&("block:cover".into(), AttrValue::Int(3))));
+    }
+
+    #[test]
+    fn videos_and_audio_are_read_again_once() {
+        assert_eq!(reread_suffix("video/mp4"), "-v2");
+        assert_eq!(reread_suffix("audio/flac"), "-a2");
+        assert_eq!(reread_suffix("image/jpeg"), "");
+    }
+
+    #[test]
+    fn other_programs_block_names_are_not_the_extractors() {
+        assert!(is_extracted_key("block:thumb"));
+        assert!(is_extracted_key("block:preview"));
+        assert!(!is_extracted_key("block:cover"));
+    }
 
     fn png(w: u32, h: u32) -> Vec<u8> {
         let mut v = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();

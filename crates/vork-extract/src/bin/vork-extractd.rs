@@ -124,10 +124,6 @@ fn attr<'a>(r: &'a RecordView, key: &str) -> Option<&'a AttrValue> {
 /// day, and Music Assistant re-reading the whole library after each).
 const BATCH: usize = 100;
 
-/// Added to a video's marker: videos marked before recording metadata and
-/// `media.kind` were read are read again once.
-const VIDEO_MARK: &str = "-v2";
-
 /// A batch is committed after this long even if it isn't full, so a few new
 /// files don't wait for the rest.
 const BATCH_TIME: Duration = Duration::from_secs(15);
@@ -139,8 +135,9 @@ fn update(conn: &mut Conn, ns: &str, r: &RecordView) -> Result<Option<TxStep>, S
     // A video described before ffmpeg was here gets its thumbnails now.
     let is_video = matches!(attr(r, "type"), Some(AttrValue::Str(t)) if t.starts_with("video/"));
     let video_wants_thumbs = is_video && attr(r, "block:thumb").is_none() && vork_extract::ffmpeg_available();
-    // Videos are read again once for their recording metadata and kind.
-    let mark = if is_video { format!("{}{VIDEO_MARK}", marker(cap)) } else { marker(cap) };
+    // Videos and audio are read again once for what's new in them.
+    let mime = match attr(r, "type") { Some(AttrValue::Str(t)) => t.as_str(), _ => "" };
+    let mark = format!("{}{}", marker(cap), vork_extract::reread_suffix(mime));
     if matches!(attr(r, MARKER), Some(AttrValue::Str(m)) if *m == mark) && !video_wants_thumbs {
         return Ok(None);
     }
@@ -182,7 +179,11 @@ fn update(conn: &mut Conn, ns: &str, r: &RecordView) -> Result<Option<TxStep>, S
             attrs.push(("type".into(), AttrValue::Str(mime.clone())));
         }
     }
-    let mark = if found.kind == Some("video") && !mark.ends_with(VIDEO_MARK) { format!("{mark}{VIDEO_MARK}") } else { mark };
+    // A file typed only now gets its type's suffix.
+    let mark = match found.attrs.iter().find(|(k, _)| k == "mime").map(|(_, v)| v) {
+        Some(AttrValue::Str(m)) if mime.is_empty() => format!("{mark}{}", vork_extract::reread_suffix(m)),
+        _ => mark,
+    };
     attrs.push((MARKER.into(), AttrValue::Str(mark)));
     // One's own video, not a film: said once, when nothing says yet (a
     // person's or a classifier's word is kept). An Immich import is.
@@ -203,8 +204,9 @@ fn update(conn: &mut Conn, ns: &str, r: &RecordView) -> Result<Option<TxStep>, S
                 other => return Err(format!("unexpected answer to Put: {other:?}")),
             }
         }
-        attrs.push(("block:thumb".into(), AttrValue::Int(1)));
-        attrs.push(("block:preview".into(), AttrValue::Int(2)));
+        // Blocks other programs added (a cover) stay, after these.
+        let (caps, named) = vork_extract::merge_blocks(&r.blocks, &r.attrs, caps, &["thumb", "preview"]);
+        attrs.extend(named);
         blocks = Some(caps);
     }
     // What earlier content had and this one hasn't.
