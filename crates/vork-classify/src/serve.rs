@@ -158,13 +158,23 @@ fn param(url: &str, key: &str) -> String {
     url.split_once('?').map_or("", |(_, q)| q).split('&').find_map(|kv| kv.split_once('=').filter(|(k, _)| *k == key).map(|(_, v)| decode(v))).unwrap_or_default()
 }
 
+/// A library's cue sheets (none when they can't be read).
+fn cue_sheets(conn: &mut Conn, ns: &str) -> Vec<libvork::RecordView> {
+    match conn.call(Request::Query { ns: ns.into(), terms: vec!["has:cue.tracks".into()], at: None }) {
+        Ok(Response::Records { records }) => records,
+        _ => vec![],
+    }
+}
+
 /// One of a library's albums, by its key.
 fn find_album(conn: &mut Conn, ns: &str, key: &str) -> Result<(Album, Vec<libvork::RecordView>), (u16, String)> {
     let records = match conn.call(Request::Query { ns: ns.into(), terms: vec!["has:audio.album".into()], at: None }).map_err(|e| (400, e))? {
         Response::Records { records } => records,
         _ => return Err((400, "no such library".into())),
     };
-    let album = albums(&records).into_iter().find(|a| a.key == key).ok_or((400, "no such album".to_string()))?;
+    let mut found = albums(&records);
+    crate::album::find_wholes(&mut found, &cue_sheets(conn, ns));
+    let album = found.into_iter().find(|a| a.key == key).ok_or((400, "no such album".to_string()))?;
     Ok((album, records))
 }
 
@@ -204,7 +214,10 @@ fn fetch(conn: &mut Conn, ns: &str) -> Result<(Vec<Album>, Vec<crate::video::Vid
     };
     let tracks = query("has:audio.album")?;
     let videos = query("type^=video/")?;
-    Ok((albums(&tracks), crate::video::videos(&videos)))
+    let cues = query("has:cue.tracks")?;
+    let mut found = albums(&tracks);
+    crate::album::find_wholes(&mut found, &cues);
+    Ok((found, crate::video::videos(&videos)))
 }
 
 /// A person saying the match they saw is right (`{"ns","kind","key","source"}`).
@@ -367,7 +380,7 @@ mod tests {
                 extracted: true,
             })
             .collect();
-        Album { key: "/A/Album\0album".into(), title: "Album".into(), artist: "Artist".into(), tracks }
+        Album { key: "/A/Album\0album".into(), title: "Album".into(), artist: "Artist".into(), tracks, whole: None }
     }
 
     #[test]

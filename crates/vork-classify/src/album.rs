@@ -40,6 +40,86 @@ pub struct Album {
     pub title: String,
     pub artist: String,
     pub tracks: Vec<Track>,
+    /// A whole album in its one file: its tracks as a cue sheet or the
+    /// file's name says them (matched as these, written to the file).
+    pub whole: Option<Vec<Part>>,
+}
+
+/// One track of a whole album in one file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Part {
+    pub title: Option<String>,
+    pub secs: Option<u32>,
+}
+
+/// Albums that are one file found as whole albums: by a cue sheet beside
+/// the file (`cue.tracks`, from vork-extractd), or by the file's name
+/// listing several tracks (`… - 01 - A + B + C.flac`) or its length (20
+/// minutes or more). Their title and artist then come from the sheet, or
+/// else from the folders (`Artist/Title (1999)/`), not the file's tags.
+pub fn find_wholes(albums: &mut [Album], cues: &[RecordView]) {
+    let stem = |f: &str| f.rsplit_once('.').map_or(f, |(s, _)| s).to_lowercase();
+    for a in albums.iter_mut().filter(|a| a.tracks.len() == 1) {
+        let t = &a.tracks[0];
+        let Some((folder, file)) = t.path.rsplit_once('/') else { continue };
+        let here: Vec<&RecordView> = cues.iter().filter(|c| text(c, "path").and_then(|p| p.rsplit_once('/')).is_some_and(|(f, _)| f == folder)).collect();
+        // The sheet naming this file (often as the `.wav` it was ripped to), or the folder's only one.
+        let sheet = here.iter().find(|c| text(c, "cue.file").is_some_and(|f| stem(f) == stem(file))).or(if here.len() == 1 { here.first() } else { None });
+        if let Some(c) = sheet {
+            let starts: Vec<(String, u64)> = text(c, "cue.tracks")
+                .and_then(|j| serde_json::from_str::<Vec<serde_json::Value>>(j).ok())
+                .unwrap_or_default()
+                .iter()
+                .map(|v| (v["title"].as_str().unwrap_or_default().to_string(), v["start"].as_u64().unwrap_or_default()))
+                .collect();
+            if starts.len() >= 2 {
+                let end = t.secs.map(|s| s as u64 * 1000);
+                let parts = starts
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (title, start))| {
+                        let next = starts.get(i + 1).map(|(_, s)| *s).or(end);
+                        Part { title: Some(title.clone()).filter(|t| !t.trim().is_empty()), secs: next.filter(|n| n > start).map(|n| ((n - start + 500) / 1000) as u32) }
+                    })
+                    .collect();
+                let (title, artist) = (text(c, "cue.title").map(str::to_string), text(c, "cue.performer").map(str::to_string));
+                a.whole = Some(parts);
+                a.title = title.unwrap_or_else(|| folder_title(folder));
+                if let Some(p) = artist {
+                    a.artist = p;
+                }
+                continue;
+            }
+        }
+        let listed = listed_parts(file);
+        if listed.len() >= 2 || t.secs.is_some_and(|s| s >= 20 * 60) {
+            a.whole = Some(listed.into_iter().map(|title| Part { title: Some(title), secs: None }).collect());
+            a.title = folder_title(folder);
+            if let Some(artist) = folder.rsplit_once('/').and_then(|(parent, _)| parent.rsplit('/').next()).filter(|n| !n.is_empty()) {
+                a.artist = artist.to_string();
+            }
+        }
+    }
+}
+
+/// An album folder's name without its year: `Title (1999)` → `Title`.
+fn folder_title(folder: &str) -> String {
+    let name = folder.rsplit('/').next().unwrap_or_default().trim();
+    let bare = name.strip_suffix(')').and_then(|n| n.rsplit_once(" (")).or_else(|| name.strip_suffix(']').and_then(|n| n.rsplit_once(" [")));
+    match bare {
+        Some((title, year)) if year.len() == 4 && year.chars().all(|c| c.is_ascii_digit()) => title.trim().to_string(),
+        _ => name.to_string(),
+    }
+}
+
+/// The tracks a file's name lists: `… - 01 - A + B + C.flac` → A, B, C.
+fn listed_parts(file: &str) -> Vec<String> {
+    let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
+    let pieces: Vec<&str> = stem.split(" - ").collect();
+    let Some(at) = pieces.iter().rposition(|p| !p.is_empty() && p.len() <= 3 && p.chars().all(|c| c.is_ascii_digit())) else { return vec![] };
+    let rest = pieces[at + 1..].join(" - ");
+    let titles: Vec<String> = rest.split(" + ").map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect();
+    if titles.len() >= 2 { titles } else { vec![] }
 }
 
 pub(crate) fn text<'a>(r: &'a RecordView, key: &str) -> Option<&'a str> {
@@ -149,7 +229,7 @@ pub fn albums(records: &[RecordView]) -> Vec<Album> {
             });
             // The key without the album artist: stable if tags gain one.
             let key = key.rsplit_once('\0').map_or(key.clone(), |(k, _)| k.to_string());
-            Album { key, title: first.album.clone(), artist, tracks }
+            Album { key, title: first.album.clone(), artist, tracks, whole: None }
         })
         .collect()
 }
@@ -242,5 +322,46 @@ mod tests {
         let t = track(&r).unwrap();
         assert_eq!((t.number, t.disc, t.secs, t.mb_release.as_deref()), (1, 1, Some(293), Some("abc")));
         assert!(track(&rec("id2", &[("path", s("/x.flac"))])).is_none());
+    }
+
+    fn cue_rec(id: &str, path: &str, file: &str, starts: &[u64]) -> RecordView {
+        let tracks: Vec<String> = starts.iter().enumerate().map(|(i, s)| format!(r#"{{"n":{},"title":"Part {}","performer":"Band","start":{s}}}"#, i + 1, i + 1)).collect();
+        rec(id, &[("path", s(path)), ("cue.file", s(file)), ("cue.title", s("Real Title")), ("cue.performer", s("Band")), ("cue.tracks", s(&format!("[{}]", tracks.join(","))))])
+    }
+    fn one_file(path: &str, secs: i64) -> RecordView {
+        rec("f", &[("path", s(path)), ("audio.album", s("Sony Music Japan Mini LP)")), ("audio.artist", s("Band")), ("duration", i(secs)), ("extracted", s("x"))])
+    }
+
+    #[test]
+    fn whole_album_from_its_cue() {
+        let mut a = albums(&[one_file("/Band/Real Title (1999)/Band - Real Title.flac", 600)]);
+        find_wholes(&mut a, &[cue_rec("c", "/Band/Real Title (1999)/Band - Real Title.cue", "Band - Real Title.wav", &[0, 200_000, 410_000])]);
+        let parts = a[0].whole.as_ref().expect("a whole album");
+        assert_eq!(parts.iter().map(|p| p.secs).collect::<Vec<_>>(), [Some(200), Some(210), Some(190)]);
+        assert_eq!(parts[1].title.as_deref(), Some("Part 2"));
+        assert_eq!((a[0].title.as_str(), a[0].artist.as_str()), ("Real Title", "Band"));
+    }
+
+    #[test]
+    fn whole_album_without_a_cue_from_its_name() {
+        let mut a = albums(&[one_file("/Beggars Opera/Get Your Dog Off Me! (1973)/Beggars Opera - Get Your Dog Off Me! - 01 - Get Your Dog Off Me + Working Man + La Di-Da.flac", 2831)]);
+        find_wholes(&mut a, &[]);
+        let parts = a[0].whole.as_ref().expect("a whole album");
+        assert_eq!(parts.iter().map(|p| p.title.as_deref()).collect::<Vec<_>>(), [Some("Get Your Dog Off Me"), Some("Working Man"), Some("La Di-Da")]);
+        assert!(parts.iter().all(|p| p.secs.is_none()));
+        assert_eq!((a[0].title.as_str(), a[0].artist.as_str()), ("Get Your Dog Off Me!", "Beggars Opera"));
+        // Long, its name not a list: a whole album with nothing known of its tracks.
+        let mut a = albums(&[one_file("/Kansas/Leftoverture (1976)/Kansas - Leftoverture - 01 - Opus Insert...Carry On Wayward Son.mp3", 3531)]);
+        find_wholes(&mut a, &[]);
+        assert_eq!(a[0].whole, Some(vec![]));
+        assert_eq!(a[0].title, "Leftoverture");
+    }
+
+    #[test]
+    fn a_lone_short_track_is_not_a_whole_album() {
+        let mut a = albums(&[one_file("/Band/Single (2001)/01 Song.flac", 240)]);
+        find_wholes(&mut a, &[cue_rec("c", "/Other/Album/x.cue", "x.wav", &[0, 1000])]);
+        assert_eq!(a[0].whole, None);
+        assert_eq!(a[0].title, "Sony Music Japan Mini LP)");
     }
 }

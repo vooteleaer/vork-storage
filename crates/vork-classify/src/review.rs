@@ -170,7 +170,7 @@ mod tests {
         }
     }
     fn album(key: &str, tracks: Vec<Track>) -> Album {
-        Album { key: key.into(), title: key.into(), artist: "A".into(), tracks }
+        Album { key: key.into(), title: key.into(), artist: "A".into(), tracks, whole: None }
     }
     fn video(id: &str, matched: Option<f64>, source: Option<&str>) -> Video {
         Video { id: id.into(), path: format!("/Movies/{id}.mkv"), what: What::Film { title: id.into(), year: None }, by_person: false, source: source.map(str::to_string), checked: Some(1), matched }

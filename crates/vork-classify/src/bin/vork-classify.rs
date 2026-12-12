@@ -63,9 +63,16 @@ fn scan(conn: &mut Conn, cats: &Cats, ns: &str, again: bool) -> Result<(usize, u
         Response::Records { records } => records,
         _ => return Ok((0, 0)),
     };
+    // Cue sheets, for albums that are one file.
+    let cues = match conn.call(Request::Query { ns: ns.into(), terms: vec!["has:cue.tracks".into()], at: None })? {
+        Response::Records { records } => records,
+        _ => vec![],
+    };
+    let mut found = albums(&records);
+    vork_classify::album::find_wholes(&mut found, &cues);
     let now = vork_classify::write::now_ms();
     let (mut done, mut failed) = (0, 0);
-    for album in albums(&records) {
+    for album in found {
         let checked = if again { None } else { album.tracks.iter().filter_map(|t| t.checked).min() };
         let score = album.tracks.iter().filter(|t| !t.by_person).filter_map(|t| t.matched).reduce(f64::min);
         if !needs_work(&album, checked, now, score) {

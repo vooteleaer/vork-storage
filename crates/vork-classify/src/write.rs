@@ -37,7 +37,12 @@ pub fn decide(album: &Album, cat: &dyn Catalogue) -> Result<Outcome, String> {
             Err(e) => return Err(e),
         }
     }
-    let mut ids = cat.search(&album.artist, &album.title, Some(album.tracks.len()))?;
+    let count = match &album.whole {
+        Some(parts) if !parts.is_empty() => Some(parts.len()),
+        Some(_) => None,
+        None => Some(album.tracks.len()),
+    };
+    let mut ids = cat.search(&album.artist, &album.title, count)?;
     if ids.is_empty() {
         // Part of an album, or tracks added: any edition, scored lower.
         ids = cat.search(&album.artist, &album.title, None)?;
@@ -153,6 +158,10 @@ pub(crate) fn with_block(r: &RecordView, key: &str, cap: &str) -> (Vec<String>, 
 /// then, when both have as many tracks, the same place (lengths were
 /// scored so); else the same disc and number. None: it has none.
 fn partners<'a>(album: &Album, release: &'a Release) -> Vec<Option<&'a ReleaseTrack>> {
+    // A whole album in one file is none of its tracks.
+    if album.whole.is_some() {
+        return vec![None; album.tracks.len()];
+    }
     let mut theirs: Vec<&ReleaseTrack> = release.tracks.iter().collect();
     theirs.sort_by_key(|t| (t.disc, t.number));
     let same_count = theirs.len() == album.tracks.len();
@@ -318,7 +327,7 @@ mod tests {
                 extracted: true,
             })
             .collect();
-        Album { key: "/A/Album\0album".into(), title: "Album".into(), artist: "Artist".into(), tracks }
+        Album { key: "/A/Album\0album".into(), title: "Album".into(), artist: "Artist".into(), tracks, whole: None }
     }
 
     fn release(id: &str, count: u32) -> Release {
@@ -659,5 +668,18 @@ mod tests {
         assert_eq!(set_attr(&st[0], "media.source"), Some(AttrValue::Str("discogs:release/rel-ok".into())));
         assert_eq!(set_attr(&st[0], "media.recording"), Some(AttrValue::Str("discogs:recording/rec1".into())));
         assert_eq!(source("musicbrainz", "x"), "musicbrainz:release/x");
+    }
+
+    #[test]
+    fn a_whole_album_file_gets_no_tracks_title() {
+        let mut a = ten_track_album();
+        a.tracks.truncate(1);
+        a.whole = Some(vec![]);
+        let r = release("rel", 10);
+        let recs: Vec<RecordView> = a.tracks.iter().map(|t| RecordView { id: t.id.clone(), attrs: vec![], blocks: vec!["c".into()] }).collect();
+        let st = steps("musicbrainz", &a, &r, 0.8, None, &recs, false);
+        let TxStep::Set { attrs, unset, .. } = &st[0] else { panic!() };
+        assert!(!attrs.iter().any(|(k, _)| k == "media.title"));
+        assert!(unset.contains(&"media.title".to_string()));
     }
 }
