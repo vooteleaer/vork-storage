@@ -62,16 +62,28 @@ pub fn find_wholes(albums: &mut [Album], cues: &[RecordView]) {
     for a in albums.iter_mut().filter(|a| a.tracks.len() == 1) {
         let t = &a.tracks[0];
         let Some((folder, file)) = t.path.rsplit_once('/') else { continue };
-        let here: Vec<&RecordView> = cues.iter().filter(|c| text(c, "path").and_then(|p| p.rsplit_once('/')).is_some_and(|(f, _)| f == folder)).collect();
-        // The sheet naming this file (often as the `.wav` it was ripped to), or the folder's only one.
-        let sheet = here.iter().find(|c| text(c, "cue.file").is_some_and(|f| stem(f) == stem(file))).or(if here.len() == 1 { here.first() } else { None });
-        if let Some(c) = sheet {
-            let starts: Vec<(String, u64)> = text(c, "cue.tracks")
-                .and_then(|j| serde_json::from_str::<Vec<serde_json::Value>>(j).ok())
-                .unwrap_or_default()
-                .iter()
-                .map(|v| (v["title"].as_str().unwrap_or_default().to_string(), v["start"].as_u64().unwrap_or_default()))
-                .collect();
+        // Sheets in its folder, with their tracks; one whose tracks start past the file's end isn't its.
+        let here: Vec<(&RecordView, Vec<(String, u64)>)> = cues
+            .iter()
+            .filter(|c| text(c, "path").and_then(|p| p.rsplit_once('/')).is_some_and(|(f, _)| f == folder))
+            .map(|c| (c, sheet_tracks(c)))
+            .filter(|(_, st)| st.len() >= 2 && t.secs.is_none_or(|s| st.last().is_some_and(|(_, at)| *at < s as u64 * 1000)))
+            .collect();
+        let own_name = |c: &RecordView| text(c, "path").and_then(|p| p.rsplit('/').next()).map(stem).unwrap_or_default();
+        // The sheet naming this file (or named as it), the folder's only one,
+        // or the one whose name is most like the file's (files renamed since).
+        let sheet = here
+            .iter()
+            .find(|(c, _)| text(c, "cue.file").is_some_and(|f| stem(f) == stem(file)) || own_name(c) == stem(file))
+            .or(if here.len() == 1 { here.first() } else { None })
+            .or_else(|| {
+                here.iter()
+                    .map(|h| (crate::vmatch::likeness(&own_name(h.0), &stem(file)), h))
+                    .filter(|(l, _)| *l > 0.0)
+                    .max_by(|a, b| a.0.total_cmp(&b.0))
+                    .map(|(_, h)| h)
+            });
+        if let Some((c, starts)) = sheet {
             if starts.len() >= 2 {
                 let end = t.secs.map(|s| s as u64 * 1000);
                 let parts = starts
@@ -100,6 +112,16 @@ pub fn find_wholes(albums: &mut [Album], cues: &[RecordView]) {
             }
         }
     }
+}
+
+/// A cue sheet's tracks: (title, start in ms).
+fn sheet_tracks(c: &RecordView) -> Vec<(String, u64)> {
+    text(c, "cue.tracks")
+        .and_then(|j| serde_json::from_str::<Vec<serde_json::Value>>(j).ok())
+        .unwrap_or_default()
+        .iter()
+        .map(|v| (v["title"].as_str().unwrap_or_default().to_string(), v["start"].as_u64().unwrap_or_default()))
+        .collect()
 }
 
 /// An album folder's name without its year: `Title (1999)` → `Title`.
@@ -363,5 +385,22 @@ mod tests {
         find_wholes(&mut a, &[cue_rec("c", "/Other/Album/x.cue", "x.wav", &[0, 1000])]);
         assert_eq!(a[0].whole, None);
         assert_eq!(a[0].title, "Sony Music Japan Mini LP)");
+    }
+
+    #[test]
+    fn a_renamed_file_finds_its_sheet() {
+        // Lidarr renamed the files; the sheets still name the rip's.
+        let file = one_file("/Band/Live (2001)/Band - Live - 02 - Second Night.flac", 600);
+        let cues = [
+            cue_rec("c1", "/Band/Live (2001)/Band Live CD1 First Night.cue", "CDImage.wav", &[0, 200_000]),
+            cue_rec("c2", "/Band/Live (2001)/Band Live CD2 Second Night.cue", "CDImage.wav", &[0, 300_000, 400_000]),
+        ];
+        let mut a = albums(&[file]);
+        find_wholes(&mut a, &cues);
+        assert_eq!(a[0].whole.as_ref().map(Vec::len), Some(3), "the sheet whose name is most like the file's");
+        // A sheet whose tracks start past the file's end isn't its.
+        let mut a = albums(&[one_file("/Band/Live (2001)/Band - Live - 02 - Second Night.flac", 350)]);
+        find_wholes(&mut a, &cues);
+        assert_eq!(a[0].whole.as_ref().map(Vec::len), Some(2));
     }
 }
