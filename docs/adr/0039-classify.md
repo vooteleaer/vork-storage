@@ -104,3 +104,23 @@ The second scraper, `tmdb` ("TMDB (films and series)"), is ticked per library li
 - **What is written**, beside `media.match`, `media.checked`, `media.by` as for music: `media.kind` = `movie` or `episode`; `media.title`, `media.year`, `media.overview`; `media.source` = `tmdb:movie/<id>` or `tmdb:tv/<id>/season/<n>/episode/<m>`; `media.imdb` (`tt…`) for films; for episodes `media.series`, `media.series.source` (`tmdb:tv/<id>`), `media.season`, `media.episode`; the poster (the series' for an episode) as a block, `block:poster`, stored once and shared by every record that shows it.
 - **Rate:** at most 4 requests a second (TMDB allows far more); a series' seasons are fetched once a pass.
 - Search and choosing by hand (`/search`, `/choose`) stay albums-only for now; videos get them with the review page.
+
+## Addendum 2026-12-12: review
+
+The page on port 8743 has a second tab, **Review**: for a library with a
+scraper chosen, every album or video whose match is under 0.9, and every
+one nothing was found for (looked for, no `media.source`), the least sure
+first. What a person chose is never listed.
+
+- `GET /review?ns=` lists them (one query for tracks, one for videos).
+- `POST /confirm {"ns","kind","key"}`: the current match becomes the
+  person's (`media.by = "person"`, `media.match = 1`) on each track or the
+  video that has one; refused when there is no match.
+- `GET /search` and `POST /choose` take `video=<record id>` as well as
+  `album=<key>`: TMDB films or series (`as=film|series`, or what the path
+  says), scored like a pass scores them. A series chosen for an episode
+  takes the file's season and episode numbers; a film may be chosen for
+  any video. The choice is written as the person's, with its poster.
+- Covers and catalogue links on the page are loaded by the browser from
+  Cover Art Archive, MusicBrainz and TMDB: nothing is stored for them,
+  and the node makes no extra requests.

@@ -16,7 +16,23 @@
   .other { color: #666; font-size: .85rem; margin-top: .4rem; }
   .status { font-size: .85rem; color: #2a7a2a; margin-left: .5rem; }
   .status.err { color: #b00020; }
+  nav { display: flex; gap: .25rem; margin: 0 0 1rem; }
+  nav button { font: inherit; border: 1px solid #ccc; background: #fff; border-radius: 6px; padding: .3rem .9rem; cursor: pointer; }
+  nav button.on { background: #1d1d1f; color: #fff; border-color: #1d1d1f; }
+  .row { background: #fff; border: 1px solid #ddd; border-radius: 8px; padding: .6rem .8rem; margin-bottom: .5rem; display: grid; grid-template-columns: 64px 1fr; gap: .4rem .8rem; }
+  .row img, .row .noimg { width: 64px; height: 64px; object-fit: cover; border-radius: 4px; background: #eee; }
+  .score { font-weight: 600; font-variant-numeric: tabular-nums; }
+  .score.none { color: #b00020; }
+  .path { font: 12px ui-monospace, monospace; color: #777; overflow-wrap: anywhere; }
+  .acts { display: flex; gap: .4rem; flex-wrap: wrap; margin-top: .3rem; align-items: center; }
+  .acts button, .found button { font: inherit; font-size: .85rem; padding: .15rem .6rem; border-radius: 5px; border: 1px solid #bbb; background: #f4f4f4; cursor: pointer; }
+  .found { grid-column: 1 / -1; border-top: 1px solid #eee; padding-top: .4rem; }
+  .found .cand { display: flex; gap: .6rem; align-items: center; padding: .2rem 0; }
+  .found input[type=search] { font: inherit; padding: .15rem .4rem; width: 16rem; max-width: 100%; }
+  select { font: inherit; padding: .15rem .3rem; }
   @media (prefers-color-scheme: dark) {
+    nav button { background: #222; color: #eee; border-color: #444; } nav button.on { background: #eee; color: #111; }
+    .row { background: #222; border-color: #333; } .acts button, .found button { background: #333; color: #eee; border-color: #555; } .found { border-color: #333; }
     body { background: #161618; color: #eee; } .lib { background: #222; border-color: #333; }
     p.lead, .other { color: #aaa; } .ro { background: #4a3a10; color: #ffd98a; }
   }
@@ -24,8 +40,16 @@
 </head>
 <body>
 <h1>vork-classify</h1>
+<nav><button id="tab-libs" class="on">Libraries</button><button id="tab-review">Review</button></nav>
+<section id="libs-view">
 <p class="lead">Which libraries are matched with which catalogues. Every chosen scraper tries each album; the highest score is written. Libraries this program can only read are left alone.</p>
 <div id="libs">Loading…</div>
+</section>
+<section id="review-view" hidden>
+<p class="lead">Matches under 0.9 and what nothing was found for, the least sure first. “Correct” keeps the match as yours; “Search” finds others. What you choose is never changed by the program.</p>
+<p><select id="review-lib"></select> <span id="review-count" class="status"></span></p>
+<div id="review">Loading…</div>
+</section>
 <script>
 const $ = (t, p = {}, ...c) => { const e = Object.assign(document.createElement(t), p); e.append(...c); return e; };
 async function load() {
@@ -70,6 +94,114 @@ async function load() {
   }
 }
 load();
+
+// --- Review ---
+let libsData = null;
+const post = async (url, body) => {
+  const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const a = await r.json();
+  if (!r.ok) throw new Error(a.error || r.status);
+  return a;
+};
+const get = async url => { const r = await fetch(url); const a = await r.json(); if (!r.ok) throw new Error(a.error || r.status); return a; };
+function link(source) {
+  const m = /^musicbrainz:release\/(.+)$/.exec(source || '');
+  if (m) return ['https://musicbrainz.org/release/' + m[1], 'MusicBrainz'];
+  const t = /^tmdb:(movie|tv)\/(\d+)/.exec(source || '');
+  if (t) return ['https://www.themoviedb.org/' + t[1] + '/' + t[2], 'TMDB'];
+  return null;
+}
+function cover(source) {
+  const m = /^musicbrainz:release\/(.+)$/.exec(source || '');
+  if (!m) return $('div', { className: 'noimg' });
+  const img = $('img', { loading: 'lazy', alt: '', src: 'https://coverartarchive.org/release/' + m[1] + '/front-250' });
+  img.onerror = () => img.replaceWith($('div', { className: 'noimg' }));
+  return img;
+}
+async function showTab(review) {
+  document.getElementById('tab-libs').classList.toggle('on', !review);
+  document.getElementById('tab-review').classList.toggle('on', review);
+  document.getElementById('libs-view').hidden = review;
+  document.getElementById('review-view').hidden = !review;
+  if (!review) return;
+  const sel = document.getElementById('review-lib');
+  if (!sel.options.length) {
+    try { libsData = await get('/settings'); } catch (e) { document.getElementById('review').textContent = 'Could not load: ' + e.message; return; }
+    const libs = libsData.libraries.filter(l => l.writable && l.tasks.some(t => t.type === 'scraper'));
+    if (!libs.length) { document.getElementById('review').textContent = 'No library has a scraper chosen.'; return; }
+    for (const l of libs) sel.append($('option', { value: l.name }, l.name));
+    sel.onchange = loadReview;
+  }
+  loadReview();
+}
+document.getElementById('tab-libs').onclick = () => showTab(false);
+document.getElementById('tab-review').onclick = () => showTab(true);
+
+async function loadReview() {
+  const ns = document.getElementById('review-lib').value;
+  const box = document.getElementById('review');
+  const count = document.getElementById('review-count');
+  box.textContent = 'Loading…'; count.textContent = '';
+  let items;
+  try { items = await get('/review?ns=' + encodeURIComponent(ns)); } catch (e) { box.textContent = 'Could not load: ' + e.message; return; }
+  box.textContent = '';
+  const left = () => { count.textContent = box.children.length ? box.children.length + ' to look at' : 'Nothing to look at'; };
+  for (const it of items) box.append(reviewRow(ns, it, left));
+  left();
+}
+
+function reviewRow(ns, it, left) {
+  const status = $('span', { className: 'status' });
+  const fail = e => { status.className = 'status err'; status.textContent = e.message; };
+  const score = it.score == null ? $('span', { className: 'score none' }, 'not found') : $('span', { className: 'score' }, it.score.toFixed(2));
+  const l = link(it.source);
+  const what = it.kind === 'album' ? `${it.artist ? it.artist + ' – ' : ''}${it.title} · ${it.tracks} track${it.tracks === 1 ? '' : 's'}` : it.title;
+  const acts = $('div', { className: 'acts' });
+  const row = $('div', { className: 'row' });
+  const done = () => { row.remove(); left(); };
+  if (it.source) {
+    const ok = $('button', {}, 'Correct');
+    ok.onclick = async () => { ok.disabled = true; try { await post('/confirm', { ns, kind: it.kind, key: it.key }); done(); } catch (e) { ok.disabled = false; fail(e); } };
+    acts.append(ok);
+  }
+  const find = $('button', {}, 'Search');
+  acts.append(find, status);
+  const body = $('div', {}, $('div', {}, score, ' ', what, ...(l ? [' · ', $('a', { href: l[0], target: '_blank', rel: 'noopener' }, l[1])] : [])), $('div', { className: 'path' }, it.path), acts);
+  row.append(cover(it.source), body);
+  let panel = null;
+  find.onclick = () => {
+    if (panel) { panel.remove(); panel = null; return; }
+    const q = $('input', { type: 'search', placeholder: it.kind === 'album' ? 'artist or title' : 'title', value: '' });
+    const as = it.kind === 'video' ? $('select', {}, $('option', { value: '' }, 'as named'), $('option', { value: 'film' }, 'a film'), $('option', { value: 'series' }, 'a series')) : null;
+    const go = $('button', {}, 'Search');
+    const list = $('div', {}, 'Searching…');
+    panel = $('div', { className: 'found' }, $('div', { className: 'acts' }, q, as || '', go), list);
+    row.append(panel);
+    const run = async () => {
+      list.textContent = 'Searching…';
+      const p = new URLSearchParams({ ns, q: q.value });
+      if (it.kind === 'album') p.set('album', it.key); else { p.set('video', it.key); p.set('as', as.value); }
+      let found;
+      try { found = await get('/search?' + p); } catch (e) { list.textContent = 'Search failed: ' + e.message; return; }
+      list.textContent = found.length ? '' : 'Nothing found.';
+      for (const f of found) {
+        const pick = $('button', {}, 'Choose');
+        const fl = link(f.source);
+        const extra = it.kind === 'album' ? ` · ${f.artist} · ${f.tracks} tracks` : '';
+        pick.onclick = async () => {
+          pick.disabled = true;
+          const body = it.kind === 'album' ? { ns, album: it.key, source: f.source } : { ns, video: it.key, source: f.source };
+          try { await post('/choose', body); done(); } catch (e) { pick.disabled = false; fail(e); }
+        };
+        list.append($('div', { className: 'cand' }, $('span', { className: 'score' }, f.score.toFixed(2)), $('span', {}, `${f.title}${f.year ? ' (' + f.year + ')' : ''}${extra}`), fl ? $('a', { href: fl[0], target: '_blank', rel: 'noopener' }, fl[1]) : '', pick));
+      }
+    };
+    go.onclick = run;
+    q.onkeydown = e => { if (e.key === 'Enter') run(); };
+    run();
+  };
+  return row;
+}
 </script>
 </body>
 </html>
