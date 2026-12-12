@@ -2,7 +2,9 @@
 //! or videos nothing was found for, the least sure first (ADR-0039).
 
 use crate::album::Album;
+use crate::tmdb::VideoCatalogue;
 use crate::video::{Video, What};
+use crate::vmatch::{episode_pick, film_score, series_score, VOutcome};
 use crate::write::SURE;
 use libvork::{AttrValue, TxStep};
 use serde_json::{json, Value};
@@ -72,6 +74,67 @@ pub fn confirm_steps(albums: &[Album], videos: &[Video], kind: &str, key: &str) 
         return Err("no match to confirm".into());
     }
     Ok(ids.into_iter().map(mark).collect())
+}
+
+/// Films or series that may be video `v`, scored against it, best first
+/// (at most 10). `as_`: "film", "series", or "" for what its path says;
+/// `q`, when not blank, is searched for instead of the parsed name.
+pub fn video_search_answer(v: &Video, cat: &dyn VideoCatalogue, q: &str, as_: &str) -> Result<Value, String> {
+    let (film_name, series_name, year) = names(v);
+    let q = q.trim();
+    let series = match as_ {
+        "film" => false,
+        "series" => true,
+        _ => matches!(v.what, What::Episode { .. }),
+    };
+    let mut found: Vec<(f64, Value)> = if series {
+        let name = if q.is_empty() { series_name } else { q.to_string() };
+        cat.search_series(&name, year)?
+            .into_iter()
+            .take(ANSWERED)
+            .map(|s| (series_score(&name, year, &s), json!({"source": format!("{}:tv/{}", cat.name(), s.id), "title": s.name, "year": s.year})))
+            .collect()
+    } else {
+        let name = if q.is_empty() { film_name } else { q.to_string() };
+        cat.search_films(&name, year)?
+            .into_iter()
+            .take(ANSWERED)
+            .map(|f| (film_score(&name, year, &f), json!({"source": format!("{}:movie/{}", cat.name(), f.id), "title": f.title, "year": f.year})))
+            .collect()
+    };
+    found.sort_by(|a, b| b.0.total_cmp(&a.0));
+    Ok(Value::Array(found.into_iter().map(|(score, mut v)| { v["score"] = json!(score); v }).collect()))
+}
+
+/// The match a person chose for video `v` from a search's `source`.
+pub fn video_choice(v: &Video, cat: &dyn VideoCatalogue, source: &str) -> Result<VOutcome, String> {
+    let (film_name, series_name, year) = names(v);
+    let rest = source.strip_prefix(cat.name()).and_then(|r| r.strip_prefix(':')).ok_or("not a source of this scraper")?;
+    if let Some(id) = rest.strip_prefix("movie/") {
+        let film = cat.film(id.parse().map_err(|_| "a bad id")?)?;
+        let score = film_score(&film_name, year, &film);
+        return Ok(VOutcome::Film { film, score });
+    }
+    let id: u64 = rest.strip_prefix("tv/").ok_or("not a film or a series")?.parse().map_err(|_| "a bad id")?;
+    let What::Episode { season, episode, title, .. } = &v.what else { return Err("not an episode".into()) };
+    let series = cat.search_series(&series_name, year)?.into_iter().find(|s| s.id == id).map_or_else(
+        || crate::tmdb::Series { id, name: series_name.clone(), original_name: series_name.clone(), year: None, poster: None },
+        |s| s,
+    );
+    let found = cat.season(id, *season)?.ok_or("the series has no such season")?;
+    let (e, sure) = episode_pick(&found, *episode, title.as_deref()).ok_or("the season has no such episode")?;
+    Ok(VOutcome::Episode { score: 0.6 * series_score(&series_name, year, &series) + 0.4 * sure, episode: e.clone(), season: *season, series })
+}
+
+/// How many results a search answers with.
+const ANSWERED: usize = 10;
+
+/// A video's name as a film, as a series, and its year.
+fn names(v: &Video) -> (String, String, Option<i64>) {
+    match &v.what {
+        What::Film { title, year } => (title.clone(), title.clone(), *year),
+        What::Episode { series, year, title, .. } => (title.clone().unwrap_or_else(|| series.clone()), series.clone(), *year),
+    }
 }
 
 #[cfg(test)]
@@ -190,5 +253,71 @@ mod tests {
         let steps = confirm_steps(&[], &videos, "video", "Bean").unwrap();
         assert_eq!(steps.len(), 1);
         assert_eq!(set_keys(&steps[0]).0, "Bean");
+    }
+
+    use crate::tmdb::{Episode, Film, Season, Series};
+
+    struct FakeTmdb;
+    impl VideoCatalogue for FakeTmdb {
+        fn name(&self) -> &'static str { "tmdb" }
+        fn search_films(&self, title: &str, _: Option<i64>) -> Result<Vec<Film>, String> {
+            let f = |id, t: &str, y| Film { id, title: t.into(), original_title: t.into(), year: Some(y), overview: String::new(), poster: None, imdb: None };
+            Ok(match title { "Bean" => vec![f(2, "Bean: The Movie", 1997), f(1, "Bean", 1997)], _ => vec![] })
+        }
+        fn film(&self, id: u64) -> Result<Film, String> {
+            Ok(Film { id, title: "Bean".into(), original_title: "Bean".into(), year: Some(1997), overview: "Mr. Bean in America".into(), poster: Some("/b.jpg".into()), imdb: Some("tt0118689".into()) })
+        }
+        fn search_series(&self, name: &str, _: Option<i64>) -> Result<Vec<Series>, String> {
+            Ok(match name { "Mr. Bean" | "Bean" => vec![Series { id: 4327, name: "Mr. Bean".into(), original_name: "Mr. Bean".into(), year: Some(1990), poster: None }], _ => vec![] })
+        }
+        fn season(&self, series: u64, number: u32) -> Result<Option<Season>, String> {
+            Ok((series == 4327 && number == 1).then(|| Season { number: 1, episodes: vec![Episode { number: 3, title: "The Curse of Mr. Bean".into(), overview: String::new() }] }))
+        }
+        fn image(&self, _: &str) -> Result<Option<Vec<u8>>, String> { Ok(None) }
+    }
+    fn episode_video() -> Video {
+        Video { id: "e".into(), path: "/Series/Mr. Bean/Season 1/S01E03.mkv".into(), what: What::Episode { series: "Mr. Bean".into(), year: None, season: 1, episode: 3, title: None }, by_person: false, source: None, checked: Some(1), matched: None }
+    }
+
+    #[test]
+    fn video_search_ranks_films() {
+        let r = video_search_answer(&video("Bean", None, None), &FakeTmdb, "", "").unwrap();
+        let r = r.as_array().unwrap();
+        assert_eq!(r[0]["source"], "tmdb:movie/1", "the exact title first");
+        assert_eq!(r[0]["title"], "Bean");
+        assert!(r[0]["score"].as_f64().unwrap() > r[1]["score"].as_f64().unwrap());
+    }
+
+    #[test]
+    fn video_search_as_film_for_an_episode_path() {
+        let r = video_search_answer(&episode_video(), &FakeTmdb, "Bean", "film").unwrap();
+        assert!(r.as_array().unwrap().iter().all(|i| i["source"].as_str().unwrap().starts_with("tmdb:movie/")));
+        assert!(!r.as_array().unwrap().is_empty());
+        let r = video_search_answer(&episode_video(), &FakeTmdb, "", "").unwrap();
+        assert_eq!(r[0]["source"], "tmdb:tv/4327");
+    }
+
+    #[test]
+    fn video_choice_film() {
+        match video_choice(&episode_video(), &FakeTmdb, "tmdb:movie/1").unwrap() {
+            VOutcome::Film { film, .. } => assert_eq!(film.imdb.as_deref(), Some("tt0118689")),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn video_choice_episode_takes_the_files_numbers() {
+        match video_choice(&episode_video(), &FakeTmdb, "tmdb:tv/4327").unwrap() {
+            VOutcome::Episode { series, season, episode, .. } => {
+                assert_eq!((series.id, season, episode.number), (4327, 1, 3));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn video_choice_series_for_a_film_path_is_refused() {
+        assert_eq!(video_choice(&video("Bean", None, None), &FakeTmdb, "tmdb:tv/4327").unwrap_err(), "not an episode");
+        assert!(video_choice(&video("Bean", None, None), &FakeTmdb, "musicbrainz:release/x").is_err());
     }
 }

@@ -211,15 +211,16 @@ fn main() {
     // One of each scraper, shared, so each keeps to its service's rate.
     let ua = format!("vork-classify/{} ( https://github.com/vooteleaer/vork-storage )", env!("CARGO_PKG_VERSION"));
     let all: Vec<(String, Arc<dyn Catalogue + Send + Sync>)> = SCRAPERS.iter().filter_map(|(n, _)| scraper(n, &ua).map(|c| (n.to_string(), c))).collect();
-    let tmdb = tmdb_key.as_deref().map(|k| Tmdb::new(&ua, k));
+    let tmdb = tmdb_key.as_deref().map(|k| Arc::new(Tmdb::new(&ua, k)));
     let pick = |names: &[String]| -> Cats { names.iter().filter_map(|n| all.iter().find(|(k, _)| k == n).map(|(_, c)| c.clone())).collect() };
     // Saved settings wake the loop.
     let (wake, woken) = mpsc::channel::<()>();
     // Searches and choices from the owner's devices, on a connection of their own.
     if let Some(addr) = flag("--listen") {
         let (all, store, token, via, settings, wake) = (all.clone(), conn.store.clone(), conn.token.clone(), conn.via.clone(), settings_path.clone(), wake.clone());
+        let video: Option<Arc<dyn VideoCatalogue + Send + Sync>> = tmdb.clone().map(|t| t as Arc<dyn VideoCatalogue + Send + Sync>);
         std::thread::spawn(move || loop {
-            match Conn::connect(store.clone(), token.clone(), via.clone()).and_then(|c| vork_classify::serve::serve(&addr, c, all.clone(), settings.clone(), wake.clone())) {
+            match Conn::connect(store.clone(), token.clone(), via.clone()).and_then(|c| vork_classify::serve::serve(&addr, c, all.clone(), video.clone(), settings.clone(), wake.clone())) {
                 Ok(()) => break,
                 Err(e) => {
                     eprintln!("vork-classify: {e}");
@@ -268,7 +269,7 @@ fn main() {
             if scrapers.iter().any(|s| s == "tmdb") {
                 match &tmdb {
                     None => eprintln!("{ns}: TMDB chosen, but no key (--tmdb-key-file)"),
-                    Some(t) => match scan_videos(&mut conn, t, &ns, again) {
+                    Some(t) => match scan_videos(&mut conn, t.as_ref(), &ns, again) {
                         Ok((0, 0)) => {}
                         Ok((done, failed)) => eprintln!("{ns}: {done} video(s) looked at{}", if failed > 0 { format!(", {failed} to try again") } else { String::new() }),
                         Err(e) => eprintln!("{ns}: {e}"),

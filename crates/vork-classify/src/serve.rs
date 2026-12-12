@@ -3,6 +3,7 @@
 
 use crate::album::Album;
 use crate::catalogue::Catalogue;
+use crate::tmdb::VideoCatalogue;
 use crate::score::Release;
 use serde_json::{json, Value};
 use std::net::IpAddr;
@@ -167,6 +168,34 @@ fn find_album(conn: &mut Conn, ns: &str, key: &str) -> Result<(Album, Vec<libvor
     Ok((album, records))
 }
 
+/// One video of a library, and its record.
+fn one_video(conn: &mut Conn, ns: &str, id: &str) -> Result<(crate::video::Video, libvork::RecordView), (u16, String)> {
+    let r = conn.record(ns, id).ok_or((400u16, "no such video".to_string()))?;
+    let v = crate::video::video(&r).ok_or((400u16, "not a video".to_string()))?;
+    Ok((v, r))
+}
+
+/// A person's choice for a video (`{"ns","video","source"}`), written as theirs.
+fn choose_video(conn: &mut Conn, cat: Option<&(dyn VideoCatalogue + Send + Sync)>, body: &str) -> Result<Value, (u16, String)> {
+    let cat = cat.ok_or((400u16, "no TMDB key".to_string()))?;
+    let v: Value = serde_json::from_str(body).map_err(|e| (400, e.to_string()))?;
+    let field = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string).ok_or((400u16, format!("{k} missing")));
+    let (ns, id, source) = (field("ns")?, field("video")?, field("source")?);
+    let (video, _) = one_video(conn, &ns, &id)?;
+    let outcome = crate::review::video_choice(&video, cat, &source).map_err(|e| (400, e))?;
+    let poster_path = match &outcome {
+        crate::vmatch::VOutcome::Film { film, .. } => film.poster.clone(),
+        crate::vmatch::VOutcome::Episode { series, .. } => series.poster.clone(),
+        crate::vmatch::VOutcome::NotFound => None,
+    };
+    let poster = poster_path.and_then(|p| cat.image(&p).ok().flatten()).and_then(|data| conn.put(data, &id).ok());
+    let _writing = WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    let (_, now) = one_video(conn, &ns, &id)?;
+    let step = crate::vmatch::video_step(cat.name(), &outcome, poster.as_deref(), &now, true).ok_or((400u16, "nothing to write".to_string()))?;
+    conn.call(Request::Transaction { ns, steps: vec![step] }).map_err(|e| (502, e))?;
+    Ok(json!({"ok": true}))
+}
+
 /// A library's albums and videos, one query each.
 fn fetch(conn: &mut Conn, ns: &str) -> Result<(Vec<Album>, Vec<crate::video::Video>), (u16, String)> {
     let mut query = |term: &str| match conn.call(Request::Query { ns: ns.into(), terms: vec![term.into()], at: None }).map_err(|e| (400, e))? {
@@ -231,7 +260,7 @@ const PAGE: &str = include_str!("page.html");
 
 /// Answers the settings page, `/settings`, `/search` and `/choose` at
 /// `addr` until the program ends.
-pub fn serve(addr: &str, mut conn: Conn, all: Vec<(String, Arc<dyn Catalogue + Send + Sync>)>, settings: PathBuf, wake: mpsc::Sender<()>) -> Result<(), String> {
+pub fn serve(addr: &str, mut conn: Conn, all: Vec<(String, Arc<dyn Catalogue + Send + Sync>)>, video: Option<Arc<dyn VideoCatalogue + Send + Sync>>, settings: PathBuf, wake: mpsc::Sender<()>) -> Result<(), String> {
     let server = tiny_http::Server::http(addr).map_err(|e| format!("{addr}: {e}"))?;
     let header = tiny_http::Header::from_bytes("Content-Type", "application/json").expect("a header");
     let html = tiny_http::Header::from_bytes("Content-Type", "text/html; charset=utf-8").expect("a header");
@@ -256,6 +285,13 @@ pub fn serve(addr: &str, mut conn: Conn, all: Vec<(String, Arc<dyn Catalogue + S
                 Ok(s) => Ok(settings_answer(&s, &list(&mut conn))),
                 Err(e) => Err((500, e)),
             },
+            (tiny_http::Method::Get, "/search") if !param(&url, "video").is_empty() => {
+                let tmdb = video.as_deref().ok_or((400u16, "no TMDB key".to_string()));
+                tmdb.and_then(|cat| {
+                    let v = one_video(&mut conn, &param(&url, "ns"), &param(&url, "video"))?.0;
+                    crate::review::video_search_answer(&v, cat, &param(&url, "q"), &param(&url, "as")).map_err(|e| (502, e))
+                })
+            }
             (tiny_http::Method::Get, "/search") => {
                 let ns = param(&url, "ns");
                 let these = scrapers_of(&mut conn, &all, &settings, &ns);
@@ -264,6 +300,7 @@ pub fn serve(addr: &str, mut conn: Conn, all: Vec<(String, Arc<dyn Catalogue + S
             (tiny_http::Method::Get, "/review") => fetch(&mut conn, &param(&url, "ns")).map(|(a, v)| Value::Array(crate::review::review(&a, &v))),
             (tiny_http::Method::Post, "/choose" | "/settings" | "/confirm") if !json_body => Err((415, "JSON only".into())),
             (tiny_http::Method::Post, _) if read.is_err() => Err((400, "unreadable body".into())),
+            (tiny_http::Method::Post, "/choose") if serde_json::from_str::<Value>(&body).ok().is_some_and(|v| v.get("video").is_some()) => choose_video(&mut conn, video.as_deref(), &body),
             (tiny_http::Method::Post, "/choose") => choose(&mut conn, &cats, &body),
             (tiny_http::Method::Post, "/confirm") => confirm(&mut conn, &body),
             (tiny_http::Method::Post, "/settings") => save_settings(&mut conn, &settings, &body, &wake),
