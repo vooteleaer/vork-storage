@@ -14,3 +14,4 @@ pub mod libraries;
 pub mod video;
 pub mod tmdb;
 pub mod vmatch;
+pub mod review;
