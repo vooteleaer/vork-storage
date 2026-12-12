@@ -207,14 +207,14 @@ fn fetch(conn: &mut Conn, ns: &str) -> Result<(Vec<Album>, Vec<crate::video::Vid
     Ok((albums(&tracks), crate::video::videos(&videos)))
 }
 
-/// A person saying the current match is right (`{"ns","kind","key"}`).
+/// A person saying the match they saw is right (`{"ns","kind","key","source"}`).
 fn confirm(conn: &mut Conn, body: &str) -> Result<Value, (u16, String)> {
     let v: Value = serde_json::from_str(body).map_err(|e| (400, e.to_string()))?;
     let field = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string).ok_or((400u16, format!("{k} missing")));
-    let (ns, kind, key) = (field("ns")?, field("kind")?, field("key")?);
+    let (ns, kind, key, source) = (field("ns")?, field("kind")?, field("key")?, field("source")?);
     let _writing = WRITES.lock().unwrap_or_else(|e| e.into_inner());
     let (albums, videos) = fetch(conn, &ns)?;
-    let steps = crate::review::confirm_steps(&albums, &videos, &kind, &key).map_err(|e| (400, e))?;
+    let steps = crate::review::confirm_steps(&albums, &videos, &kind, &key, &source).map_err(|e| (if e.starts_with("changed") { 409 } else { 400 }, e))?;
     conn.call(Request::Transaction { ns, steps }).map_err(|e| (502, e))?;
     Ok(json!({"ok": true}))
 }

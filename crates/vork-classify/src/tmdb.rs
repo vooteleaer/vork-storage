@@ -49,6 +49,8 @@ pub trait VideoCatalogue {
     fn film(&self, id: u64) -> Result<Film, String>;
     /// Series that may be this one, best first.
     fn search_series(&self, name: &str, year: Option<i64>) -> Result<Vec<Series>, String>;
+    /// One series by its id, named in English as searches name it.
+    fn series(&self, id: u64) -> Result<Series, String>;
     /// A series' season; None when it hasn't that season.
     fn season(&self, series: u64, number: u32) -> Result<Option<Season>, String>;
     /// An image by its path; None when there is none.
@@ -118,13 +120,23 @@ pub fn parse_film(local: &str, english: Option<&str>) -> Result<Film, String> {
     Ok(f)
 }
 
+fn one_series(s: &Value) -> Series {
+    Series { id: s["id"].as_u64().unwrap_or_default(), name: string(s, "name"), original_name: string(s, "original_name"), year: year(s, "first_air_date"), poster: path(s, "poster_path") }
+}
+
+/// One series (`/tv/{id}`).
+pub fn parse_series(json_text: &str) -> Result<Series, String> {
+    let s = json(json_text)?;
+    Ok(one_series(&s))
+}
+
 pub fn parse_series_search(json_text: &str) -> Result<Vec<Series>, String> {
     let v = json(json_text)?;
     Ok(v["results"]
         .as_array()
         .map(|r| {
             r.iter()
-                .map(|s| Series { id: s["id"].as_u64().unwrap_or_default(), name: string(s, "name"), original_name: string(s, "original_name"), year: year(s, "first_air_date"), poster: path(s, "poster_path") })
+                .map(one_series)
                 .collect()
         })
         .unwrap_or_default())
@@ -240,6 +252,9 @@ impl VideoCatalogue for Tmdb {
         }
         Ok(found)
     }
+    fn series(&self, id: u64) -> Result<Series, String> {
+        parse_series(&self.get(&format!("tv/{id}"), "&language=en-US")?.ok_or_else(|| format!("TMDB has no series {id}"))?)
+    }
     fn season(&self, series: u64, number: u32) -> Result<Option<Season>, String> {
         match self.both(&format!("tv/{series}/season/{number}"), "")? {
             Some((local, english)) => parse_season(&local, Some(&english)).map(Some),
@@ -327,5 +342,11 @@ mod tests {
         let s = parse_season(&fixture("tmdb-season0-et.json"), Some(&fixture("tmdb-season0-en.json"))).unwrap();
         assert_eq!(s.number, 0);
         assert_eq!(s.episodes.iter().find(|e| e.number == 14).unwrap().title, "Happy Birthday Mr Bean");
+    }
+
+    #[test]
+    fn parses_one_series() {
+        let s = parse_series(r#"{"id": 77, "name": "The Real Name", "original_name": "Päris nimi", "first_air_date": "2001-05-02", "poster_path": "/r.jpg"}"#).unwrap();
+        assert_eq!((s.id, s.name.as_str(), s.original_name.as_str(), s.year, s.poster.as_deref()), (77, "The Real Name", "Päris nimi", Some(2001), Some("/r.jpg")));
     }
 }

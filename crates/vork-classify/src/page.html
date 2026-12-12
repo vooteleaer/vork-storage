@@ -161,7 +161,7 @@ function reviewRow(ns, it, left) {
   const done = () => { row.remove(); left(); };
   if (it.source) {
     const ok = $('button', {}, 'Correct');
-    ok.onclick = async () => { ok.disabled = true; try { await post('/confirm', { ns, kind: it.kind, key: it.key }); done(); } catch (e) { ok.disabled = false; fail(e); } };
+    ok.onclick = async () => { ok.disabled = true; try { await post('/confirm', { ns, kind: it.kind, key: it.key, source: it.source }); done(); } catch (e) { ok.disabled = false; fail(e); } };
     acts.append(ok);
   }
   const find = $('button', {}, 'Search');

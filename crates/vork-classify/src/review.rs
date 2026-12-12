@@ -51,7 +51,7 @@ pub fn review(albums: &[Album], videos: &[Video]) -> Vec<Value> {
 
 /// A person saying the current match is right: each open track, or the
 /// video, with a match becomes theirs.
-pub fn confirm_steps(albums: &[Album], videos: &[Video], kind: &str, key: &str) -> Result<Vec<TxStep>, String> {
+pub fn confirm_steps(albums: &[Album], videos: &[Video], kind: &str, key: &str, source: &str) -> Result<Vec<TxStep>, String> {
     let mark = |id: &str| TxStep::Set {
         id: id.to_string(),
         attrs: vec![("media.by".into(), AttrValue::Str("person".into())), ("media.match".into(), AttrValue::Float(1.0))],
@@ -62,11 +62,21 @@ pub fn confirm_steps(albums: &[Album], videos: &[Video], kind: &str, key: &str) 
     let ids: Vec<&str> = match kind {
         "album" => {
             let a = albums.iter().find(|a| a.key == key).ok_or("no such item")?;
-            a.tracks.iter().filter(|t| !t.by_person && t.source.is_some()).map(|t| t.id.as_str()).collect()
+            let open: Vec<_> = a.tracks.iter().filter(|t| !t.by_person && t.source.is_some()).collect();
+            // Only the match the person saw, on every open track.
+            if open.iter().any(|t| t.source.as_deref() != Some(source)) {
+                return Err("changed meanwhile, reload".into());
+            }
+            open.iter().map(|t| t.id.as_str()).collect()
         }
         "video" => {
             let v = videos.iter().find(|v| v.id == key).ok_or("no such item")?;
-            if v.by_person || v.source.is_none() { vec![] } else { vec![v.id.as_str()] }
+            match v.source.as_deref() {
+                _ if v.by_person => vec![],
+                None => vec![],
+                Some(s) if s != source => return Err("changed meanwhile, reload".into()),
+                Some(_) => vec![v.id.as_str()],
+            }
         }
         _ => return Err("no such item".into()),
     };
@@ -117,10 +127,7 @@ pub fn video_choice(v: &Video, cat: &dyn VideoCatalogue, source: &str) -> Result
     }
     let id: u64 = rest.strip_prefix("tv/").ok_or("not a film or a series")?.parse().map_err(|_| "a bad id")?;
     let What::Episode { season, episode, title, .. } = &v.what else { return Err("not an episode".into()) };
-    let series = cat.search_series(&series_name, year)?.into_iter().find(|s| s.id == id).map_or_else(
-        || crate::tmdb::Series { id, name: series_name.clone(), original_name: series_name.clone(), year: None, poster: None },
-        |s| s,
-    );
+    let series = cat.series(id)?;
     let found = cat.season(id, *season)?.ok_or("the series has no such season")?;
     let (e, sure) = episode_pick(&found, *episode, title.as_deref()).ok_or("the season has no such episode")?;
     Ok(VOutcome::Episode { score: 0.6 * series_score(&series_name, year, &series) + 0.4 * sure, episode: e.clone(), season: *season, series })
@@ -232,7 +239,7 @@ mod tests {
             track("h2", "/m/h", Some("musicbrainz:release/3"), Some(0.5), Some(1), false),
             track("h3", "/m/h", Some("musicbrainz:release/3"), Some(0.5), Some(1), false),
         ])];
-        let steps = confirm_steps(&albums, &[], "album", "half").unwrap();
+        let steps = confirm_steps(&albums, &[], "album", "half", "musicbrainz:release/3").unwrap();
         let ids: Vec<String> = steps.iter().map(|s| set_keys(s).0).collect();
         assert_eq!(ids, ["h2", "h3"]);
         for s in &steps {
@@ -243,14 +250,14 @@ mod tests {
     #[test]
     fn confirm_refuses_without_a_match() {
         let albums = vec![album("lost", vec![track("l1", "/m/lost", None, None, Some(1), false)])];
-        assert_eq!(confirm_steps(&albums, &[], "album", "lost").unwrap_err(), "no match to confirm");
-        assert_eq!(confirm_steps(&albums, &[], "album", "nope").unwrap_err(), "no such item");
+        assert_eq!(confirm_steps(&albums, &[], "album", "lost", "").unwrap_err(), "no match to confirm");
+        assert_eq!(confirm_steps(&albums, &[], "album", "nope", "").unwrap_err(), "no such item");
     }
 
     #[test]
     fn confirm_a_video() {
         let videos = vec![video("Bean", Some(0.61), Some("tmdb:movie/1"))];
-        let steps = confirm_steps(&[], &videos, "video", "Bean").unwrap();
+        let steps = confirm_steps(&[], &videos, "video", "Bean", "tmdb:movie/1").unwrap();
         assert_eq!(steps.len(), 1);
         assert_eq!(set_keys(&steps[0]).0, "Bean");
     }
@@ -270,8 +277,11 @@ mod tests {
         fn search_series(&self, name: &str, _: Option<i64>) -> Result<Vec<Series>, String> {
             Ok(match name { "Mr. Bean" | "Bean" => vec![Series { id: 4327, name: "Mr. Bean".into(), original_name: "Mr. Bean".into(), year: Some(1990), poster: None }], _ => vec![] })
         }
+        fn series(&self, id: u64) -> Result<Series, String> {
+            Ok(match id { 77 => Series { id, name: "The Real Name".into(), original_name: "The Real Name".into(), year: Some(2001), poster: Some("/r.jpg".into()) }, _ => Series { id, name: "Mr. Bean".into(), original_name: "Mr. Bean".into(), year: Some(1990), poster: None } })
+        }
         fn season(&self, series: u64, number: u32) -> Result<Option<Season>, String> {
-            Ok((series == 4327 && number == 1).then(|| Season { number: 1, episodes: vec![Episode { number: 3, title: "The Curse of Mr. Bean".into(), overview: String::new() }] }))
+            Ok(((series == 4327 || series == 77) && number == 1).then(|| Season { number: 1, episodes: vec![Episode { number: 3, title: "The Curse of Mr. Bean".into(), overview: String::new() }] }))
         }
         fn image(&self, _: &str) -> Result<Option<Vec<u8>>, String> { Ok(None) }
     }
@@ -319,5 +329,34 @@ mod tests {
     fn video_choice_series_for_a_film_path_is_refused() {
         assert_eq!(video_choice(&video("Bean", None, None), &FakeTmdb, "tmdb:tv/4327").unwrap_err(), "not an episode");
         assert!(video_choice(&video("Bean", None, None), &FakeTmdb, "musicbrainz:release/x").is_err());
+    }
+
+    #[test]
+    fn confirm_refuses_a_match_changed_meanwhile() {
+        let albums = vec![
+            album("a", vec![track("a1", "/m/a", Some("musicbrainz:release/3"), Some(0.5), Some(1), false)]),
+            album("mixed", vec![
+                track("m1", "/m/m", Some("musicbrainz:release/3"), Some(0.5), Some(1), false),
+                track("m2", "/m/m", Some("musicbrainz:release/4"), Some(0.5), Some(1), false),
+            ]),
+        ];
+        assert_eq!(confirm_steps(&albums, &[], "album", "a", "musicbrainz:release/9").unwrap_err(), "changed meanwhile, reload");
+        assert_eq!(confirm_steps(&albums, &[], "album", "mixed", "musicbrainz:release/3").unwrap_err(), "changed meanwhile, reload");
+        let videos = vec![video("Bean", Some(0.61), Some("tmdb:movie/1"))];
+        assert_eq!(confirm_steps(&[], &videos, "video", "Bean", "tmdb:movie/2").unwrap_err(), "changed meanwhile, reload");
+    }
+
+    #[test]
+    fn video_choice_series_takes_the_chosen_series() {
+        let mut v = episode_video();
+        v.what = What::Episode { series: "Some Show".into(), year: None, season: 1, episode: 3, title: None };
+        match video_choice(&v, &FakeTmdb, "tmdb:tv/77").unwrap() {
+            VOutcome::Episode { series, .. } => {
+                assert_eq!(series.name, "The Real Name");
+                assert_eq!(series.year, Some(2001));
+                assert_eq!(series.poster.as_deref(), Some("/r.jpg"));
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }

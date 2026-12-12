@@ -220,6 +220,9 @@ mod tests {
         }
     }
     impl VideoCatalogue for Fake {
+        fn series(&self, id: u64) -> Result<Series, String> {
+            Err(format!("no series {id} here"))
+        }
         fn name(&self) -> &'static str {
             "tmdb"
         }
