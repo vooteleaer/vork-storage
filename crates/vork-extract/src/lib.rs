@@ -40,7 +40,7 @@ pub fn is_extracted_key(key: &str) -> bool {
 /// MP4s once more for their lengths (lofty guessed them from other bytes).
 pub fn reread_suffix(mime: &str, name: Option<&str>) -> &'static str {
     if is_cue(name) {
-        "-c1"
+        "-c2"
     } else if matches!(mime, "video/mp4" | "video/quicktime" | "video/3gpp" | "video/x-m4v") {
         "-v2"
     } else if mime.starts_with("video/") {
@@ -1265,7 +1265,7 @@ mod tests {
         assert_eq!(get(&e, "mime"), Some(&AttrValue::Str("application/x-cue".into())));
         assert_eq!(get(&e, "cue.file"), Some(&AttrValue::Str("a.flac".into())));
         assert!(matches!(get(&e, "cue.tracks"), Some(AttrValue::Str(t)) if t.contains("Snaporaz à")));
-        assert_eq!(reread_suffix("text/plain", Some("/F/x.cue")), "-c1", "sheets described before are read once more");
+        assert_eq!(reread_suffix("text/plain", Some("/F/x.cue")), "-c2", "sheets described before are read once more");
         assert_eq!(reread_suffix("text/plain", Some("/F/x.txt")), "");
         assert_eq!(reread_suffix("text/plain", Some("/F/hind 5€")), "", "a name ending in a wide character");
     }

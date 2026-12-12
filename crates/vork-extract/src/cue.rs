@@ -21,8 +21,19 @@ pub struct Cue {
     pub tracks: Vec<CueTrack>,
 }
 
-/// A cue sheet's text: UTF-8, or else Windows-1252 (as older rippers wrote).
+/// A cue sheet's text: UTF-16 with its mark, UTF-8, or else Windows-1252
+/// (as older rippers wrote).
 pub fn decode(bytes: &[u8]) -> String {
+    // UTF-16 with its byte-order mark.
+    let utf16 = |be: bool| {
+        let units: Vec<u16> = bytes[2..].chunks_exact(2).map(|c| if be { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) }).collect();
+        String::from_utf16_lossy(&units)
+    };
+    match bytes {
+        [0xff, 0xfe, ..] => return utf16(false),
+        [0xfe, 0xff, ..] => return utf16(true),
+        _ => {}
+    }
     if let Ok(s) = std::str::from_utf8(bytes) {
         return s.to_string();
     }
@@ -131,6 +142,16 @@ mod tests {
     fn windows_1252_sheets_decode() {
         assert_eq!(decode("Città".as_bytes()), "Città");
         assert_eq!(decode(b"Snaporaz \xe0 \x93quoted\x94"), "Snaporaz à \u{201c}quoted\u{201d}");
+    }
+
+    #[test]
+    fn utf16_sheets_decode() {
+        let mut le = vec![0xff, 0xfe];
+        le.extend("TITLE \"Più\"".encode_utf16().flat_map(u16::to_le_bytes));
+        assert_eq!(decode(&le), "TITLE \"Più\"");
+        let mut be = vec![0xfe, 0xff];
+        be.extend("Più".encode_utf16().flat_map(u16::to_be_bytes));
+        assert_eq!(decode(&be), "Più");
     }
 
     #[test]
