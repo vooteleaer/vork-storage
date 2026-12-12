@@ -16,6 +16,7 @@
 pub mod fdpass;
 pub mod link;
 pub mod saved;
+pub mod cue;
 
 /// What a record is: its `type`, a MIME type (ADR-0025). For a file, its
 /// content's type (`image/jpeg`); for a record of attributes only, the type
