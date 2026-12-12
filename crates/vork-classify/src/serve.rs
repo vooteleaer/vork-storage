@@ -167,6 +167,29 @@ fn find_album(conn: &mut Conn, ns: &str, key: &str) -> Result<(Album, Vec<libvor
     Ok((album, records))
 }
 
+/// A library's albums and videos, one query each.
+fn fetch(conn: &mut Conn, ns: &str) -> Result<(Vec<Album>, Vec<crate::video::Video>), (u16, String)> {
+    let mut query = |term: &str| match conn.call(Request::Query { ns: ns.into(), terms: vec![term.into()], at: None }).map_err(|e| (400, e))? {
+        Response::Records { records } => Ok(records),
+        _ => Err((400u16, "no such library".to_string())),
+    };
+    let tracks = query("has:audio.album")?;
+    let videos = query("type^=video/")?;
+    Ok((albums(&tracks), crate::video::videos(&videos)))
+}
+
+/// A person saying the current match is right (`{"ns","kind","key"}`).
+fn confirm(conn: &mut Conn, body: &str) -> Result<Value, (u16, String)> {
+    let v: Value = serde_json::from_str(body).map_err(|e| (400, e.to_string()))?;
+    let field = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string).ok_or((400u16, format!("{k} missing")));
+    let (ns, kind, key) = (field("ns")?, field("kind")?, field("key")?);
+    let _writing = WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    let (albums, videos) = fetch(conn, &ns)?;
+    let steps = crate::review::confirm_steps(&albums, &videos, &kind, &key).map_err(|e| (400, e))?;
+    conn.call(Request::Transaction { ns, steps }).map_err(|e| (502, e))?;
+    Ok(json!({"ok": true}))
+}
+
 /// A person's choice: the release written into every track, as theirs.
 fn choose(conn: &mut Conn, cats: &[Arc<dyn Catalogue + Send + Sync>], body: &str) -> Result<Value, (u16, String)> {
     let v: Value = serde_json::from_str(body).map_err(|e| (400, e.to_string()))?;
@@ -238,9 +261,11 @@ pub fn serve(addr: &str, mut conn: Conn, all: Vec<(String, Arc<dyn Catalogue + S
                 let these = scrapers_of(&mut conn, &all, &settings, &ns);
                 find_album(&mut conn, &ns, &param(&url, "album")).and_then(|(album, _)| search_answer(&album, &these, &param(&url, "q")).map_err(|e| (502, e)))
             }
-            (tiny_http::Method::Post, "/choose" | "/settings") if !json_body => Err((415, "JSON only".into())),
+            (tiny_http::Method::Get, "/review") => fetch(&mut conn, &param(&url, "ns")).map(|(a, v)| Value::Array(crate::review::review(&a, &v))),
+            (tiny_http::Method::Post, "/choose" | "/settings" | "/confirm") if !json_body => Err((415, "JSON only".into())),
             (tiny_http::Method::Post, _) if read.is_err() => Err((400, "unreadable body".into())),
             (tiny_http::Method::Post, "/choose") => choose(&mut conn, &cats, &body),
+            (tiny_http::Method::Post, "/confirm") => confirm(&mut conn, &body),
             (tiny_http::Method::Post, "/settings") => save_settings(&mut conn, &settings, &body, &wake),
             _ => Err((404, "no such thing".into())),
         };

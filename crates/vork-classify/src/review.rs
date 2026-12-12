@@ -4,6 +4,7 @@
 use crate::album::Album;
 use crate::video::{Video, What};
 use crate::write::SURE;
+use libvork::{AttrValue, TxStep};
 use serde_json::{json, Value};
 
 /// The albums and videos to review, as the page lists them.
@@ -44,6 +45,33 @@ pub fn review(albums: &[Album], videos: &[Video]) -> Vec<Value> {
     // Not found first, then the least sure; by path within.
     out.sort_by(|a, b| a.0.unwrap_or(-1.0).total_cmp(&b.0.unwrap_or(-1.0)).then_with(|| a.1.cmp(&b.1)));
     out.into_iter().map(|(_, _, v)| v).collect()
+}
+
+/// A person saying the current match is right: each open track, or the
+/// video, with a match becomes theirs.
+pub fn confirm_steps(albums: &[Album], videos: &[Video], kind: &str, key: &str) -> Result<Vec<TxStep>, String> {
+    let mark = |id: &str| TxStep::Set {
+        id: id.to_string(),
+        attrs: vec![("media.by".into(), AttrValue::Str("person".into())), ("media.match".into(), AttrValue::Float(1.0))],
+        unset: vec![],
+        data: None,
+        blocks: None,
+    };
+    let ids: Vec<&str> = match kind {
+        "album" => {
+            let a = albums.iter().find(|a| a.key == key).ok_or("no such item")?;
+            a.tracks.iter().filter(|t| !t.by_person && t.source.is_some()).map(|t| t.id.as_str()).collect()
+        }
+        "video" => {
+            let v = videos.iter().find(|v| v.id == key).ok_or("no such item")?;
+            if v.by_person || v.source.is_none() { vec![] } else { vec![v.id.as_str()] }
+        }
+        _ => return Err("no such item".into()),
+    };
+    if ids.is_empty() {
+        return Err("no match to confirm".into());
+    }
+    Ok(ids.into_iter().map(mark).collect())
 }
 
 #[cfg(test)]
@@ -122,5 +150,45 @@ mod tests {
         assert_eq!(r[0]["kind"], "video");
         assert_eq!(r[0]["tracks"], 1);
         assert_eq!(r[0]["path"], "/Movies/Bean.mkv");
+    }
+
+    fn set_keys(step: &TxStep) -> (String, Vec<(String, libvork::AttrValue)>) {
+        match step {
+            TxStep::Set { id, attrs, unset, data, blocks } => {
+                assert!(unset.is_empty() && data.is_none() && blocks.is_none());
+                (id.clone(), attrs.clone())
+            }
+            other => panic!("not a set: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn confirm_marks_open_tracks_as_the_persons() {
+        let albums = vec![album("half", vec![
+            track("h1", "/m/h", Some("musicbrainz:release/3"), Some(1.0), Some(1), true),
+            track("h2", "/m/h", Some("musicbrainz:release/3"), Some(0.5), Some(1), false),
+            track("h3", "/m/h", Some("musicbrainz:release/3"), Some(0.5), Some(1), false),
+        ])];
+        let steps = confirm_steps(&albums, &[], "album", "half").unwrap();
+        let ids: Vec<String> = steps.iter().map(|s| set_keys(s).0).collect();
+        assert_eq!(ids, ["h2", "h3"]);
+        for s in &steps {
+            assert_eq!(set_keys(s).1, vec![("media.by".to_string(), libvork::AttrValue::Str("person".into())), ("media.match".to_string(), libvork::AttrValue::Float(1.0))]);
+        }
+    }
+
+    #[test]
+    fn confirm_refuses_without_a_match() {
+        let albums = vec![album("lost", vec![track("l1", "/m/lost", None, None, Some(1), false)])];
+        assert_eq!(confirm_steps(&albums, &[], "album", "lost").unwrap_err(), "no match to confirm");
+        assert_eq!(confirm_steps(&albums, &[], "album", "nope").unwrap_err(), "no such item");
+    }
+
+    #[test]
+    fn confirm_a_video() {
+        let videos = vec![video("Bean", Some(0.61), Some("tmdb:movie/1"))];
+        let steps = confirm_steps(&[], &videos, "video", "Bean").unwrap();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(set_keys(&steps[0]).0, "Bean");
     }
 }
