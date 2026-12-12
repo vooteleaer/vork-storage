@@ -13,7 +13,9 @@ use libvork::AttrValue;
 
 /// The keys extractors write, for the extractor to take back what new
 /// content no longer has: exact keys, and prefixes ending in `.` or `:`.
-pub const KEYS: &[&str] = &["mime", "width", "height", "taken", "camera", "geo", "duration", "exif.", "audio.", "doc.", "block:thumb", "block:preview"];
+pub const KEYS: &[&str] = &["mime", "width", "height", "taken", "camera", "geo", "duration", "exif.", "audio.", "doc.", "cue.", "block:thumb", "block:preview"];
+
+pub mod cue;
 
 /// The marker of the content attributes were taken from.
 pub const MARKER: &str = "extracted";
@@ -36,8 +38,10 @@ pub fn is_extracted_key(key: &str) -> bool {
 /// something new was read from them are read once more: videos for their
 /// recording metadata and kind, audio for its MusicBrainz IDs; videos but
 /// MP4s once more for their lengths (lofty guessed them from other bytes).
-pub fn reread_suffix(mime: &str) -> &'static str {
-    if matches!(mime, "video/mp4" | "video/quicktime" | "video/3gpp" | "video/x-m4v") {
+pub fn reread_suffix(mime: &str, name: Option<&str>) -> &'static str {
+    if is_cue(name) {
+        "-c1"
+    } else if matches!(mime, "video/mp4" | "video/quicktime" | "video/3gpp" | "video/x-m4v") {
         "-v2"
     } else if mime.starts_with("video/") {
         "-v3"
@@ -113,6 +117,17 @@ pub fn extract<R: Read + Seek>(r: &mut R, size: u64, name: Option<&str>) -> Extr
     if r.seek(SeekFrom::Start(0)).is_err() || read_full(r, &mut head).is_err() {
         return out;
     }
+    // A cue sheet, in whatever encoding its ripper wrote.
+    if is_cue(name) {
+        if let Some(c) = cue::parse(&cue::decode(&head)) {
+            out.kind = Some("text");
+            out.text("mime", "application/x-cue");
+            for (k, v) in cue::attrs(&c) {
+                out.set(&k, v);
+            }
+            return out;
+        }
+    }
     let is_text = !head.is_empty() && std::str::from_utf8(trim_partial_utf8(&head)).is_ok();
     let mime = match infer::get(&head) {
         Some(t) => t.mime_type().to_string(),
@@ -156,6 +171,11 @@ pub fn extract<R: Read + Seek>(r: &mut R, size: u64, name: Option<&str>) -> Extr
         _ => {}
     }
     out
+}
+
+/// Whether a file's name ends in `.cue`.
+fn is_cue(name: Option<&str>) -> bool {
+    name.is_some_and(|n| n.len() > 4 && n.as_bytes()[n.len() - 4..].eq_ignore_ascii_case(b".cue"))
 }
 
 /// A text file's type by its name's extension.
@@ -1106,14 +1126,14 @@ mod tests {
 
     #[test]
     fn videos_and_audio_are_read_again_once() {
-        assert_eq!(reread_suffix("video/mp4"), "-v2");
+        assert_eq!(reread_suffix("video/mp4", None), "-v2");
         // Lengths lofty guessed from other containers: read once more.
-        assert_eq!(reread_suffix("video/x-matroska"), "-v3");
-        assert_eq!(reread_suffix("video/webm"), "-v3");
-        assert_eq!(reread_suffix("video/x-msvideo"), "-v3");
-        assert_eq!(reread_suffix("video/quicktime"), "-v2");
-        assert_eq!(reread_suffix("audio/flac"), "-a2");
-        assert_eq!(reread_suffix("image/jpeg"), "");
+        assert_eq!(reread_suffix("video/x-matroska", None), "-v3");
+        assert_eq!(reread_suffix("video/webm", None), "-v3");
+        assert_eq!(reread_suffix("video/x-msvideo", None), "-v3");
+        assert_eq!(reread_suffix("video/quicktime", None), "-v2");
+        assert_eq!(reread_suffix("audio/flac", None), "-a2");
+        assert_eq!(reread_suffix("image/jpeg", None), "");
     }
 
     #[test]
@@ -1236,6 +1256,18 @@ mod tests {
             assert_eq!(get(&e, "duration"), Some(&AttrValue::Int(7)), "{name}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cue_sheets_by_name() {
+        let sheet = b"PERFORMER \"Finisterre\"\r\nTITLE \"In ogni luogo\"\r\nFILE \"a.flac\" WAVE\r\n  TRACK 01 AUDIO\r\n    TITLE \"Snaporaz \xe0\"\r\n    INDEX 01 00:00:00\r\n";
+        let e = extract(&mut Cursor::new(&sheet[..]), sheet.len() as u64, Some("/F/In ogni luogo (1999)/x.CUE"));
+        assert_eq!(get(&e, "mime"), Some(&AttrValue::Str("application/x-cue".into())));
+        assert_eq!(get(&e, "cue.file"), Some(&AttrValue::Str("a.flac".into())));
+        assert!(matches!(get(&e, "cue.tracks"), Some(AttrValue::Str(t)) if t.contains("Snaporaz à")));
+        assert_eq!(reread_suffix("text/plain", Some("/F/x.cue")), "-c1", "sheets described before are read once more");
+        assert_eq!(reread_suffix("text/plain", Some("/F/x.txt")), "");
+        assert_eq!(reread_suffix("text/plain", Some("/F/hind 5€")), "", "a name ending in a wide character");
     }
 
     #[test]

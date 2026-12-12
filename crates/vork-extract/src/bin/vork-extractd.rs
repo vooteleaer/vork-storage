@@ -137,7 +137,8 @@ fn update(conn: &mut Conn, ns: &str, r: &RecordView) -> Result<Option<TxStep>, S
     let video_wants_thumbs = is_video && attr(r, "block:thumb").is_none() && vork_extract::ffmpeg_available();
     // Videos and audio are read again once for what's new in them.
     let mime = match attr(r, "type") { Some(AttrValue::Str(t)) => t.as_str(), _ => "" };
-    let mark = format!("{}{}", marker(cap), vork_extract::reread_suffix(mime));
+    let path = match attr(r, "path") { Some(AttrValue::Str(p)) => Some(p.as_str()), _ => None };
+    let mark = format!("{}{}", marker(cap), vork_extract::reread_suffix(mime, path));
     if matches!(attr(r, MARKER), Some(AttrValue::Str(m)) if *m == mark) && !video_wants_thumbs {
         return Ok(None);
     }
@@ -181,7 +182,7 @@ fn update(conn: &mut Conn, ns: &str, r: &RecordView) -> Result<Option<TxStep>, S
     }
     // A file typed only now gets its type's suffix.
     let mark = match found.attrs.iter().find(|(k, _)| k == "mime").map(|(_, v)| v) {
-        Some(AttrValue::Str(m)) if mime.is_empty() => format!("{mark}{}", vork_extract::reread_suffix(m)),
+        Some(AttrValue::Str(m)) if mime.is_empty() => format!("{mark}{}", vork_extract::reread_suffix(m, path)),
         _ => mark,
     };
     attrs.push((MARKER.into(), AttrValue::Str(mark)));
