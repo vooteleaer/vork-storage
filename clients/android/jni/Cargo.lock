@@ -992,7 +992,7 @@ dependencies = [
 
 [[package]]
 name = "vork-calendar-core"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "chrono",
  "libvork",
@@ -1001,7 +1001,7 @@ dependencies = [
 
 [[package]]
 name = "vork-contacts-core"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "image",
  "libvork",
