@@ -32,6 +32,7 @@ use std::{
 
 mod apps;
 mod carry;
+mod changes;
 mod invites;
 mod channels;
 mod db;
@@ -44,6 +45,7 @@ pub use leases::{Accept, BlindWants, HeldLease, OwnLease, ProofState, LEASE_CHUN
 pub use apps::App;
 pub use invites::MadeInvite;
 pub use channels::{Follow, OwnChannel};
+pub use changes::CHANGE_LOG_MAX;
 pub use db::{parse_value, Term};
 pub use holdermap::{HolderMap, Rank as SourceRank, Sighting};
 pub use namespaces::WriterHead;
@@ -353,6 +355,7 @@ impl SlabStore {
         placement::open_tables(&w)?;
         channels::open_tables(&w)?;
         db::open_tables(&w)?;
+        changes::open_tables(&w)?;
         namespaces::open_tables(&w)?;
         apps::open_tables(&w)?;
         invites::open_tables(&w)?;

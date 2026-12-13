@@ -242,10 +242,18 @@ impl SlabStore {
 
     /// Puts (`Some`) and deletes (`None`) many records in one transaction: a
     /// merge that changed 500 records writes the view once, not 500 times
-    /// (each with its own sync to disk).
-    pub fn apply_records(&self, ns: &str, changes: &[(RecordId, Option<Record>)]) -> Result<(), StoreError> {
+    /// (each with its own sync to disk). The touched records are logged as
+    /// one change of the library in the same transaction (ADR-0040): its
+    /// change count after it. Nothing to apply: the count as it is.
+    pub fn apply_records(&self, ns: &str, changes: &[(RecordId, Option<Record>)]) -> Result<u64, StoreError> {
+        self.apply_logged(ns, changes, false)
+    }
+
+    /// [`Self::apply_records`], the log started afresh instead of the
+    /// change listed when `fresh` (too many records to list).
+    fn apply_logged(&self, ns: &str, changes: &[(RecordId, Option<Record>)], fresh: bool) -> Result<u64, StoreError> {
         if changes.is_empty() {
-            return Ok(());
+            return self.change_count(ns);
         }
         if changes.iter().any(|(_, r)| r.as_ref().is_some_and(|r| r.attrs.keys().any(|k| k.contains(' ')))) {
             return Err(StoreError::Full("attribute keys may not contain NUL"));
@@ -272,8 +280,14 @@ impl SlabStore {
                 }
             }
         }
+        let count = if fresh {
+            crate::changes::log_fresh(&w, ns)?
+        } else {
+            let ids: Vec<RecordId> = changes.iter().map(|(id, _)| *id).collect();
+            crate::changes::log_change(&w, ns, &ids)?
+        };
         w.commit()?;
-        Ok(())
+        Ok(count)
     }
 
     pub fn get_record(&self, ns: &str, id: &RecordId) -> Result<Option<Record>, StoreError> {
@@ -401,8 +415,11 @@ impl SlabStore {
         Ok(out)
     }
 
-    /// Replaces a library's records with a snapshot's (a followed channel's new version).
-    pub fn replace_namespace(&self, ns: &str, records: &[Record]) -> Result<(), StoreError> {
+    /// Replaces a library's records with a snapshot's (a followed channel's
+    /// new version, or a rewrite of the view): the records that differ are
+    /// logged as one change, or the log starts afresh when they are more
+    /// than it keeps. Its change count after it.
+    pub fn replace_namespace(&self, ns: &str, records: &[Record]) -> Result<u64, StoreError> {
         // One transaction for the whole library (a rebuild of 100,000
         // records wrote and synced each one on its own).
         let keep: BTreeMap<RecordId, &Record> = records.iter().map(|r| (r.id, r)).collect();
@@ -413,6 +430,7 @@ impl SlabStore {
                 changes.push((r.id, Some(r.clone())));
             }
         }
-        self.apply_records(ns, &changes)
+        let fresh = changes.len() > crate::CHANGE_LOG_MAX;
+        self.apply_logged(ns, &changes, fresh)
     }
 }

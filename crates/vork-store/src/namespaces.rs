@@ -116,6 +116,7 @@ impl SlabStore {
             }
             w.open_table(NS_KEEP_MODE)?.remove(name)?;
             w.open_table(NS_LAZY)?.remove(name)?;
+            crate::changes::drop_log(&w, name)?;
             w.open_table(MEMBER_CHANNELS)?.remove(format!("ns:{name}").as_str())?;
             let mut kept = w.open_table(NS_KEPT)?;
             let keys: Vec<Vec<u8>> = kept
