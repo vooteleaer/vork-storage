@@ -22,6 +22,9 @@ const CHANGE_LOG: TableDefinition<&[u8], &[u8]> = TableDefinition::new("change_l
 /// and a count from before them gets "read it all".
 pub const CHANGE_LOG_MAX: usize = 50_000;
 
+/// The `CHANGE_META` key marking a close by a vorkd that kept the logs (a library name can't hold NUL).
+const CLOSED_MARK: &str = "\0closed";
+
 pub(crate) fn open_tables(w: &WriteTransaction) -> Result<(), StoreError> {
     w.open_table(CHANGE_META)?;
     w.open_table(CHANGE_LOG)?;
@@ -144,6 +147,26 @@ impl SlabStore {
         ids.sort_unstable();
         ids.dedup();
         Ok((count, Some(ids)))
+    }
+
+    /// Whether the store was last closed by a vorkd that keeps these logs
+    /// ([`Self::mark_logged_close`]); the mark is taken, so a run that
+    /// doesn't close it so (an older vorkd, a crash) leaves it unmarked.
+    /// Unmarked: records may have changed without the logs, and every
+    /// library's log must start afresh.
+    pub fn take_logged_close(&self) -> Result<bool, StoreError> {
+        let w = self.write()?;
+        let was = w.open_table(CHANGE_META)?.remove(CLOSED_MARK)?.is_some();
+        w.commit()?;
+        Ok(was)
+    }
+
+    /// Marks the store closed by a vorkd that kept its logs (at a clean stop).
+    pub fn mark_logged_close(&self) -> Result<(), StoreError> {
+        let w = self.write()?;
+        w.open_table(CHANGE_META)?.insert(CLOSED_MARK, (0, 0))?;
+        w.commit()?;
+        Ok(())
     }
 
     /// Starts `ns`'s log afresh (it changed in a way the log can't list):

@@ -1185,6 +1185,22 @@ struct SavedQueries {
 
 /// The file the shared cache is kept in, if any.
 static QUERY_FILE: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+/// The file was named and not read yet.
+static QUERY_FILE_UNREAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Reads the named file into the shared cache, once, if the cache is still empty.
+fn read_query_file_once() {
+    if !QUERY_FILE_UNREAD.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let Some(path) = QUERY_FILE.lock().unwrap().clone() else { return };
+    let mut cache = query_cache_cell().lock().unwrap();
+    if cache.answers.is_empty()
+        && let Some(loaded) = load_query_file(&path)
+    {
+        *cache = loaded;
+    }
+}
 
 /// Keeps the shared query cache ([`shared_query_cache`]) in `path`, so an
 /// app's next start asks vorkd only what changed since (ADR-0040): read now
@@ -1192,25 +1208,25 @@ static QUERY_FILE: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mut
 /// 5 s at most) and on [`flush_query_cache`]. Android apps name a file in
 /// their cache folder; desktop programs get one by default.
 pub fn keep_query_cache(path: std::path::PathBuf) {
-    *QUERY_FILE.lock().unwrap() = Some(path.clone());
-    {
-        let mut cache = query_cache_cell().lock().unwrap();
-        if cache.answers.is_empty()
-            && let Some(loaded) = load_query_file(&path)
-        {
-            *cache = loaded;
-        }
-    }
+    *QUERY_FILE.lock().unwrap() = Some(path);
+    // Read at the first use, not here: an app names the file on its main
+    // thread, and Photos' file is tens of MB.
+    QUERY_FILE_UNREAD.store(true, std::sync::atomic::Ordering::SeqCst);
     static WRITER: std::sync::Once = std::sync::Once::new();
     WRITER.call_once(|| {
         let _ = std::thread::Builder::new().name("query-cache".into()).spawn(|| {
             loop {
-                std::thread::sleep(std::time::Duration::from_secs(5));
+                std::thread::sleep(QUERY_FILE_EVERY);
                 flush_query_cache();
             }
         });
     });
 }
+
+/// How often the shared cache is written while its answers change: a write
+/// is the whole file (tens of MB for Photos), so not often; a file a while
+/// old is still right, only further behind.
+const QUERY_FILE_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Writes the shared query cache to its file now, if it changed.
 pub fn flush_query_cache() {
@@ -1278,6 +1294,7 @@ pub fn shared_query_cache() -> &'static std::sync::Mutex<QueryCache> {
     }
     #[cfg(target_os = "android")]
     let _ = &DEFAULT;
+    read_query_file_once();
     cache
 }
 
@@ -1297,11 +1314,17 @@ impl QueryCache {
 
     /// Its answers as kept in a file (ADR-0040).
     pub fn to_bytes(&self) -> Vec<u8> {
-        let saved = SavedQueries {
-            answers: self.answers.iter().map(|((ns, terms), (count, records))| (ns.clone(), terms.clone(), *count, records.values().cloned().collect())).collect(),
-            order: self.order.clone(),
+        // Encoded from references: no copy of every record (the cache's lock is held meanwhile).
+        #[derive(Serialize)]
+        struct Saving<'a> {
+            answers: Vec<(&'a str, &'a [String], u64, Vec<&'a RecordView>)>,
+            order: &'a [(String, Vec<String>)],
+        }
+        let saving = Saving {
+            answers: self.answers.iter().map(|((ns, terms), (count, records))| (ns.as_str(), terms.as_slice(), *count, records.values().collect())).collect(),
+            order: &self.order,
         };
-        rmp_serde::to_vec_named(&saved).unwrap_or_default()
+        rmp_serde::to_vec_named(&saving).unwrap_or_default()
     }
 
     /// A cache from [`Self::to_bytes`]; none if they won't decode.
@@ -1323,16 +1346,20 @@ impl QueryCache {
         if let Some((count, records)) = self.answers.get_mut(&key).filter(|_| !self.no_changes) {
             match c.call(Request::Changes { ns: ns.into(), since: *count, terms: terms.to_vec() }).await {
                 Ok(Response::ChangesSince { count: now, records: Some(changed), gone }) => {
+                    let touched = !changed.is_empty() || !gone.is_empty();
                     for id in gone {
                         records.remove(&id);
                     }
                     for r in changed {
                         records.insert(r.id.clone(), r);
                     }
-                    if *count != now {
-                        *count = now;
+                    // Written again only when records changed: a count moved
+                    // past changes that touched nothing here just leaves the
+                    // file's count behind, and its next start asks again.
+                    if touched {
                         self.dirty = true;
                     }
+                    *count = now;
                     return Ok(records.values().cloned().collect());
                 }
                 // A vorkd from before `Changes` closes the connection on it:
@@ -1673,6 +1700,17 @@ mod tests {
         assert_eq!(back.answers, c.answers);
         assert_eq!(back.order, c.order);
         assert!(!back.dirty);
+    }
+
+    #[test]
+    fn keeping_the_cache_reads_its_file_only_when_first_used() {
+        let dir = temp("lazy");
+        let f = dir.join("queries.bin");
+        write_query_file(&f, &cached("photos", 3, &["a"]).to_bytes()).unwrap();
+        keep_query_cache(f);
+        // Not read yet: an app names the file on its main thread.
+        assert!(query_cache_cell().lock().unwrap().answers.is_empty());
+        assert_eq!(shared_query_cache().lock().unwrap().answers.len(), 1);
     }
 
     #[test]

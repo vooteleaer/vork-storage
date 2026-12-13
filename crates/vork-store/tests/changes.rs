@@ -101,3 +101,18 @@ fn leaving_drops_the_log() {
     st.leave_namespace("p").unwrap();
     assert_eq!(st.changes_since("p", count).unwrap().1, None);
 }
+
+#[test]
+fn a_logged_close_is_told_once() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let st = SlabStore::open(dir.path()).unwrap();
+        // A store no vorkd of ADR-0040 closed: its logs can't be trusted.
+        assert!(!st.take_logged_close().unwrap());
+        st.mark_logged_close().unwrap();
+    }
+    let st = SlabStore::open(dir.path()).unwrap();
+    assert!(st.take_logged_close().unwrap());
+    // Taken: a run that doesn't mark it (an older vorkd, a crash) leaves it unmarked.
+    assert!(!st.take_logged_close().unwrap());
+}

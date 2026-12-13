@@ -924,6 +924,14 @@ fn main() {
     };
     let store = match opened {
         Ok(mut s) => {
+            // Not closed by a vorkd that keeps change logs (an older one ran,
+            // or a crash): records may have changed without them, so every
+            // library's log starts afresh and apps read it whole once (ADR-0040).
+            if !s.take_logged_close().unwrap_or(false) {
+                for ns in s.ns_names().unwrap_or_default() {
+                    let _ = s.log_afresh(&ns);
+                }
+            }
             s.set_budget(args.budget.clone());
             if args.compact {
                 libvork::set_starting(&args.store, "compacting the index", None, now_ms());
@@ -1095,6 +1103,10 @@ fn close_store(mut store: Arc<SlabStore>) {
         }
         match Arc::try_unwrap(store) {
             Ok(s) => {
+                // Its change logs were kept to the end (ADR-0040).
+                if let Err(e) = s.mark_logged_close() {
+                    eprintln!("stopping: the change logs' mark: {e}");
+                }
                 drop(s);
                 println!("stopped: the store closed cleanly");
                 crashlog::stopped_cleanly();
@@ -7428,8 +7440,16 @@ fn ns_changed(d: &Daemon, ns: &str) {
 /// Wakes `watch`es of `ns`: its records changed, and its change count
 /// (lasting, in the store: ADR-0040) is now `count`.
 fn ns_changed_records(d: &Daemon, ns: &str, count: u64) {
-    d.changes.lock().unwrap().insert(ns.to_string(), count);
+    raise_count(&mut d.changes.lock().unwrap(), ns, count);
     d.changed.notify_waiters();
+}
+
+/// Sets `ns`'s mirrored count to `count` unless it's already past it: two
+/// writes' wake-ups can come in the other order, and each new count of a
+/// library is above all its earlier ones.
+fn raise_count(counts: &mut HashMap<String, u64>, ns: &str, count: u64) {
+    let c = counts.entry(ns.to_string()).or_insert(count);
+    *c = (*c).max(count);
 }
 
 /// `ns`'s change count: as last written here, else the store's.
@@ -9620,5 +9640,21 @@ mod write_session_tests {
         want.extend([5u8; 2]);
         assert_eq!(out, want);
         let _ = std::fs::remove_file(&s.path);
+    }
+}
+
+#[cfg(test)]
+mod change_count_tests {
+    use super::*;
+
+    #[test]
+    fn the_mirrored_count_never_goes_back() {
+        let mut counts = HashMap::new();
+        raise_count(&mut counts, "p", 6);
+        // An older change's wake-up, arriving after a newer one's.
+        raise_count(&mut counts, "p", 5);
+        assert_eq!(counts.get("p"), Some(&6));
+        raise_count(&mut counts, "p", 7);
+        assert_eq!(counts.get("p"), Some(&7));
     }
 }
