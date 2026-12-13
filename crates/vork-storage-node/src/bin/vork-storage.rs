@@ -18,7 +18,7 @@
 //!
 //!     vØrk storage [--store DIR] rec add LIB [KEY=VALUE]... [--file PATH]
 //!     vØrk storage [--store DIR] rec set LIB ID [KEY=VALUE]... [--unset KEY]... [--file PATH]
-//!     vØrk storage [--store DIR] rec get LIB ID | rec rm LIB ID
+//!     vØrk storage [--store DIR] rec get LIB ID | rec rm LIB ID | rec rm LIB - < IDS
 //!     vØrk storage [--store DIR] rec import LIB < LINES   (one record per line of KEY=VALUE, 500 per transaction)
 //!     vØrk storage [--store DIR] rec copy LIB TO [TERM]...   (records and their content by reference, into library TO)
 //!     vØrk storage [--store DIR] rec history LIB ID
@@ -75,7 +75,7 @@ fn usage() -> ! {
          vork [--store DIR] channel create NAME | channel publish NAME FILE [--compress] | channel publish-ns NAME LIB\n\
          vork [--store DIR] follow ADDRESS [--from NODE]... | channels\n\
          vork [--store DIR] rec add LIB [KEY=VALUE]... [--file PATH] | rec set LIB ID [KEY=VALUE]... [--unset KEY]... [--file PATH]\n\
-         vork [--store DIR] rec get LIB ID | rec rm LIB ID | rec history LIB ID | rec import LIB < LINES | rec copy LIB TO [TERM]... | query LIB[,LIB]... [--at VERSION] [TERM]... [--search NODE]\n\
+         vork [--store DIR] rec get LIB ID | rec rm LIB ID | rec rm LIB - < IDS | rec history LIB ID | rec import LIB < LINES | rec copy LIB TO [TERM]... | query LIB[,LIB]... [--at VERSION] [TERM]... [--search NODE]\n\
          vork [--store DIR] library address LIB | library info LIB | library paths LIB | library checkpoint LIB | library lost LIB | library search LIB | library verify LIB | library keep LIB all|rules | library copies LIB [N] | library join NAME ADDRESS [--from NODE]... [--lazy]\n\
          vork [--store DIR] library announce LIB [off] [--name LABEL] [--about TEXT] | heard | library leave LIB [--mine] | library delete LIB --yes\n\
          vork [--store DIR] library grant LIB WRITER [--grant] [--from NODE]... | library revoke LIB WRITER\n\
@@ -433,6 +433,21 @@ Covered ({}): {}", covered.len(), if covered.is_empty() { "none".into() } else {
                     eprintln!("{copied}/{}", found.len());
                 }
                 println!("{copied} record(s) copied from {ns} to {to}");
+                return;
+            }
+            if sub == "rm" && rest.first().map(String::as_str) == Some("-") {
+                // Record IDs from stdin, one per line, deleted in
+                // transactions of 500: one commit each, not one per record.
+                use std::io::BufRead;
+                let ids: Vec<String> = std::io::stdin().lock().lines().map(|l| l.unwrap_or_else(|e| fail(e)).trim().to_string()).filter(|l| !l.is_empty()).collect();
+                let mut done = 0usize;
+                for chunk in ids.chunks(500) {
+                    let steps = chunk.iter().map(|id| libvork::TxStep::Delete { id: id.clone() }).collect();
+                    client.call(libvork::Request::Transaction { ns: ns.clone(), steps }).await.unwrap_or_else(|e| fail(e));
+                    done += chunk.len();
+                    eprintln!("{done}/{}", ids.len());
+                }
+                println!("{done} record(s) deleted");
                 return;
             }
             if sub == "import" {
