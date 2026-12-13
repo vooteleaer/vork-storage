@@ -1172,11 +1172,117 @@ pub struct QueryCache {
     /// The vorkd doesn't know `Changes` (one from before it closes the
     /// connection on it): every query is asked whole.
     no_changes: bool,
+    /// An answer changed since the cache was last written to its file.
+    dirty: bool,
+}
+
+/// What a [`QueryCache`] keeps in its file (ADR-0040).
+#[derive(Serialize, Deserialize)]
+struct SavedQueries {
+    answers: Vec<(String, Vec<String>, u64, Vec<RecordView>)>,
+    order: Vec<(String, Vec<String>)>,
+}
+
+/// The file the shared cache is kept in, if any.
+static QUERY_FILE: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+
+/// Keeps the shared query cache ([`shared_query_cache`]) in `path`, so an
+/// app's next start asks vorkd only what changed since (ADR-0040): read now
+/// if the cache is still empty, then written while answers change (every
+/// 5 s at most) and on [`flush_query_cache`]. Android apps name a file in
+/// their cache folder; desktop programs get one by default.
+pub fn keep_query_cache(path: std::path::PathBuf) {
+    *QUERY_FILE.lock().unwrap() = Some(path.clone());
+    {
+        let mut cache = query_cache_cell().lock().unwrap();
+        if cache.answers.is_empty()
+            && let Some(loaded) = load_query_file(&path)
+        {
+            *cache = loaded;
+        }
+    }
+    static WRITER: std::sync::Once = std::sync::Once::new();
+    WRITER.call_once(|| {
+        let _ = std::thread::Builder::new().name("query-cache".into()).spawn(|| {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                flush_query_cache();
+            }
+        });
+    });
+}
+
+/// Writes the shared query cache to its file now, if it changed.
+pub fn flush_query_cache() {
+    let Some(path) = QUERY_FILE.lock().unwrap().clone() else { return };
+    // Encoded under the lock, written outside it: queries don't wait on the disk.
+    let bytes = {
+        let mut cache = query_cache_cell().lock().unwrap();
+        if !cache.dirty {
+            return;
+        }
+        cache.dirty = false;
+        cache.to_bytes()
+    };
+    if let Err(e) = write_query_file(&path, &bytes) {
+        eprintln!("query cache {}: {e}", path.display());
+    }
+}
+
+/// A cache read from `path`; none if it's missing or won't decode.
+fn load_query_file(path: &std::path::Path) -> Option<QueryCache> {
+    QueryCache::from_bytes(&std::fs::read(path).ok()?)
+}
+
+/// Writes `bytes` to `path` whole: to a name of this process's, then renamed.
+fn write_query_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".{}.tmp", std::process::id()));
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path)
+}
+
+/// The default cache file of a desktop program: `<cache dir>/vork/<program>-queries.bin`.
+#[cfg(not(target_os = "android"))]
+fn default_query_file() -> Option<std::path::PathBuf> {
+    let program = std::env::current_exe().ok()?.file_stem()?.to_string_lossy().into_owned();
+    let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+    let dir = if cfg!(windows) {
+        env("LOCALAPPDATA")?
+    } else if cfg!(target_os = "haiku") {
+        env("HOME")?.join("config/cache")
+    } else {
+        env("XDG_CACHE_HOME").or_else(|| env("HOME").map(|h| h.join(".cache")))?
+    };
+    Some(dir.join("vork").join(format!("{program}-queries.bin")))
 }
 
 /// One [`QueryCache`] for the whole program: its threads (each with a
 /// connection and runtime of its own) share what they read.
 pub fn shared_query_cache() -> &'static std::sync::Mutex<QueryCache> {
+    static DEFAULT: std::sync::Once = std::sync::Once::new();
+    let cache = query_cache_cell();
+    // A desktop program keeps it in its default file, unless it named one.
+    #[cfg(not(target_os = "android"))]
+    if !cfg!(test) {
+        DEFAULT.call_once(|| {
+            if QUERY_FILE.lock().unwrap().is_none()
+                && let Some(path) = default_query_file()
+            {
+                keep_query_cache(path);
+            }
+        });
+    }
+    #[cfg(target_os = "android")]
+    let _ = &DEFAULT;
+    cache
+}
+
+/// The shared cache itself, without the default file (which [`keep_query_cache`] uses).
+fn query_cache_cell() -> &'static std::sync::Mutex<QueryCache> {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<QueryCache>> = std::sync::OnceLock::new();
     CACHE.get_or_init(Default::default)
 }
@@ -1187,6 +1293,26 @@ const QUERY_CACHE_MAX: usize = 32;
 impl QueryCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Its answers as kept in a file (ADR-0040).
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let saved = SavedQueries {
+            answers: self.answers.iter().map(|((ns, terms), (count, records))| (ns.clone(), terms.clone(), *count, records.values().cloned().collect())).collect(),
+            order: self.order.clone(),
+        };
+        rmp_serde::to_vec_named(&saved).unwrap_or_default()
+    }
+
+    /// A cache from [`Self::to_bytes`]; none if they won't decode.
+    pub fn from_bytes(b: &[u8]) -> Option<QueryCache> {
+        let saved: SavedQueries = rmp_serde::from_slice(b).ok()?;
+        let answers = saved
+            .answers
+            .into_iter()
+            .map(|(ns, terms, count, records)| ((ns, terms), (count, records.into_iter().map(|r| (r.id.clone(), r)).collect())))
+            .collect();
+        Some(QueryCache { answers, order: saved.order, no_changes: false, dirty: false })
     }
 
     /// The records matching `terms` in `ns`, as `Query` answers them.
@@ -1203,7 +1329,10 @@ impl QueryCache {
                     for r in changed {
                         records.insert(r.id.clone(), r);
                     }
-                    *count = now;
+                    if *count != now {
+                        *count = now;
+                        self.dirty = true;
+                    }
                     return Ok(records.values().cloned().collect());
                 }
                 // A vorkd from before `Changes` closes the connection on it:
@@ -1227,6 +1356,7 @@ impl QueryCache {
             _ => return Err(ClientError::Unexpected),
         };
         self.answers.insert(key, (count, records.iter().map(|r| (r.id.clone(), r.clone())).collect()));
+        self.dirty = true;
         while self.order.len() > QUERY_CACHE_MAX {
             let old = self.order.remove(0);
             self.answers.remove(&old);
@@ -1519,6 +1649,54 @@ impl Client {
 
 #[cfg(test)]
 mod tests {
+    fn cached(ns: &str, count: u64, ids: &[&str]) -> QueryCache {
+        let mut c = QueryCache::new();
+        let records = ids.iter().map(|id| (id.to_string(), RecordView { id: id.to_string(), attrs: vec![("name".into(), AttrValue::Str(format!("n{id}")))], blocks: vec![format!("cap-{id}")] })).collect();
+        c.answers.insert((ns.to_string(), vec!["has:path".to_string()]), (count, records));
+        c.order.push((ns.to_string(), vec!["has:path".to_string()]));
+        c
+    }
+
+    fn temp(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("libvork-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_cache_comes_back_from_its_bytes() {
+        let mut c = cached("photos", 42, &["a", "b"]);
+        c.answers.insert(("music".into(), vec![]), (7, Default::default()));
+        c.order.push(("music".into(), vec![]));
+        let back = QueryCache::from_bytes(&c.to_bytes()).unwrap();
+        assert_eq!(back.answers, c.answers);
+        assert_eq!(back.order, c.order);
+        assert!(!back.dirty);
+    }
+
+    #[test]
+    fn a_broken_file_is_ignored() {
+        assert!(QueryCache::from_bytes(b"junk").is_none());
+        let dir = temp("broken");
+        let f = dir.join("queries.bin");
+        std::fs::write(&f, b"junk").unwrap();
+        assert!(load_query_file(&f).is_none());
+        assert!(load_query_file(&dir.join("missing.bin")).is_none());
+    }
+
+    #[test]
+    fn a_written_file_replaces_the_old_whole() {
+        let dir = temp("written");
+        let f = dir.join("queries.bin");
+        write_query_file(&f, &cached("photos", 1, &["a"]).to_bytes()).unwrap();
+        write_query_file(&f, &cached("photos", 2, &["a", "b"]).to_bytes()).unwrap();
+        let back = load_query_file(&f).unwrap();
+        assert_eq!(back.answers.values().next().unwrap().0, 2);
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("queries.bin")]);
+    }
+
     use super::*;
 
     #[test]
