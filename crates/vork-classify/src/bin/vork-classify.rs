@@ -16,6 +16,7 @@ use vork_classify::libraries::{chosen, list};
 use vork_classify::tmdb::{Tmdb, VideoCatalogue};
 use vork_classify::video::videos;
 use vork_classify::vmatch::{checked_step, decide_video, video_needs_work, video_step, Lookups, VOutcome};
+use vork_classify::artist::{photo_steps, release_to_look_up, Photos};
 use vork_classify::write::{checked_steps, cover_cap, decide_all, needs_work, write_release, Outcome, WRITES};
 
 type Cats = Vec<Arc<dyn Catalogue + Send + Sync>>;
@@ -96,6 +97,63 @@ fn scan(conn: &mut Conn, cats: &Cats, ns: &str, again: bool) -> Result<(usize, u
                 failed += 1;
                 break;
             }
+        }
+    }
+    Ok((done, failed))
+}
+
+/// Artists' photos for a library's matched albums: each release's artist
+/// looked up once, each photo stored once, written into their tracks.
+fn scan_artists(conn: &mut Conn, photos: &dyn Photos, ns: &str) -> Result<(usize, usize), String> {
+    let records = match conn.call(Request::Query { ns: ns.into(), terms: vec!["has:media.source".into()], at: None })? {
+        Response::Records { records } => records,
+        _ => return Ok((0, 0)),
+    };
+    let now = vork_classify::write::now_ms();
+    let mut by_release: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
+    for r in &records {
+        if let Some(rel) = release_to_look_up(r, now) {
+            by_release.entry(rel).or_default().push(r.id.clone());
+        }
+    }
+    let mut stored: HashMap<String, Option<String>> = HashMap::new();
+    let (mut done, mut failed) = (0, 0);
+    for (release, ids) in by_release {
+        let looked = photos.release_artist(&release).and_then(|artist| {
+            let cap = match &artist {
+                None => None,
+                Some(a) => match stored.get(a) {
+                    Some(c) => c.clone(),
+                    None => {
+                        let cap = photos.photo(a)?.and_then(|data| conn.put(data, &ids[0]).ok());
+                        stored.insert(a.clone(), cap.clone());
+                        cap
+                    }
+                },
+            };
+            Ok((artist, cap))
+        });
+        let (artist, cap) = match looked {
+            Ok(v) => v,
+            Err(e) if vork_classify::catalogue::busy(&e) => {
+                eprintln!("{ns} artist of {release}: {e}; tried again next time");
+                failed += 1;
+                std::thread::sleep(Duration::from_secs(60));
+                continue;
+            }
+            Err(e) => {
+                eprintln!("{ns} artist of {release}: {e}; the rest next time");
+                failed += 1;
+                break;
+            }
+        };
+        // Written from the records as they are now, not as the query found them.
+        let _writing = WRITES.lock().unwrap_or_else(|e| e.into_inner());
+        let fresh: Vec<libvork::RecordView> = ids.iter().filter_map(|id| conn.record(ns, id)).filter(|r| release_to_look_up(r, now).as_deref() == Some(release.as_str())).collect();
+        let steps = photo_steps(&fresh.iter().collect::<Vec<_>>(), artist.as_deref(), cap.as_deref(), now);
+        if !steps.is_empty() {
+            conn.call(Request::Transaction { ns: ns.into(), steps })?;
+            done += 1;
         }
     }
     Ok((done, failed))
@@ -219,6 +277,7 @@ fn main() {
     let ua = format!("vork-classify/{} ( https://github.com/vooteleaer/vork-storage )", env!("CARGO_PKG_VERSION"));
     let all: Vec<(String, Arc<dyn Catalogue + Send + Sync>)> = SCRAPERS.iter().filter_map(|(n, _)| scraper(n, &ua).map(|c| (n.to_string(), c))).collect();
     let tmdb = tmdb_key.as_deref().map(|k| Arc::new(Tmdb::new(&ua, k)));
+    let photos = vork_classify::catalogue::MusicBrainz::new(&ua);
     let pick = |names: &[String]| -> Cats { names.iter().filter_map(|n| all.iter().find(|(k, _)| k == n).map(|(_, c)| c.clone())).collect() };
     // Saved settings wake the loop.
     let (wake, woken) = mpsc::channel::<()>();
@@ -270,6 +329,13 @@ fn main() {
                 match scan(&mut conn, &music, &ns, again) {
                     Ok((0, 0)) => {}
                     Ok((done, failed)) => eprintln!("{ns}: {done} album(s) looked at{}", if failed > 0 { format!(", {failed} to try again") } else { String::new() }),
+                    Err(e) => eprintln!("{ns}: {e}"),
+                }
+            }
+            if scrapers.iter().any(|s| s == "musicbrainz") {
+                match scan_artists(&mut conn, &photos, &ns) {
+                    Ok((0, 0)) => {}
+                    Ok((done, failed)) => eprintln!("{ns}: {done} album(s)' artists looked up{}", if failed > 0 { format!(", {failed} to try again") } else { String::new() }),
                     Err(e) => eprintln!("{ns}: {e}"),
                 }
             }

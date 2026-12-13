@@ -256,3 +256,36 @@ mod tests {
         assert!(SCRAPERS.iter().any(|(n, _)| *n == "tmdb"));
     }
 }
+
+const WIKIDATA: &str = "https://www.wikidata.org/wiki/Special:EntityData";
+/// An artist's photo is asked for this wide.
+const PHOTO_WIDTH: u32 = 600;
+
+impl MusicBrainz {
+    /// Bytes from another service (Wikidata, Commons): no MusicBrainz spacing.
+    fn fetch(&self, url: &str, what: &str) -> Result<Option<Vec<u8>>, String> {
+        retrying(BUSY_WAIT, || match self.agent.get(url).call() {
+            Ok(r) => {
+                let mut data = Vec::new();
+                r.into_reader().take(MAX_COVER).read_to_end(&mut data).map_err(|e| (None, format!("{what}: {e}")))?;
+                Ok(Some(data))
+            }
+            Err(ureq::Error::Status(404, _)) => Ok(None),
+            Err(ureq::Error::Status(code, _)) => Err((Some(code), format!("{what} answered {code}"))),
+            Err(e) => Err((None, format!("{what}: {e}"))),
+        })
+    }
+}
+
+impl crate::artist::Photos for MusicBrainz {
+    fn release_artist(&self, release: &str) -> Result<Option<String>, String> {
+        Ok(crate::artist::parse_release_artist(&self.get(&format!("{MUSICBRAINZ}/release/{}?inc=artist-credits&fmt=json", encode(release)))?))
+    }
+
+    fn photo(&self, artist: &str) -> Result<Option<Vec<u8>>, String> {
+        let Some(item) = crate::artist::parse_wikidata(&self.get(&format!("{MUSICBRAINZ}/artist/{}?inc=url-rels&fmt=json", encode(artist)))?) else { return Ok(None) };
+        let Some(json) = self.fetch(&format!("{WIKIDATA}/{item}.json"), "Wikidata")? else { return Ok(None) };
+        let Some(file) = crate::artist::parse_image(&String::from_utf8_lossy(&json), &item) else { return Ok(None) };
+        self.fetch(&crate::artist::commons_url(&file, PHOTO_WIDTH), "Wikimedia Commons")
+    }
+}
