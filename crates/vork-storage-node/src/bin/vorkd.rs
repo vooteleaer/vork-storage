@@ -1196,15 +1196,10 @@ struct Daemon {
     announced_wake: Notify,
     /// This device's name for keep tags and rules (ADR-0005).
     device: String,
-    /// Per library, how often its records changed here (for `watch`),
-    /// counted from `changes_base`.
+    /// Per library, its change count as last written (for `watch`): a
+    /// mirror of the store's lasting count (ADR-0040), which is read for a
+    /// library not yet here.
     changes: Mutex<HashMap<String, u64>>,
-    /// Where counts start: the time this daemon started (ms), so a count is
-    /// never one an earlier run already gave, and `Changes` can tell a count
-    /// from before the start.
-    changes_base: u64,
-    /// Per library, which records the last changes touched (for `Changes`).
-    change_log: Mutex<HashMap<String, ChangeLog>>,
     changed: Notify,
     /// Open write sessions (the local API's WriteBegin … WriteCommit).
     sessions: Mutex<HashMap<u64, WriteSession>>,
@@ -2414,8 +2409,6 @@ async fn serve(store: Arc<SlabStore>, identity: node::IdentitySecret, endpoint: 
         keyring_heard: Mutex::new(HashMap::new()),
         device: args.device.clone(),
         changes: Mutex::new(HashMap::new()),
-        changes_base: now_ms(),
-        change_log: Mutex::new(HashMap::new()),
         changed: Notify::new(),
         sessions: Mutex::new(HashMap::new()),
         commits: Mutex::new(HashMap::new()),
@@ -3574,7 +3567,7 @@ async fn handle(d: &Daemon, req: Request) -> Result<Response, String> {
 
         Request::Changes { ns, since, terms } => {
             let terms: Vec<vork_store::Term> = terms.iter().map(|t| vork_store::Term::parse(t)).collect::<Result<_, _>>()?;
-            let (count, ids) = changes_since(d, &ns, since);
+            let (count, ids) = d.store.changes_since(&ns, since).map_err(|e| e.to_string())?;
             let Some(ids) = ids else { return Ok(Response::ChangesSince { count, records: None, gone: Vec::new() }) };
             let (mut records, mut gone) = (Vec::new(), Vec::new());
             for id in ids {
@@ -3598,7 +3591,7 @@ async fn handle(d: &Daemon, req: Request) -> Result<Response, String> {
                 let notified = d.changed.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                let count = d.changes.lock().unwrap().get(&ns).copied().unwrap_or(d.changes_base);
+                let count = change_count(d, &ns)?;
                 if count != since {
                     return Ok(Response::Changed { count });
                 }
@@ -7369,8 +7362,8 @@ fn apply_view(d: &Daemon, ns: &str) -> Result<(), String> {
     let mut cache = arc.lock().unwrap();
     let entry = &mut *cache;
     let changed;
-    // The records changed, when known (none: maybe all of them).
-    let mut touched: Vec<RecordId> = Vec::new();
+    // The library's change count after writing, when anything was.
+    let count;
     let dirty = entry.state.as_mut().map(|s| s.take_dirty()).unwrap_or_default();
     // A granter's word that the library is deleted (ADR-0034).
     let says_deleted = |st: &State, id: &RecordId| {
@@ -7397,15 +7390,14 @@ fn apply_view(d: &Daemon, ns: &str) -> Result<(), String> {
             }
         }
         changed = !changes.is_empty();
-        d.store.apply_records(ns, &changes).map_err(|e| e.to_string())?;
-        touched = changes.iter().map(|(id, _)| *id).collect();
+        count = d.store.apply_records(ns, &changes).map_err(|e| e.to_string())?;
     } else {
         // First time (or after a rebuild): the view is rewritten from the state.
         let records = entry.state.as_ref().map(|s| s.records()).unwrap_or_default();
         progress(d, ns, "Indexing its records", 0, Some(records.len() as u64));
         let written = d.store.replace_namespace(ns, &records).map_err(|e| e.to_string());
         d.ns_progress.lock().unwrap().remove(ns);
-        written?;
+        count = written?;
         entry.view_built = entry.state.is_some();
         changed = true;
         drop(records);
@@ -7413,7 +7405,7 @@ fn apply_view(d: &Daemon, ns: &str) -> Result<(), String> {
     }
     drop(cache);
     if changed {
-        ns_changed_records(d, ns, (!touched.is_empty()).then_some(touched));
+        ns_changed_records(d, ns, count);
     }
     if deleted {
         library_deleted(d, ns);
@@ -7424,66 +7416,30 @@ fn apply_view(d: &Daemon, ns: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Wakes `watch`es of `ns`: its records changed here (any of them).
+/// Wakes `watch`es of `ns`: its records changed here (any of them, so its
+/// log starts afresh: `Changes` from before answers "read it all").
 fn ns_changed(d: &Daemon, ns: &str) {
-    ns_changed_records(d, ns, None);
-}
-
-/// The most record IDs kept per library for `Changes`: beyond, the oldest
-/// changes are forgotten and a front end that far behind reads it all.
-const CHANGE_LOG_MAX: usize = 50_000;
-
-/// The records the last changes of a library touched, by change count.
-#[derive(Default)]
-struct ChangeLog {
-    /// The count from which the log is whole: `Changes` since an earlier one can't be told.
-    from: u64,
-    entries: std::collections::VecDeque<(u64, Vec<RecordId>)>,
-    ids: usize,
-}
-
-/// Wakes `watch`es of `ns`: `records` changed (none: say any may have).
-fn ns_changed_records(d: &Daemon, ns: &str, records: Option<Vec<RecordId>>) {
-    let mut log = d.change_log.lock().unwrap();
-    let count = {
-        let mut counts = d.changes.lock().unwrap();
-        let c = counts.entry(ns.to_string()).or_insert(d.changes_base);
-        *c += 1;
-        *c
-    };
-    let l = log.entry(ns.to_string()).or_insert_with(|| ChangeLog { from: d.changes_base, ..Default::default() });
-    match records {
-        Some(ids) => {
-            l.ids += ids.len();
-            l.entries.push_back((count, ids));
-            while l.ids > CHANGE_LOG_MAX {
-                let Some((c, gone)) = l.entries.pop_front() else { break };
-                l.ids -= gone.len();
-                l.from = c;
-            }
-        }
-        None => *l = ChangeLog { from: count, ..Default::default() },
+    match d.store.log_afresh(ns) {
+        Ok(count) => ns_changed_records(d, ns, count),
+        Err(e) => eprintln!("{ns}: its change log: {e}"),
     }
-    drop(log);
+}
+
+/// Wakes `watch`es of `ns`: its records changed, and its change count
+/// (lasting, in the store: ADR-0040) is now `count`.
+fn ns_changed_records(d: &Daemon, ns: &str, count: u64) {
+    d.changes.lock().unwrap().insert(ns.to_string(), count);
     d.changed.notify_waiters();
 }
 
-/// What changed in `ns` since count `since`: the count now and the records
-/// touched since (none: can't be told).
-fn changes_since(d: &Daemon, ns: &str, since: u64) -> (u64, Option<Vec<RecordId>>) {
-    let log = d.change_log.lock().unwrap();
-    let count = d.changes.lock().unwrap().get(ns).copied().unwrap_or(d.changes_base);
-    if since == count {
-        return (count, Some(Vec::new()));
+/// `ns`'s change count: as last written here, else the store's.
+fn change_count(d: &Daemon, ns: &str) -> Result<u64, String> {
+    if let Some(c) = d.changes.lock().unwrap().get(ns).copied() {
+        return Ok(c);
     }
-    let from = log.get(ns).map(|l| l.from).unwrap_or(d.changes_base);
-    if since < from || since > count {
-        return (count, None);
-    }
-    let mut ids: Vec<RecordId> = log.get(ns).map(|l| l.entries.iter().filter(|(c, _)| *c > since).flat_map(|(_, ids)| ids.iter().copied()).collect()).unwrap_or_default();
-    ids.sort_unstable();
-    ids.dedup();
-    (count, Some(ids))
+    let c = d.store.change_count(ns).map_err(|e| e.to_string())?;
+    d.changes.lock().unwrap().entry(ns.to_string()).or_insert(c);
+    Ok(c)
 }
 
 /// Resumes a library from its local checkpoint, if the cache is empty
@@ -7941,8 +7897,8 @@ async fn follow_pass(d: &Daemon, mut f: vork_store::Follow) -> Result<(), String
         && complete(&d.store, &cur)
         && let Some(snap) = read_snapshot(&d.store, &cur)
     {
-        d.store.replace_namespace(&channel_ns(&f.addr), &snap.records).map_err(|e| e.to_string())?;
-        ns_changed(d, &channel_ns(&f.addr));
+        let count = d.store.replace_namespace(&channel_ns(&f.addr), &snap.records).map_err(|e| e.to_string())?;
+        ns_changed_records(d, &channel_ns(&f.addr), count);
         for b in snap.records.iter().flat_map(|r| r.blocks.iter()) {
             if !complete(&d.store, b) && !d.store.is_wanted(&b.root).unwrap_or(false) {
                 d.store.want_file(b, &f.hints).map_err(|e| e.to_string())?;

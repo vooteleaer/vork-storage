@@ -75,6 +75,7 @@ fn usage() -> ! {
          vork [--store DIR] channel create NAME | channel publish NAME FILE [--compress] | channel publish-ns NAME LIB\n\
          vork [--store DIR] follow ADDRESS [--from NODE]... | channels\n\
          vork [--store DIR] rec add LIB [KEY=VALUE]... [--file PATH] | rec set LIB ID [KEY=VALUE]... [--unset KEY]... [--file PATH]\n\
+         vork [--store DIR] changes LIB SINCE\n\
          vork [--store DIR] rec get LIB ID | rec rm LIB ID | rec rm LIB - < IDS | rec history LIB ID | rec import LIB < LINES | rec copy LIB TO [TERM]... | query LIB[,LIB]... [--at VERSION] [TERM]... [--search NODE]\n\
          vork [--store DIR] library address LIB | library info LIB | library paths LIB | library checkpoint LIB | library lost LIB | library search LIB | library verify LIB | library keep LIB all|rules | library copies LIB [N] | library join NAME ADDRESS [--from NODE]... [--lazy]\n\
          vork [--store DIR] library announce LIB [off] [--name LABEL] [--about TEXT] | heard | library leave LIB [--mine] | library delete LIB --yes\n\
@@ -402,6 +403,29 @@ Covered ({}): {}", covered.len(), if covered.is_empty() { "none".into() } else {
                     println!("  area {:.3},{:.3} – {:.3},{:.3}", b[0], b[1], b[2], b[3]);
                 }
                 println!("  join: vork library join NAME {} --from {} --lazy", l.address, l.node);
+            }
+        }
+        "changes" => {
+            // What changed in a library since a change count (ADR-0040).
+            let ns = it.next().unwrap_or_else(|| usage());
+            let since: u64 = it.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage());
+            match client.call(libvork::Request::Changes { ns, since, terms: Vec::new() }).await.unwrap_or_else(|e| fail(e)) {
+                libvork::Response::ChangesSince { count, records, gone } => {
+                    println!("count {count}");
+                    match records {
+                        None => println!("read it all"),
+                        Some(records) => {
+                            for r in records {
+                                println!("{}", r.id);
+                            }
+                            for id in gone {
+                                println!("{id} gone");
+                            }
+                        }
+                    }
+                }
+                libvork::Response::Error { message } => fail(message),
+                _ => fail("unexpected response"),
             }
         }
         "rec" => {
