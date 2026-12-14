@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
 use libvork::{GroupOpView, GroupRow, Request, Response, ViewOp, ViewRow, WindowSpec};
@@ -38,10 +38,23 @@ enum Kind {
 }
 
 /// The live state of one definition, shared by every handle opened on it.
+/// A panic under its lock poisons it for good: its handles then answer "no
+/// such view" and go, and the next open of the definition builds anew.
 pub struct Shared {
     libs: Vec<String>,
     groups: bool,
     state: Mutex<Kind>,
+}
+
+impl Shared {
+    /// Its live state, `None` once poisoned.
+    fn state(&self) -> Option<MutexGuard<'_, Kind>> {
+        self.state.lock().ok()
+    }
+
+    fn usable(&self) -> bool {
+        !self.state.is_poisoned()
+    }
 }
 
 /// One open of a view: the id a client holds.
@@ -312,9 +325,17 @@ impl Views {
             _ => return Err("not a view request".into()),
         };
         check(&libs, may_read)?;
+        // A name the store doesn't know is refused before anything is
+        // built: building would start a change log for it.
+        for ns in &libs {
+            if store.ns_info(ns).map_err(|e| e.to_string())?.is_none() {
+                return Err(format!("no such library: {ns}"));
+            }
+        }
         let w = window(w)?;
-        // Bound first: no registry lock is held over store work.
-        let open = self.by_def.lock().unwrap().get(&def).and_then(Weak::upgrade);
+        // Bound first: no registry lock is held over store work. A poisoned
+        // state is not joined: a fresh one replaces it.
+        let open = self.by_def.lock().unwrap().get(&def).and_then(Weak::upgrade).filter(|s| s.usable());
         let shared = match open {
             Some(s) => s,
             None => {
@@ -322,7 +343,7 @@ impl Views {
                 let fresh = Arc::new(Shared { libs, groups, state: Mutex::new(kind) });
                 // Another open of it may have won meanwhile: then that one.
                 let mut by_def = self.by_def.lock().unwrap();
-                match by_def.get(&def).and_then(Weak::upgrade) {
+                match by_def.get(&def).and_then(Weak::upgrade).filter(|s| s.usable()) {
                     Some(other) => other,
                     None => {
                         by_def.retain(|_, w| w.strong_count() > 0);
@@ -335,7 +356,7 @@ impl Views {
         let handle = Arc::new(Handle { shared, keys, blocks, last_touch: Mutex::new(Instant::now()), waiters: AtomicU32::new(0) });
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let answer = {
-            let mut st = handle.shared.state.lock().unwrap();
+            let mut st = handle.shared.state().ok_or(NO_SUCH_VIEW)?;
             st.catch_up(store)?;
             st.answer(store, id, &handle, &w)?
         };
@@ -354,12 +375,24 @@ impl Views {
         Ok(handle)
     }
 
+    /// Handle `id`'s live state, locked; a poisoned one takes the handle
+    /// with it ("no such view": the client opens again).
+    fn state<'h>(&self, id: u64, handle: &'h Handle) -> Result<MutexGuard<'h, Kind>, String> {
+        match handle.shared.state() {
+            Some(st) => Ok(st),
+            None => {
+                self.remove(id);
+                Err(NO_SUCH_VIEW.into())
+            }
+        }
+    }
+
     /// Another window of view `id`, caught up first.
     pub fn read(&self, store: &SlabStore, id: u64, w: WindowSpec, groups: bool, may_read: &dyn Fn(&str) -> bool) -> Result<Response, String> {
         let w = window(w)?;
         let handle = self.handle(id, groups, may_read)?;
         handle.touch();
-        let mut st = handle.shared.state.lock().unwrap();
+        let mut st = self.state(id, &handle)?;
         st.catch_up(store)?;
         st.answer(store, id, &handle, &w)
     }
@@ -371,7 +404,7 @@ impl Views {
         let w = window(w.clone())?;
         let handle = self.handle(id, groups, may_read)?;
         handle.touch();
-        let mut st = handle.shared.state.lock().unwrap();
+        let mut st = self.state(id, &handle)?;
         st.catch_up(store)?;
         if st.version() == version && !last {
             return Ok(None);
@@ -454,11 +487,13 @@ impl Views {
     }
 
     /// Drops the handles untouched for `idle`, unless a wait is parked on
-    /// one or its view is busy now.
+    /// one or its view is busy now. A poisoned view is never busy again:
+    /// idle, its handles go.
     pub fn sweep(&self, idle: Duration) {
         let all: Vec<(u64, Arc<Handle>)> = self.by_id.lock().unwrap().iter().map(|(id, h)| (*id, h.clone())).collect();
         for (id, handle) in all {
-            let busy = handle.waiters.load(Ordering::SeqCst) > 0 || handle.shared.state.try_lock().is_err();
+            let locked = matches!(handle.shared.state.try_lock(), Err(TryLockError::WouldBlock));
+            let busy = handle.waiters.load(Ordering::SeqCst) > 0 || locked;
             let idle_now = handle.last_touch.lock().unwrap().elapsed() >= idle;
             if !busy && idle_now {
                 drop(handle);
@@ -498,6 +533,8 @@ mod tests {
 
     fn put(st: &SlabStore, ns: &str, id: u8, attrs: &[(&str, Value)]) {
         let r = Record { id: [id; 16], attrs: attrs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect::<BTreeMap<_, _>>(), blocks: vec![] };
+        // A library the store knows, as vorkd makes one.
+        st.set_ns_info(ns, &[1; 32], &[2; 32]).unwrap();
         st.apply_records(ns, &[(r.id, Some(r))]).unwrap();
     }
 
@@ -796,5 +833,64 @@ mod tests {
         let w = WindowSpec::After { library: "p".into(), id: "02".repeat(16), len: 5, key: None };
         let Response::View { start, .. } = views.read(st, id, w, false, &all).unwrap() else { panic!() };
         assert_eq!(start, 1);
+    }
+
+    /// A panic under a view's lock poisons its shared state: its handles
+    /// answer "no such view" (their clients open again) and are swept, and
+    /// a new open builds a fresh state instead of joining the broken one.
+    #[test]
+    fn a_poisoned_view_is_swept_and_opened_afresh() {
+        let t = store("poison");
+        let st = &t.1;
+        put(st, "p", 1, &[("taken", Value::Int(10))]);
+        let views = Views::new();
+        let (a, ..) = view_of(&open_photos(&views, st, &["p"]).unwrap());
+        let (b, ..) = view_of(&open_photos(&views, st, &["p"]).unwrap());
+        let shared = views.by_id.lock().unwrap()[&a].shared.clone();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = shared.state.lock().unwrap();
+            panic!("view work panicked");
+        }));
+        assert!(shared.state.is_poisoned());
+        drop(shared);
+        std::thread::sleep(Duration::from_millis(60));
+        let (c, _, total) = view_of(&open_photos(&views, st, &["p"]).unwrap());
+        assert_eq!(total, 1);
+        assert!(views.read(st, c, WindowSpec::Start { pos: 0, len: 1 }, false, &all).is_ok());
+        assert_eq!(views.read(st, b, WindowSpec::Start { pos: 0, len: 1 }, false, &all).unwrap_err(), "no such view");
+        // Poisoned is idle, not busy: the sweep takes the old handle, not the fresh one.
+        views.sweep(Duration::from_millis(50));
+        assert_eq!(views.libraries(a), None);
+        assert_eq!(views.libraries(b), None);
+        assert_eq!(views.libraries(c), Some(strs(&["p"])));
+        assert_eq!(views.shared_states(), 1);
+    }
+
+    /// A view over a library the store doesn't know is refused, and the
+    /// store is left as it was (no change log made for the name).
+    #[test]
+    fn a_view_over_an_unknown_library_is_refused_and_writes_nothing() {
+        let t = store("unknown");
+        let st = &t.1;
+        put(st, "p", 1, &[("taken", Value::Int(10)), ("album", Value::Str("x".into()))]);
+        let views = Views::new();
+        let before = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        assert_eq!(open_photos(&views, st, &["p", "nope"]).unwrap_err(), "no such library: nope");
+        let req = Request::GroupOpen {
+            libraries: strs(&["nope"]),
+            terms: vec![],
+            key: "album".into(),
+            bucket: "value".into(),
+            order: vec![],
+            desc: false,
+            keys: vec![],
+            window: WindowSpec::Start { pos: 0, len: 10 },
+        };
+        assert_eq!(views.open(st, req, &all).unwrap_err(), "no such library: nope");
+        assert_eq!(views.shared_states(), 0);
+        // Had the opens made the name's log, its count would date from them;
+        // made only now, it is later.
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(st.change_count("nope").unwrap() >= before + 30, "an open wrote a change log for an unknown library");
     }
 }

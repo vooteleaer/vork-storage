@@ -9779,6 +9779,7 @@ mod authorize_tests {
         assert!(authorize_in(&views, &none, &only_a, &open(&["a"])).is_ok());
         assert!(authorize_in(&views, &none, &only_a, &open(&["a", "b"])).is_err());
         // Another's view over b, reached by its id: refused for every form.
+        store.set_ns_info("b", &[1; 32], &[2; 32]).unwrap();
         let Response::View { view, .. } = views.open(&store, open(&["b"]), &|_| true).unwrap() else { panic!() };
         let w = libvork::WindowSpec::Start { pos: 0, len: 1 };
         for req in [
