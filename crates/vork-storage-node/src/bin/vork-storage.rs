@@ -77,7 +77,7 @@ fn usage() -> ! {
          vork [--store DIR] rec add LIB [KEY=VALUE]... [--file PATH] | rec set LIB ID [KEY=VALUE]... [--unset KEY]... [--file PATH]\n\
          vork [--store DIR] changes LIB SINCE\n\
          vork [--store DIR] view LIB[,LIB] [--where TERM]... [--order \"K desc\"] [--keys K,K] [--from N] [--len N] [--follow]\n\
-         vork [--store DIR] groups LIB[,LIB] --key K [--bucket year|month|day|…] [--where TERM]... [--order \"K desc\"] [--asc] [--from N] [--len N]\n\
+         vork [--store DIR] groups LIB[,LIB] --key K [--bucket value|year|month|day|…] [--where TERM]... [--order \"K desc\"] [--asc] [--from N] [--len N]\n\
          vork [--store DIR] rec get LIB ID | rec rm LIB ID | rec rm LIB - < IDS | rec history LIB ID | rec import LIB < LINES | rec copy LIB TO [TERM]... | query LIB[,LIB]... [--at VERSION] [TERM]... [--search NODE]\n\
          vork [--store DIR] library address LIB | library info LIB | library paths LIB | library checkpoint LIB | library lost LIB | library search LIB | library verify LIB | library keep LIB all|rules | library copies LIB [N] | library join NAME ADDRESS [--from NODE]... [--lazy]\n\
          vork [--store DIR] library announce LIB [off] [--name LABEL] [--about TEXT] | heard | library leave LIB [--mine] | library delete LIB --yes\n\
@@ -483,24 +483,7 @@ Covered ({}): {}", covered.len(), if covered.is_empty() { "none".into() } else {
         }
         "groups" => {
             // A group view (ADR-0041): `value count`.
-            let libs: Vec<String> = it.next().unwrap_or_else(|| usage()).split(',').map(String::from).collect();
-            let (mut terms, mut order, mut key, mut bucket) = (Vec::new(), Vec::new(), None, String::new());
-            let (mut from, mut len, mut desc) = (0u64, 50u64, true);
-            while let Some(arg) = it.next() {
-                match arg.as_str() {
-                    "--where" => terms.push(it.next().unwrap_or_else(|| usage())),
-                    "--order" => order = order_keys(&it.next().unwrap_or_else(|| usage())),
-                    "--key" => key = Some(it.next().unwrap_or_else(|| usage())),
-                    "--bucket" => bucket = it.next().unwrap_or_else(|| usage()),
-                    "--from" => from = it.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
-                    "--len" => len = it.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
-                    "--asc" => desc = false,
-                    _ => usage(),
-                }
-            }
-            let key = key.unwrap_or_else(|| usage());
-            let window = libvork::WindowSpec::Start { pos: from, len };
-            let req = libvork::Request::GroupOpen { libraries: libs, terms, key, bucket, order, desc, keys: Vec::new(), window };
+            let req = group_open(&mut it).unwrap_or_else(|| usage());
             let view = libvork::GroupView::open(client, req).await.unwrap_or_else(|e| fail(e));
             println!("{} group(s)", view.total);
             for g in &view.groups {
@@ -1643,6 +1626,29 @@ fn order_keys(spec: &str) -> Vec<String> {
         .collect()
 }
 
+/// `groups LIB[,LIB] --key K [options]` as the request that opens it (the
+/// bucket `value` unless `--bucket` says);
+/// `None` for bad usage.
+fn group_open(it: &mut impl Iterator<Item = String>) -> Option<libvork::Request> {
+    let libs: Vec<String> = it.next()?.split(',').map(String::from).collect();
+    let (mut terms, mut order, mut key, mut bucket) = (Vec::new(), Vec::new(), None, "value".to_string());
+    let (mut from, mut len, mut desc) = (0u64, 50u64, true);
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--where" => terms.push(it.next()?),
+            "--order" => order = order_keys(&it.next()?),
+            "--key" => key = Some(it.next()?),
+            "--bucket" => bucket = it.next()?,
+            "--from" => from = it.next()?.parse().ok()?,
+            "--len" => len = it.next()?.parse().ok()?,
+            "--asc" => desc = false,
+            _ => return None,
+        }
+    }
+    let window = libvork::WindowSpec::Start { pos: from, len };
+    Some(libvork::Request::GroupOpen { libraries: libs, terms, key: key?, bucket, order, desc, keys: Vec::new(), window })
+}
+
 fn print_op(name: &str, pos: u64, row: Option<&libvork::ViewRow>) {
     match row {
         Some(r) => {
@@ -1731,6 +1737,17 @@ mod tests {
         assert!(in_a_day >= now + 86_399_000 && in_a_day <= now + 86_401_000);
         assert!(super::parse_time("+3w").is_err());
         assert!(super::parse_time("tomorrow").is_err());
+    }
+
+    #[test]
+    fn groups_bucket_defaults_to_value() {
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>().into_iter();
+        let Some(libvork::Request::GroupOpen { bucket, key, libraries, .. }) = super::group_open(&mut args(&["music", "--key", "album"])) else { panic!() };
+        assert_eq!((bucket.as_str(), key.as_str(), libraries), ("value", "album", vec!["music".to_string()]));
+        let Some(libvork::Request::GroupOpen { bucket, .. }) = super::group_open(&mut args(&["p", "--key", "taken", "--bucket", "month"])) else { panic!() };
+        assert_eq!(bucket, "month");
+        assert!(super::group_open(&mut args(&["p"])).is_none(), "--key is needed");
+        assert!(super::group_open(&mut args(&["p", "--key", "a", "--len", "x"])).is_none());
     }
 }
 
