@@ -239,6 +239,45 @@ pub enum Request {
     /// their digest. Unchanged at the end of the wait: the digest without
     /// records. Over a Link (`--via`) only a changed answer travels.
     LiveQuery { ns: String, terms: Vec<String>, since: String, timeout_ms: u64 },
+    /// Opens a live view (ADR-0041): the records of `libraries` matching
+    /// `terms`, ordered by `order` (attribute names, `-` prefix for
+    /// descending), kept by the daemon so later `ViewRead`/`ViewWait` answer
+    /// windows of it. `keys` limits the attributes each row carries (empty:
+    /// all); `blocks` asks for the content blocks too. Answers `View` with
+    /// the first `window`.
+    ViewOpen {
+        libraries: Vec<String>,
+        terms: Vec<String>,
+        order: Vec<String>,
+        keys: Vec<String>,
+        #[serde(default)]
+        blocks: bool,
+        window: WindowSpec,
+    },
+    /// Another window of view `view`.
+    ViewRead { view: u64, window: WindowSpec },
+    /// Waits, for at most `timeout_ms`, until view `view` is past `version`,
+    /// then answers `ViewChanged` (rows in `window` come with their ops).
+    ViewWait { view: u64, version: u64, window: WindowSpec, timeout_ms: u64 },
+    ViewClose { view: u64 },
+    /// Opens a group view (ADR-0041): the records of `libraries` matching
+    /// `terms`, grouped by the value of `key` (`"a|b"`: the first attribute
+    /// present; `bucket` coarsens it, e.g. dates to years), the groups
+    /// ordered by value (`desc` reverses). `order` orders the records inside
+    /// a group (the group's `first` is the first of them). Answers `Groups`.
+    GroupOpen {
+        libraries: Vec<String>,
+        terms: Vec<String>,
+        key: String,
+        bucket: String,
+        order: Vec<String>,
+        desc: bool,
+        keys: Vec<String>,
+        window: WindowSpec,
+    },
+    GroupRead { view: u64, window: WindowSpec },
+    GroupWait { view: u64, version: u64, window: WindowSpec, timeout_ms: u64 },
+    GroupClose { view: u64 },
     /// What changed in library `ns` since change count `since` (a `Watch`
     /// answer's): the records changed, as they are now, and the IDs of those
     /// gone, so a front end updates what it shows instead of reading the
@@ -731,6 +770,74 @@ pub struct RecordView {
     pub blocks: Vec<String>,
 }
 
+/// Which part of a view a request wants (ADR-0041).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WindowSpec {
+    /// `len` rows from position `pos`.
+    Start { pos: u64, len: u64 },
+    /// The last `len` rows.
+    End { len: u64 },
+    /// `len` rows after the row `library`/`id`. `key` is that row's sort key
+    /// (`ViewRow::key`), so an anchor whose record was removed still finds
+    /// its place.
+    After {
+        library: String,
+        id: String,
+        len: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none", with = "serde_bytes")]
+        key: Option<Vec<u8>>,
+    },
+    /// `len` rows before the row `library`/`id`; `key` as for `After`.
+    Before {
+        library: String,
+        id: String,
+        len: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none", with = "serde_bytes")]
+        key: Option<Vec<u8>>,
+    },
+}
+
+/// A row of a view: the record and the library it is in.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ViewRow {
+    pub library: String,
+    pub record: RecordView,
+    /// The row's composed sort key: pass it back as an anchor's `key`.
+    #[serde(default, with = "serde_bytes")]
+    pub key: Vec<u8>,
+}
+
+/// One change to a view's rows. Ops are sequential: apply them in order,
+/// each position counted after the earlier ops. `row` is present only when
+/// `pos` is inside the window the wait named.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ViewOp {
+    Insert { pos: u64, row: Option<ViewRow> },
+    Remove { pos: u64 },
+    Update { pos: u64, row: Option<ViewRow> },
+}
+
+/// A group of a group view: its value, how many records it holds, and the
+/// first of them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GroupRow {
+    pub value: String,
+    pub count: u64,
+    pub first: ViewRow,
+}
+
+/// One change to a group view's groups. Ops apply in order, each position
+/// counted after the earlier ops. `Upsert` replaces the group at `pos` if
+/// that group has the same `value`, else inserts `group` at `pos`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum GroupOpView {
+    Upsert { pos: u64, group: GroupRow },
+    Remove { pos: u64 },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum Response {
@@ -743,6 +850,15 @@ pub enum Response {
     /// What changed since a change count (`Changes`): the count now, the
     /// records changed (none: read the library again) and those gone.
     ChangesSince { count: u64, records: Option<Vec<RecordView>>, gone: Vec<String> },
+    /// A window of a view: `rows` from position `start` of `total`, at `version`.
+    View { view: u64, version: u64, total: u64, start: u64, rows: Vec<ViewRow> },
+    /// A view moved on: its new `version` and `total`, and the `ops` that
+    /// take the previous version to it; none: too much changed (or the view
+    /// lost track), read the window again.
+    ViewChanged { version: u64, total: u64, ops: Option<Vec<ViewOp>> },
+    /// A window of a group view.
+    Groups { view: u64, version: u64, total: u64, start: u64, groups: Vec<GroupRow> },
+    GroupsChanged { version: u64, total: u64, ops: Option<Vec<GroupOpView>> },
     /// A live query's answer: `records` when it changed, else none.
     LiveRecords { digest: String, records: Option<Vec<RecordView>> },
     Pong {
@@ -1674,6 +1790,141 @@ impl Client {
     }
 }
 
+/// A live view of rows (ADR-0041), held on the daemon. `rows` is the last
+/// window read; the helper never applies ops to it: the app does, or reads
+/// again.
+pub struct View {
+    pub client: Client,
+    pub id: u64,
+    pub version: u64,
+    pub total: u64,
+    pub start: u64,
+    pub rows: Vec<ViewRow>,
+    window: WindowSpec,
+}
+
+impl View {
+    /// `req` must be a `Request::ViewOpen`.
+    pub async fn open(mut client: Client, req: Request) -> Result<View, ClientError> {
+        let window = match &req {
+            Request::ViewOpen { window, .. } => window.clone(),
+            _ => return Err(ClientError::Unexpected),
+        };
+        match client.call(req).await? {
+            Response::View { view, version, total, start, rows } => Ok(View { client, id: view, version, total, start, rows, window }),
+            _ => Err(ClientError::Unexpected),
+        }
+    }
+
+    /// Reads `window` and keeps it as the window `wait` names.
+    pub async fn read(&mut self, window: WindowSpec) -> Result<(), ClientError> {
+        let req = Request::ViewRead { view: self.id, window: window.clone() };
+        match self.client.call(req).await? {
+            Response::View { version, total, start, rows, .. } => {
+                self.version = version;
+                self.total = total;
+                self.start = start;
+                self.rows = rows;
+                self.window = window;
+                Ok(())
+            }
+            _ => Err(ClientError::Unexpected),
+        }
+    }
+
+    /// Waits for a change. `Some(ops)`: the ops from the held version to the
+    /// new one (`version` and `total` are updated; `rows` is not). `None`:
+    /// the view reset, and the window was read again. Nothing changed within
+    /// `timeout`: `Some` of no ops.
+    pub async fn wait(&mut self, timeout: std::time::Duration) -> Result<Option<Vec<ViewOp>>, ClientError> {
+        let req = Request::ViewWait { view: self.id, version: self.version, window: self.window.clone(), timeout_ms: timeout.as_millis() as u64 };
+        match self.client.call(req).await? {
+            Response::ViewChanged { version, total, ops: Some(ops) } => {
+                self.version = version;
+                self.total = total;
+                Ok(Some(ops))
+            }
+            Response::ViewChanged { ops: None, .. } => {
+                let window = self.window.clone();
+                self.read(window).await?;
+                Ok(None)
+            }
+            _ => Err(ClientError::Unexpected),
+        }
+    }
+
+    pub async fn close(mut self) -> Result<(), ClientError> {
+        match self.client.call(Request::ViewClose { view: self.id }).await? {
+            Response::Done => Ok(()),
+            _ => Err(ClientError::Unexpected),
+        }
+    }
+}
+
+/// A live view of groups (ADR-0041); as `View`.
+pub struct GroupView {
+    pub client: Client,
+    pub id: u64,
+    pub version: u64,
+    pub total: u64,
+    pub start: u64,
+    pub groups: Vec<GroupRow>,
+    window: WindowSpec,
+}
+
+impl GroupView {
+    /// `req` must be a `Request::GroupOpen`.
+    pub async fn open(mut client: Client, req: Request) -> Result<GroupView, ClientError> {
+        let window = match &req {
+            Request::GroupOpen { window, .. } => window.clone(),
+            _ => return Err(ClientError::Unexpected),
+        };
+        match client.call(req).await? {
+            Response::Groups { view, version, total, start, groups } => Ok(GroupView { client, id: view, version, total, start, groups, window }),
+            _ => Err(ClientError::Unexpected),
+        }
+    }
+
+    pub async fn read(&mut self, window: WindowSpec) -> Result<(), ClientError> {
+        let req = Request::GroupRead { view: self.id, window: window.clone() };
+        match self.client.call(req).await? {
+            Response::Groups { version, total, start, groups, .. } => {
+                self.version = version;
+                self.total = total;
+                self.start = start;
+                self.groups = groups;
+                self.window = window;
+                Ok(())
+            }
+            _ => Err(ClientError::Unexpected),
+        }
+    }
+
+    pub async fn wait(&mut self, timeout: std::time::Duration) -> Result<Option<Vec<GroupOpView>>, ClientError> {
+        let req = Request::GroupWait { view: self.id, version: self.version, window: self.window.clone(), timeout_ms: timeout.as_millis() as u64 };
+        match self.client.call(req).await? {
+            Response::GroupsChanged { version, total, ops: Some(ops) } => {
+                self.version = version;
+                self.total = total;
+                Ok(Some(ops))
+            }
+            Response::GroupsChanged { ops: None, .. } => {
+                let window = self.window.clone();
+                self.read(window).await?;
+                Ok(None)
+            }
+            _ => Err(ClientError::Unexpected),
+        }
+    }
+
+    pub async fn close(mut self) -> Result<(), ClientError> {
+        match self.client.call(Request::GroupClose { view: self.id }).await? {
+            Response::Done => Ok(()),
+            _ => Err(ClientError::Unexpected),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     fn cached(ns: &str, count: u64, ids: &[&str]) -> QueryCache {
@@ -1769,5 +2020,59 @@ mod tests {
         clear_starting(&store);
         assert_eq!(starting(&store), None);
         let _ = std::fs::remove_dir_all(&store);
+    }
+
+    fn rt<T: Serialize + serde::de::DeserializeOwned>(v: &T) -> T {
+        rmp_serde::from_slice(&rmp_serde::to_vec_named(v).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn view_requests_round_trip() {
+        let rec = RecordView { id: "a".into(), attrs: vec![("n".into(), AttrValue::Str("x".into()))], blocks: vec![] };
+        let row = ViewRow { library: "L".into(), record: rec, key: vec![1, 2, 3] };
+        let wins = vec![
+            WindowSpec::Start { pos: 3, len: 10 },
+            WindowSpec::End { len: 5 },
+            WindowSpec::After { library: "L".into(), id: "a".into(), len: 4, key: Some(vec![9, 8]) },
+            WindowSpec::Before { library: "L".into(), id: "a".into(), len: 4, key: None },
+        ];
+        for w in &wins {
+            let back: WindowSpec = rt(w);
+            assert_eq!(&back, w);
+        }
+        let reqs = vec![
+            Request::ViewOpen { libraries: vec!["L".into()], terms: vec!["has:x".into()], order: vec!["-n".into()], keys: vec!["n".into()], blocks: true, window: wins[0].clone() },
+            Request::ViewRead { view: 1, window: wins[2].clone() },
+            Request::ViewWait { view: 1, version: 7, window: wins[1].clone(), timeout_ms: 500 },
+            Request::ViewClose { view: 1 },
+            Request::GroupOpen { libraries: vec!["L".into()], terms: vec![], key: "a|b".into(), bucket: "year".into(), order: vec![], desc: true, keys: vec![], window: wins[0].clone() },
+            Request::GroupRead { view: 2, window: wins[3].clone() },
+            Request::GroupWait { view: 2, version: 1, window: wins[0].clone(), timeout_ms: 0 },
+            Request::GroupClose { view: 2 },
+        ];
+        for r in &reqs {
+            let back: Request = rt(r);
+            assert_eq!(format!("{back:?}"), format!("{r:?}"));
+        }
+        let group = GroupRow { value: "2020".into(), count: 3, first: row.clone() };
+        let resps = vec![
+            Response::View { view: 1, version: 2, total: 3, start: 0, rows: vec![row.clone()] },
+            Response::ViewChanged { version: 3, total: 4, ops: Some(vec![
+                ViewOp::Insert { pos: 0, row: Some(row.clone()) },
+                ViewOp::Remove { pos: 1 },
+                ViewOp::Update { pos: 2, row: None },
+            ]) },
+            Response::ViewChanged { version: 3, total: 4, ops: None },
+            Response::Groups { view: 2, version: 1, total: 1, start: 0, groups: vec![group.clone()] },
+            Response::GroupsChanged { version: 2, total: 2, ops: Some(vec![
+                GroupOpView::Upsert { pos: 0, group },
+                GroupOpView::Remove { pos: 1 },
+            ]) },
+            Response::GroupsChanged { version: 2, total: 2, ops: None },
+        ];
+        for r in &resps {
+            let back: Response = rt(r);
+            assert_eq!(format!("{back:?}"), format!("{r:?}"));
+        }
     }
 }

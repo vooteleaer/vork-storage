@@ -3270,6 +3270,16 @@ async fn handle(d: &Daemon, req: Request) -> Result<Response, String> {
     match req {
         Request::Hello { .. } => Ok(Response::Done), // the owner needs no token
 
+        // Live views (ADR-0041): served by a later change.
+        Request::ViewOpen { .. }
+        | Request::ViewRead { .. }
+        | Request::ViewWait { .. }
+        | Request::ViewClose { .. }
+        | Request::GroupOpen { .. }
+        | Request::GroupRead { .. }
+        | Request::GroupWait { .. }
+        | Request::GroupClose { .. } => Err("not supported yet".into()),
+
         Request::AppAdd { name, namespaces, write, device, keys } => {
             if name.is_empty() || namespaces.is_empty() {
                 return Err("an app needs a name and at least one library".into());
