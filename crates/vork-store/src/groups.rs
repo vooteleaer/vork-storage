@@ -5,10 +5,11 @@
 //! Like a live view ([`crate::Live`]), a group set is kept current from the
 //! change log and answers clients a few versions behind with the ops since.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use vork_core::record::{Record, RecordId, Value};
 
+use crate::db::sort_key;
 use crate::views::{Filter, Order, Since, OPS_KEPT};
 use crate::{SlabStore, StoreError};
 
@@ -24,7 +25,7 @@ pub enum Bucket {
     Day,
     /// A path's parent folder, without a trailing slash (`/` for the root).
     Dir,
-    /// The first n characters, lowercased.
+    /// The first n characters, lowercased; ordered by value type, then text.
     Prefix(usize),
     /// Attribute names starting with this prefix (`person:`); the group's
     /// value is the whole name. The view's keys are not used.
@@ -59,29 +60,57 @@ impl Bucket {
 
     /// The distinct groups `r` falls in: under the first of `keys` it has
     /// (each element of a list), or by its attribute names for `Keys`.
-    /// Values the bucket can't read are left out.
-    fn of(&self, keys: &[String], r: &Record) -> BTreeSet<String> {
+    /// Values the bucket can't read are left out. Each group comes with its
+    /// sort key (the smallest, if two values of the record render alike).
+    fn of(&self, keys: &[String], r: &Record) -> BTreeMap<String, Vec<u8>> {
+        let mut out = BTreeMap::new();
         if let Bucket::Keys(p) = self {
-            return r.attrs.keys().filter(|k| k.starts_with(p.as_str())).cloned().collect();
+            for k in r.attrs.keys().filter(|k| k.starts_with(p.as_str())) {
+                out.insert(k.clone(), k.as_bytes().to_vec());
+            }
+            return out;
         }
-        let Some(v) = keys.iter().find_map(|k| r.attrs.get(k)) else { return BTreeSet::new() };
-        match v {
-            Value::List(items) => items.iter().filter_map(|v| self.render(v)).collect(),
-            v => self.render(v).into_iter().collect(),
+        let Some(v) = keys.iter().find_map(|k| r.attrs.get(k)) else { return out };
+        let items = match v {
+            Value::List(items) => items.as_slice(),
+            v => std::slice::from_ref(v),
+        };
+        for (value, sort) in items.iter().filter_map(|v| self.render(v)) {
+            match out.get_mut(&value) {
+                Some(s) if *s <= sort => {}
+                Some(s) => *s = sort,
+                None => {
+                    out.insert(value, sort);
+                }
+            }
         }
+        out
     }
 
-    fn render(&self, v: &Value) -> Option<String> {
+    /// A scalar's group, as text, and the key that orders the group: the
+    /// index encoding of the value (ints numerically, before strings) for
+    /// `Value`; its type tag and the text for `Prefix`; the text itself,
+    /// already in date or path order, for the others.
+    fn render(&self, v: &Value) -> Option<(String, Vec<u8>)> {
+        let text = |t: String| {
+            let sort = t.as_bytes().to_vec();
+            (t, sort)
+        };
         match self {
-            Bucket::Value => plain(v),
-            Bucket::Year => date_of(v).map(|(y, _, _)| format!("{y:04}")),
-            Bucket::Month => date_of(v).map(|(y, m, _)| format!("{y:04}-{m:02}")),
-            Bucket::Day => date_of(v).map(|(y, m, d)| format!("{y:04}-{m:02}-{d:02}")),
+            Bucket::Value => Some((plain(v)?, sort_key(v)?)),
+            Bucket::Year => date_of(v).map(|(y, _, _)| text(format!("{y:04}"))),
+            Bucket::Month => date_of(v).map(|(y, m, _)| text(format!("{y:04}-{m:02}"))),
+            Bucket::Day => date_of(v).map(|(y, m, d)| text(format!("{y:04}-{m:02}-{d:02}"))),
             Bucket::Dir => match v {
-                Value::Str(p) => parent_dir(p),
+                Value::Str(p) => parent_dir(p).map(text),
                 _ => None,
             },
-            Bucket::Prefix(n) => plain(v).map(|s| s.to_lowercase().chars().take(*n).collect()),
+            Bucket::Prefix(n) => {
+                let tag = *sort_key(v)?.first()?;
+                let t: String = plain(v)?.to_lowercase().chars().take(*n).collect();
+                let sort = [&[tag][..], t.as_bytes()].concat();
+                Some((t, sort))
+            }
             Bucket::Keys(_) => None,
         }
     }
@@ -100,17 +129,18 @@ fn plain(v: &Value) -> Option<String> {
 }
 
 /// The UTC date of ms since the epoch, or of a string's leading `YYYY-MM-DD`.
+/// Years outside 0..=9999 are none (they would not render as four digits).
 fn date_of(v: &Value) -> Option<(i64, u32, u32)> {
     match v {
-        Value::Int(ms) => Some(civil_from_days(ms.div_euclid(86_400_000))),
+        Value::Int(ms) => Some(civil_from_days(ms.div_euclid(86_400_000))).filter(|(y, _, _)| (0..=9999).contains(y)),
         Value::Str(s) => {
+            // Bytes, not str slices: a multi-byte character may sit anywhere.
             let b = s.as_bytes();
             if b.len() < 10 || b[4] != b'-' || b[7] != b'-' {
                 return None;
             }
             let digits = |r: std::ops::Range<usize>| -> Option<u32> {
-                let part = &s[r];
-                part.bytes().all(|c| c.is_ascii_digit()).then(|| part.parse().ok()).flatten()
+                b[r].iter().try_fold(0u32, |n, c| c.is_ascii_digit().then(|| n * 10 + u32::from(c - b'0')))
             };
             let (y, m, d) = (digits(0..4)?, digits(5..7)?, digits(8..10)?);
             ((1..=12).contains(&m) && (1..=31).contains(&d)).then_some((y as i64, m, d))
@@ -163,8 +193,12 @@ pub enum GroupOp {
 /// A record's place in a group: its order key, library and ID.
 type Member = (Vec<u8>, String, RecordId);
 
-/// The groups of a view's records, ordered by value (as bytes), and kept
-/// current from the change log.
+/// A record's order key and its groups, each with the sort key it gave.
+type Placed = (Vec<u8>, BTreeMap<String, Vec<u8>>);
+
+/// The groups of a view's records, ordered like rows by their values (see
+/// [`Bucket`] for each bucket's sort key, ties by the text), and kept current
+/// from the change log.
 #[derive(Debug, Clone)]
 pub struct GroupSet {
     pub libs: Vec<String>,
@@ -186,8 +220,13 @@ pub struct GroupSet {
     complete_from: u64,
     /// Each group's records, sorted (the first is the representative).
     members: HashMap<String, BTreeSet<Member>>,
-    /// Each grouped record's order key and groups.
-    placed: HashMap<(String, RecordId), (Vec<u8>, BTreeSet<String>)>,
+    /// Each group's members' sort keys, counted: the smallest orders the
+    /// group (values of different types may render alike).
+    sorts: HashMap<String, BTreeMap<Vec<u8>, u64>>,
+    /// The sort key each group in `groups` was placed by.
+    listed: HashMap<String, Vec<u8>>,
+    /// Each grouped record's order key and groups with their sort keys.
+    placed: HashMap<(String, RecordId), Placed>,
 }
 
 impl SlabStore {
@@ -215,6 +254,8 @@ impl SlabStore {
             ops: VecDeque::new(),
             complete_from: 1,
             members: HashMap::new(),
+            sorts: HashMap::new(),
+            listed: HashMap::new(),
             placed: HashMap::new(),
         };
         for ns in libs {
@@ -223,12 +264,14 @@ impl SlabStore {
             set.counts.insert(ns.clone(), self.change_count(ns)?);
             for id in self.view_candidates(ns, &set.filter)? {
                 let rec = self.get_record(ns, &id)?;
-                set.place(rec, ns, id, &mut BTreeSet::new());
+                set.place(rec, ns, id, &mut BTreeSet::new(), &mut BTreeSet::new());
             }
         }
-        let mut groups: Vec<Group> = set.members.keys().filter_map(|v| set.group(v)).collect();
-        groups.sort_by(|a, b| set.cmp_values(&a.value, &b.value));
-        set.groups = groups;
+        let mut groups: Vec<(Vec<u8>, Group)> =
+            set.members.keys().filter_map(|v| Some((set.sort_of(v)?, set.group(v)?))).collect();
+        groups.sort_by(|a, b| set.cmp_groups((&a.0, &a.1.value), (&b.0, &b.1.value)));
+        set.listed = groups.iter().map(|(s, g)| (g.value.clone(), s.clone())).collect();
+        set.groups = groups.into_iter().map(|(_, g)| g).collect();
         Ok(set)
     }
 }
@@ -283,15 +326,17 @@ impl GroupSet {
             read_all.push((ns, count, recs));
         }
         let mut touched = BTreeSet::new();
+        let mut refresh = BTreeSet::new();
         for (ns, count, recs) in read_all {
             for (id, r) in recs {
-                self.place(r, &ns, id, &mut touched);
+                self.place(r, &ns, id, &mut touched, &mut refresh);
             }
             self.counts.insert(ns, count);
         }
         let mut ops = Vec::new();
         for value in touched {
-            self.update_group(&value, &mut ops);
+            let force = refresh.contains(&value);
+            self.update_group(&value, force, &mut ops);
         }
         if ops.is_empty() {
             return Ok(false);
@@ -315,9 +360,23 @@ impl GroupSet {
         Ok(())
     }
 
-    fn cmp_values(&self, a: &str, b: &str) -> std::cmp::Ordering {
-        let c = a.as_bytes().cmp(b.as_bytes());
+    /// Groups compare by sort key, then by text; `desc` reverses both.
+    fn cmp_groups(&self, a: (&[u8], &str), b: (&[u8], &str)) -> std::cmp::Ordering {
+        let c = (a.0, a.1.as_bytes()).cmp(&(b.0, b.1.as_bytes()));
         if self.desc { c.reverse() } else { c }
+    }
+
+    /// The key that orders a group now: its members' smallest.
+    fn sort_of(&self, value: &str) -> Option<Vec<u8>> {
+        self.sorts.get(value)?.keys().next().cloned()
+    }
+
+    /// Where a group with this sort key and value sits (or would) in `groups`.
+    fn search(&self, sort: &[u8], value: &str) -> Result<usize, usize> {
+        self.groups.binary_search_by(|g| {
+            let gs = self.listed.get(&g.value).map(Vec::as_slice).unwrap_or_default();
+            self.cmp_groups((gs, &g.value), (sort, value))
+        })
     }
 
     /// A group as its members make it, `None` when it has none.
@@ -328,16 +387,32 @@ impl GroupSet {
     }
 
     /// Moves one record to the groups it now falls in (none if gone or
-    /// filtered out), noting every group it left or joined in `touched`.
-    fn place(&mut self, rec: Option<Record>, ns: &str, id: RecordId, touched: &mut BTreeSet<String>) {
+    /// filtered out), noting every group it left or joined in `touched`, and
+    /// in `refresh` the groups it was the representative of (its own keys
+    /// may have changed even where the group's numbers didn't).
+    fn place(&mut self, rec: Option<Record>, ns: &str, id: RecordId, touched: &mut BTreeSet<String>, refresh: &mut BTreeSet<String>) {
         let slot = (ns.to_string(), id);
         if let Some((key, values)) = self.placed.remove(&slot) {
             let member = (key, slot.0.clone(), id);
-            for v in values {
+            for (v, sort) in values {
                 if let Some(m) = self.members.get_mut(&v) {
+                    if m.first() == Some(&member) {
+                        refresh.insert(v.clone());
+                    }
                     m.remove(&member);
                     if m.is_empty() {
                         self.members.remove(&v);
+                    }
+                }
+                if let Some(s) = self.sorts.get_mut(&v) {
+                    if let Some(n) = s.get_mut(&sort) {
+                        *n -= 1;
+                        if *n == 0 {
+                            s.remove(&sort);
+                        }
+                    }
+                    if s.is_empty() {
+                        self.sorts.remove(&v);
                     }
                 }
                 touched.insert(v);
@@ -349,34 +424,48 @@ impl GroupSet {
             return;
         }
         let key = self.order.key_of(&r);
-        for v in &values {
+        for (v, sort) in &values {
             self.members.entry(v.clone()).or_default().insert((key.clone(), slot.0.clone(), id));
+            *self.sorts.entry(v.clone()).or_default().entry(sort.clone()).or_default() += 1;
             touched.insert(v.clone());
         }
         self.placed.insert(slot, (key, values));
     }
 
     /// Brings `value`'s entry in `groups` in line with its members, pushing
-    /// the op that tells it (none if it didn't change).
-    fn update_group(&mut self, value: &str, ops: &mut Vec<GroupOp>) {
-        let now = self.group(value);
-        let found = self.groups.binary_search_by(|g| self.cmp_values(&g.value, value));
-        match (found, now) {
-            (Ok(pos), None) => {
+    /// the ops that tell it: none if it didn't change, unless `force` (its
+    /// representative changed in place).
+    fn update_group(&mut self, value: &str, force: bool, ops: &mut Vec<GroupOp>) {
+        let now = self.group(value).zip(self.sort_of(value));
+        let old = self.listed.get(value).cloned().map(|s| {
+            let pos = self.search(&s, value).expect("a listed group is in `groups`");
+            (pos, s)
+        });
+        match (old, now) {
+            (None, None) => {}
+            (Some((pos, _)), None) => {
                 self.groups.remove(pos);
+                self.listed.remove(value);
                 ops.push(GroupOp::Remove(pos));
             }
-            (Ok(pos), Some(g)) => {
-                if self.groups[pos] != g {
+            (Some((pos, s)), Some((g, sort))) if s == sort => {
+                if force || self.groups[pos] != g {
                     self.groups[pos] = g.clone();
                     ops.push(GroupOp::Upsert(pos, g));
                 }
             }
-            (Err(pos), Some(g)) => {
+            (old, Some((g, sort))) => {
+                // New, or its sort key changed: (re)placed where it now sorts.
+                if let Some((pos, _)) = old {
+                    self.groups.remove(pos);
+                    self.listed.remove(value);
+                    ops.push(GroupOp::Remove(pos));
+                }
+                let pos = self.search(&sort, value).unwrap_or_else(|p| p);
                 self.groups.insert(pos, g.clone());
+                self.listed.insert(value.to_string(), sort);
                 ops.push(GroupOp::Upsert(pos, g));
             }
-            (Err(_), None) => {}
         }
     }
 }

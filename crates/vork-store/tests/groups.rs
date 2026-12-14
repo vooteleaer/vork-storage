@@ -63,6 +63,12 @@ fn months_of_ms_and_iso() {
     put(&st, rec(3, &[("taken", s("2023-01-01"))]));
     put(&st, rec(4, &[("taken", s("not a date"))]));
     put(&st, rec(5, &[("title", s("no date at all"))]));
+    // A multi-byte character where the day's digits are: no group, no panic.
+    put(&st, rec(6, &[("taken", s("2024-08-1\u{e9}"))]));
+    // Years outside 0..=9999 fall out.
+    put(&st, rec(7, &[("mtime", Value::Int(i64::MIN))]));
+    put(&st, rec(8, &[("mtime", Value::Int(300_000_000_000_000))]));
+    put(&st, rec(9, &[("mtime", Value::Int(-100_000_000_000_000))]));
     let g = groups(&st, &["taken", "mtime"], "month", &["taken|mtime"], false);
     assert_eq!(counts(&g), vec![("2023-01".into(), 1), ("2024-08".into(), 2)]);
     let g = groups(&st, &["taken", "mtime"], "year", &["taken|mtime"], true);
@@ -95,7 +101,15 @@ fn list_values_group_under_each() {
     put(&st, rec(1, &[("album", Value::List(vec![s("A")])), ("taken", Value::Int(20))]));
     assert!(g.catch_up(&st).unwrap());
     assert_eq!(counts(&g), vec![("A".into(), 1), ("B".into(), 1)]);
-    assert_eq!(ops(&g, v0), vec![GroupOp::Upsert(1, Group { value: "B".into(), count: 1, first: id(2) })]);
+    // A's count and first are unchanged; it is still told, since its
+    // representative (photo 1) itself changed.
+    assert_eq!(
+        ops(&g, v0),
+        vec![
+            GroupOp::Upsert(0, Group { value: "A".into(), count: 1, first: id(1) }),
+            GroupOp::Upsert(1, Group { value: "B".into(), count: 1, first: id(2) }),
+        ]
+    );
     assert!(!g.catch_up(&st).unwrap(), "nothing new");
 }
 
@@ -125,6 +139,32 @@ fn representative_is_first_in_order() {
     put(&st, rec(5, &[("taken", s("2024-08-25"))]));
     assert!(g.catch_up(&st).unwrap());
     assert_eq!(ops(&g, v0), vec![GroupOp::Upsert(0, Group { value: "2024-08".into(), count: 4, first: id(5) })]);
+    // The representative's own keys change, its place doesn't: clients must refetch it.
+    let v1 = g.version;
+    put(&st, rec(5, &[("taken", s("2024-08-25")), ("title", s("new cover"))]));
+    assert!(g.catch_up(&st).unwrap());
+    assert_eq!(ops(&g, v1), vec![GroupOp::Upsert(0, Group { value: "2024-08".into(), count: 4, first: id(5) })]);
+    // Another member changing without moving the first: nothing to tell.
+    let v2 = g.version;
+    put(&st, rec(1, &[("taken", s("2024-08-01")), ("title", s("x"))]));
+    assert!(!g.catch_up(&st).unwrap());
+    assert_eq!(ops(&g, v2), vec![]);
+}
+
+#[test]
+fn int_values_group_in_number_order() {
+    let (_d, st) = store();
+    put(&st, rec(1, &[("season", Value::Int(10))]));
+    put(&st, rec(2, &[("season", Value::Int(9))]));
+    put(&st, rec(3, &[("season", s("extra"))]));
+    let g = groups(&st, &["season"], "value", &[], false);
+    assert_eq!(counts(&g), vec![("9".into(), 1), ("10".into(), 1), ("extra".into(), 1)]);
+    let mut g = groups(&st, &["season"], "value", &[], true);
+    assert_eq!(counts(&g), vec![("extra".into(), 1), ("10".into(), 1), ("9".into(), 1)]);
+    let v0 = g.version;
+    put(&st, rec(4, &[("season", Value::Int(100))]));
+    assert!(g.catch_up(&st).unwrap());
+    assert_eq!(ops(&g, v0), vec![GroupOp::Upsert(1, Group { value: "100".into(), count: 1, first: id(4) })]);
 }
 
 #[test]
