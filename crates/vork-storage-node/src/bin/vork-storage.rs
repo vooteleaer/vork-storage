@@ -440,7 +440,7 @@ Covered ({}): {}", covered.len(), if covered.is_empty() { "none".into() } else {
                 match arg.as_str() {
                     "--where" => terms.push(it.next().unwrap_or_else(|| usage())),
                     "--order" => order = order_keys(&it.next().unwrap_or_else(|| usage())),
-                    "--keys" => keys = Some(it.next().unwrap_or_else(|| usage()).split(',').map(String::from).collect::<Vec<_>>()),
+                    "--keys" => keys = Some(it.next().unwrap_or_else(|| usage()).split(',').filter(|k| !k.is_empty()).map(String::from).collect::<Vec<_>>()),
                     "--from" => from = it.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
                     "--len" => len = it.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
                     "--follow" => follow = true,
@@ -448,7 +448,7 @@ Covered ({}): {}", covered.len(), if covered.is_empty() { "none".into() } else {
                 }
             }
             // Without --keys: the attributes the order names.
-            let keys = keys.unwrap_or_else(|| order.iter().map(|k| k.trim_start_matches('-').to_string()).collect());
+            let keys = keys.unwrap_or_else(|| order.iter().flat_map(|k| k.trim_start_matches('-').split('|')).map(String::from).collect());
             let window = libvork::WindowSpec::Start { pos: from, len };
             let req = libvork::Request::ViewOpen { libraries: libs, terms, order, keys, blocks: false, window };
             let mut view = libvork::View::open(client, req).await.unwrap_or_else(|e| fail(e));
