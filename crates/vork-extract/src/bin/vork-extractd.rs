@@ -523,6 +523,16 @@ mod tests {
     }
 
     #[test]
+    fn an_importers_find_on_a_record_without_path_is_kept() {
+        let find = AttrValue::List(vec![s("ta"), s("tallinn")]);
+        let r = rec(&[], &[("title", s("Tallinn")), ("find", find), ("cell.12", s("12/1/1"))]);
+        let Some(TxStep::Set { attrs, unset, .. }) = update_with(&r, &[], never).unwrap() else { panic!("no step") };
+        assert!(unset.is_empty(), "{unset:?}");
+        assert!(!attrs.iter().any(|(k, _)| k == "find" || k.starts_with("cell.")), "{attrs:?}");
+        assert!(attrs.iter().any(|(k, _)| k == "sort.title"), "{attrs:?}");
+    }
+
+    #[test]
     fn current_record_needs_nothing() {
         let mut r = rec(&[], &[("name", s("Smith")), ("phone", s("+372 5555 1234"))]);
         let Some(TxStep::Set { attrs, .. }) = update_with(&r, &[], never).unwrap() else { panic!() };

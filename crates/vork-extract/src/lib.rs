@@ -66,18 +66,38 @@ fn from_value(v: &vork_core::record::Value) -> AttrValue {
 /// date: the keys to set (only those whose value differs, the same value again
 /// would be a new library version) and the derived keys it has that it no
 /// longer gets.
+///
+/// Who owns them: on a record with a `path` (a file) the extractor owns every
+/// derived key, sets and unsets them. On a record without one (a contact, an
+/// event, an imported place) apps and importers may write them themselves (the
+/// map importer's `find` and `cell.*`): there it only adds a derived key the
+/// record lacks, and never changes or removes one. A record derived by a newer
+/// version of the rules (`derived` above [`vork_core::derived::VERSION`]) is left
+/// alone: an older extractor doesn't know them.
 pub fn derived_changes(attrs: &[(String, AttrValue)], sheet: Option<&vork_core::derived::Sheet>) -> (Vec<(String, AttrValue)>, Vec<String>) {
+    let current = |k: &str| attrs.iter().find(|(a, _)| a == k).map(|(_, v)| v);
+    if matches!(current("derived"), Some(AttrValue::Int(v)) if *v > vork_core::derived::VERSION) {
+        return (Vec::new(), Vec::new());
+    }
+    let owned = matches!(current("path"), Some(AttrValue::Str(_)));
     let map: std::collections::BTreeMap<String, vork_core::record::Value> = attrs.iter().map(|(k, v)| (k.clone(), to_value(v))).collect();
     let derived = vork_core::derived::derive(&map, sheet);
-    let current = |k: &str| attrs.iter().find(|(a, _)| a == k).map(|(_, v)| v);
     let mut set = Vec::new();
     for (k, v) in &derived {
         let v = from_value(v);
-        if current(k) != Some(&v) {
+        let differs = match current(k) {
+            None => true,
+            Some(old) => owned && *old != v,
+        };
+        if differs {
             set.push((k.clone(), v));
         }
     }
-    let unset = vork_core::derived::DERIVED_KEYS.iter().filter(|k| current(k).is_some() && !derived.contains_key(**k)).map(|k| k.to_string()).collect();
+    let unset = if owned {
+        vork_core::derived::DERIVED_KEYS.iter().filter(|k| current(k).is_some() && !derived.contains_key(**k)).map(|k| k.to_string()).collect()
+    } else {
+        Vec::new()
+    };
     (set, unset)
 }
 
@@ -112,7 +132,6 @@ pub fn derived_sheet(attrs: &[(String, AttrValue)], sheets: &[libvork::cue::Shee
     };
     libvork::cue::sheet_for(path, duration, sheets).map(|s| vork_core::derived::Sheet { title: s.title.clone(), performer: s.performer.clone() })
 }
-
 
 /// Added to the marker of a file of this type, so files described before
 /// something new was read from them are read once more: videos for their
@@ -1241,10 +1260,36 @@ mod tests {
 
     #[test]
     fn derived_changes_unsets_what_went() {
-        let attrs = vec![kv("cell.12", s("12/1/1")), kv("cell.4", s("4/1/1")), kv("title", s("x"))];
+        let attrs = vec![kv("path", s("/p/a.txt")), kv("cell.12", s("12/1/1")), kv("cell.4", s("4/1/1")), kv("title", s("x"))];
         let (_, unset) = derived_changes(&attrs, None);
         assert!(unset.contains(&"cell.12".to_string()) && unset.contains(&"cell.4".to_string()), "{unset:?}");
         assert!(!unset.contains(&"title".to_string()));
+    }
+
+    #[test]
+    fn records_without_path_only_gain_absent_derived_keys() {
+        // A place an importer wrote: its own `find` (prefixes) and `cell.12` stay exactly.
+        let find = AttrValue::List(vec![s("ta"), s("tal"), s("tallinn")]);
+        let attrs = vec![kv("title", s("Tallinn Old Town")), kv("find", find.clone()), kv("cell.12", s("12/1/1")), kv("phone.norm", AttrValue::List(vec![s("1")]))];
+        let (set, unset) = derived_changes(&attrs, None);
+        assert!(unset.is_empty(), "{unset:?}");
+        assert!(!set.iter().any(|(k, _)| k == "find" || k == "cell.12" || k == "phone.norm"), "{set:?}");
+        assert!(set.iter().any(|(k, v)| k == "sort.title" && *v == s("tallinn old town")), "{set:?}");
+        assert!(set.iter().any(|(k, v)| k == "derived" && *v == AttrValue::Int(1)), "{set:?}");
+    }
+
+    #[test]
+    fn records_with_path_have_their_find_recomputed() {
+        let attrs = vec![kv("path", s("/Movies/Heat.mkv")), kv("find", AttrValue::List(vec![s("ta")]))];
+        let (set, _) = derived_changes(&attrs, None);
+        assert!(set.iter().any(|(k, v)| k == "find" && *v == AttrValue::List(vec![s("heat")])), "{set:?}");
+    }
+
+    #[test]
+    fn records_derived_by_a_newer_version_are_left_alone() {
+        let attrs = vec![kv("path", s("/Movies/Heat.mkv")), kv("derived", AttrValue::Int(vork_core::derived::VERSION + 1)), kv("file.title", s("Other")), kv("cell.4", s("4/1/1"))];
+        let (set, unset) = derived_changes(&attrs, None);
+        assert!(set.is_empty() && unset.is_empty(), "{set:?} {unset:?}");
     }
 
     #[test]
