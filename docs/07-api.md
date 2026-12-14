@@ -224,6 +224,25 @@ The schema is a convention, not enforced. Keys are lowercase, `.` separates grou
 
 Apps may add their own keys, preferably prefixed (`com.example.rating`).
 
+#### Derived keys (ADR-0041, irreversible decision 17)
+
+A library's extractor (vork-extractd) writes these into every record of a library it may write, from the record's own attributes (and, for music, the cue sheet beside it). Views group, order and search by them; apps read them and do not write them. A key that can't be derived is absent, never empty; list values are sorted without duplicates. The rules are `vork_core::derived::derive`, fixed by `crates/vork-core/test-vectors/derived-v1.json`; the version is the `derived` key.
+
+| Key | Type | Meaning |
+|---|---|---|
+| `derived` | Int | version of the rules that wrote the keys (1) |
+| `when` | Str | `YYYY-MM-DDTHH:MM:SS`: `taken`, else `mtime` |
+| `find` | Str list | lowercased words (and accent-folded forms) of the record's names, titles and file name, at most 64 |
+| `sort.title`, `sort.name`, `sort.artist`, `sort.album` | Str | lowercased, spaces collapsed, one leading article dropped |
+| `file.kind` | Str | `movie`, `episode`, `personal`, `music` or `audiobook` |
+| `file.title`, `file.series`, `file.artist`, `file.album` | Str | read from the path (and tags, cue sheet) |
+| `file.year`, `file.season`, `file.episode`, `file.track`, `file.disc` | Int | likewise |
+| `audio.albumkey` | Str | groups a music album: artist, album and year, folded, joined by U+001F |
+| `cell.4`, `cell.8`, `cell.12`, `cell.16` | Str | `z/x/y` map tile of `geo` at that zoom |
+| `phone.norm`, `email.norm` | Str list | the last 8 digits of each phone number; lowercased addresses |
+
+Extraction never takes these back with the content keys (`audio.albumkey` is derived although it starts with `audio.`); the extractor sets only what differs and unsets what a record no longer gets.
+
 ## 7. Blocks (content)
 
 A block is one piece of content attached to a record with a **role**: `original`, `thumb:256`, `variant:720p`, `subtitle:et`, ... A record has at most one block per role.

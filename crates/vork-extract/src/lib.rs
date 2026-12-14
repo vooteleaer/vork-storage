@@ -31,8 +31,88 @@ pub fn marker(cap: &str) -> String {
 
 /// Whether `key` is one extractors write.
 pub fn is_extracted_key(key: &str) -> bool {
-    key == MARKER || KEYS.iter().any(|k| if k.ends_with('.') || k.ends_with(':') { key.starts_with(k) } else { key == *k })
+    // `audio.albumkey` starts with `audio.` but is derived (ADR-0041): extraction
+    // never takes it back, `derived_changes` owns it.
+    !vork_core::derived::DERIVED_KEYS.contains(&key) && (key == MARKER || KEYS.iter().any(|k| if k.ends_with('.') || k.ends_with(':') { key.starts_with(k) } else { key == *k }))
 }
+
+fn to_value(v: &AttrValue) -> vork_core::record::Value {
+    use vork_core::record::Value;
+    match v {
+        AttrValue::Null => Value::Null,
+        AttrValue::Bool(b) => Value::Bool(*b),
+        AttrValue::Int(i) => Value::Int(*i),
+        AttrValue::Float(f) => Value::Float(*f),
+        AttrValue::Str(s) => Value::Str(s.clone()),
+        AttrValue::Bytes(b) => Value::Bytes(b.clone()),
+        AttrValue::List(l) => Value::List(l.iter().map(to_value).collect()),
+    }
+}
+
+fn from_value(v: &vork_core::record::Value) -> AttrValue {
+    use vork_core::record::Value;
+    match v {
+        Value::Null => AttrValue::Null,
+        Value::Bool(b) => AttrValue::Bool(*b),
+        Value::Int(i) => AttrValue::Int(*i),
+        Value::Float(f) => AttrValue::Float(*f),
+        Value::Str(s) => AttrValue::Str(s.clone()),
+        Value::Bytes(b) => AttrValue::Bytes(b.clone()),
+        Value::List(l) => AttrValue::List(l.iter().map(from_value).collect()),
+    }
+}
+
+/// What brings a record's derived keys (ADR-0041, `vork_core::derived`) up to
+/// date: the keys to set (only those whose value differs, the same value again
+/// would be a new library version) and the derived keys it has that it no
+/// longer gets.
+pub fn derived_changes(attrs: &[(String, AttrValue)], sheet: Option<&vork_core::derived::Sheet>) -> (Vec<(String, AttrValue)>, Vec<String>) {
+    let map: std::collections::BTreeMap<String, vork_core::record::Value> = attrs.iter().map(|(k, v)| (k.clone(), to_value(v))).collect();
+    let derived = vork_core::derived::derive(&map, sheet);
+    let current = |k: &str| attrs.iter().find(|(a, _)| a == k).map(|(_, v)| v);
+    let mut set = Vec::new();
+    for (k, v) in &derived {
+        let v = from_value(v);
+        if current(k) != Some(&v) {
+            set.push((k.clone(), v));
+        }
+    }
+    let unset = vork_core::derived::DERIVED_KEYS.iter().filter(|k| current(k).is_some() && !derived.contains_key(**k)).map(|k| k.to_string()).collect();
+    (set, unset)
+}
+
+/// The library's cue sheets, from its records that have `cue.tracks`.
+pub fn cue_sheets(records: &[libvork::RecordView]) -> Vec<libvork::cue::Sheet> {
+    let text = |r: &libvork::RecordView, k: &str| match r.attrs.iter().find(|(a, _)| a == k) {
+        Some((_, AttrValue::Str(s))) => Some(s.clone()),
+        _ => None,
+    };
+    records
+        .iter()
+        .filter_map(|r| {
+            let (path, tracks) = (text(r, "path")?, text(r, "cue.tracks")?);
+            libvork::cue::Sheet::new(&path, text(r, "cue.title"), text(r, "cue.performer"), text(r, "cue.file"), &tracks)
+        })
+        .collect()
+}
+
+/// The sheet (as the derived keys read it) that describes the audio file whose
+/// attributes these are, if any of `sheets` does.
+pub fn derived_sheet(attrs: &[(String, AttrValue)], sheets: &[libvork::cue::Sheet]) -> Option<vork_core::derived::Sheet> {
+    let get = |k: &str| attrs.iter().find(|(a, _)| a == k).map(|(_, v)| v);
+    let Some(AttrValue::Str(path)) = get("path") else { return None };
+    let audio = matches!(get("type"), Some(AttrValue::Str(t)) if t.starts_with("audio/")) || attrs.iter().any(|(k, _)| k.starts_with("audio."));
+    if sheets.is_empty() || !audio {
+        return None;
+    }
+    let duration = match get("duration") {
+        Some(AttrValue::Int(n)) => Some(*n as f64),
+        Some(AttrValue::Float(f)) => Some(*f),
+        _ => None,
+    };
+    libvork::cue::sheet_for(path, duration, sheets).map(|s| vork_core::derived::Sheet { title: s.title.clone(), performer: s.performer.clone() })
+}
+
 
 /// Added to the marker of a file of this type, so files described before
 /// something new was read from them are read once more: videos for their
@@ -1134,6 +1214,46 @@ mod tests {
         assert_eq!(reread_suffix("video/quicktime", None), "-v2");
         assert_eq!(reread_suffix("audio/flac", None), "-a2");
         assert_eq!(reread_suffix("image/jpeg", None), "");
+    }
+
+    fn s(v: &str) -> AttrValue {
+        AttrValue::Str(v.into())
+    }
+
+    fn kv(k: &str, v: AttrValue) -> (String, AttrValue) {
+        (k.into(), v)
+    }
+
+    #[test]
+    fn derived_changes_sets_only_what_differs() {
+        // `when` is right already; `file.title` is wrong.
+        let attrs = vec![kv("path", s("/Movies/Heat (1995)/Heat (1995).mkv")), kv("mtime", AttrValue::Int(0)), kv("when", s("1970-01-01T00:00:00")), kv("file.title", s("Wrong"))];
+        let (set, unset) = derived_changes(&attrs, None);
+        assert!(set.iter().any(|(k, v)| k == "file.title" && *v == s("Heat")), "{set:?}");
+        assert!(!set.iter().any(|(k, _)| k == "when"), "{set:?}");
+        assert!(unset.is_empty(), "{unset:?}");
+        // Applying the changes leaves nothing more to do.
+        let mut after: Vec<_> = attrs.iter().filter(|(k, _)| !set.iter().any(|(s, _)| s == k)).cloned().collect();
+        after.extend(set);
+        let (set, unset) = derived_changes(&after, None);
+        assert!(set.is_empty() && unset.is_empty(), "{set:?} {unset:?}");
+    }
+
+    #[test]
+    fn derived_changes_unsets_what_went() {
+        let attrs = vec![kv("cell.12", s("12/1/1")), kv("cell.4", s("4/1/1")), kv("title", s("x"))];
+        let (_, unset) = derived_changes(&attrs, None);
+        assert!(unset.contains(&"cell.12".to_string()) && unset.contains(&"cell.4".to_string()), "{unset:?}");
+        assert!(!unset.contains(&"title".to_string()));
+    }
+
+    #[test]
+    fn extraction_keeps_derived_keys() {
+        assert!(!is_extracted_key("audio.albumkey"));
+        assert!(is_extracted_key("audio.artist"));
+        for k in vork_core::derived::DERIVED_KEYS {
+            assert!(!is_extracted_key(k), "{k}");
+        }
     }
 
     #[test]

@@ -12,6 +12,7 @@ path = "src/bin/vork-extractd.rs"
 
 [dependencies]
 libvork = { path = "../libvork" }
+vork-core = { path = "../vork-core" }
 tokio = { version = "1", features = ["rt"] }
 sha2 = "0.10"
 serde_json = "1"

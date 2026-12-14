@@ -1,6 +1,6 @@
 # ADR-0041: Live views: apps read only what they show
 
-- **Status:** proposed, 2026-12-14. Part 1 (vorkd and libvork) measured 2026-12-14 on a synthetic library of 22 000 records on the PC, against a scratch vorkd (not real Photos): `ViewOpen` of `mtime desc`, window 200, 0.029 s cold and 0.001 s shared; a `month` group view of `mtime` (145 groups) 0.085 s cold and under 1 ms shared. A measurement on real Photos and on the Mi Box comes with part 3.
+- **Status:** proposed, 2026-12-14. Part 2 built (derived keys in vork-core with vectors; vork-extractd writes them for every record of a library it may write). Part 1 (vorkd and libvork) measured 2026-12-14 on a synthetic library of 22 000 records on the PC, against a scratch vorkd (not real Photos): `ViewOpen` of `mtime desc`, window 200, 0.029 s cold and 0.001 s shared; a `month` group view of `mtime` (145 groups) 0.085 s cold and under 1 ms shared. A measurement on real Photos and on the Mi Box comes with part 3.
 - **Date:** 2026-12-14
 - **Irreversible:** partly. The view requests are local API and can change freely. The **derived keys** of Decision 5 are part of the record format ([irreversible decision 17](../02-irreversible-decisions.md), decided 2026-12-14, the user): their names, meanings and rules are fixed, versioned and tested with vectors, because every member's node reads them as written by another.
 

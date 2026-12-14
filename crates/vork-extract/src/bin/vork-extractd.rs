@@ -128,20 +128,71 @@ const BATCH: usize = 100;
 /// files don't wait for the rest.
 const BATCH_TIME: Duration = Duration::from_secs(15);
 
-/// What brings one record's extracted attributes up to date, as a
-/// transaction step (thumbnails are stored already). `Ok(None)`: they were.
-fn update(conn: &mut Conn, ns: &str, r: &RecordView) -> Result<Option<TxStep>, String> {
-    let Some(cap) = r.blocks.first() else { return Ok(None) };
+/// What reading a record's content gave: attributes to set, extracted keys
+/// the new content no longer has, and the blocks if thumbnails were made.
+struct Extraction {
+    attrs: Vec<(String, AttrValue)>,
+    unset: Vec<String>,
+    blocks: Option<Vec<String>>,
+}
+
+/// The marker the record's content attributes should carry now.
+fn content_mark(r: &RecordView, cap: &str) -> String {
+    let mime = match attr(r, "type") { Some(AttrValue::Str(t)) => t.as_str(), _ => "" };
+    let path = match attr(r, "path") { Some(AttrValue::Str(p)) => Some(p.as_str()), _ => None };
+    format!("{}{}", marker(cap), vork_extract::reread_suffix(mime, path))
+}
+
+/// Whether the record has content whose attributes are out of date.
+fn content_is_stale(r: &RecordView) -> bool {
+    let Some(cap) = r.blocks.first() else { return false };
     // A video described before ffmpeg was here gets its thumbnails now.
     let is_video = matches!(attr(r, "type"), Some(AttrValue::Str(t)) if t.starts_with("video/"));
     let video_wants_thumbs = is_video && attr(r, "block:thumb").is_none() && vork_extract::ffmpeg_available();
-    // Videos and audio are read again once for what's new in them.
-    let mime = match attr(r, "type") { Some(AttrValue::Str(t)) => t.as_str(), _ => "" };
-    let path = match attr(r, "path") { Some(AttrValue::Str(p)) => Some(p.as_str()), _ => None };
-    let mark = format!("{}{}", marker(cap), vork_extract::reread_suffix(mime, path));
-    if matches!(attr(r, MARKER), Some(AttrValue::Str(m)) if *m == mark) && !video_wants_thumbs {
+    let mark = content_mark(r, cap);
+    !(matches!(attr(r, MARKER), Some(AttrValue::Str(m)) if *m == mark) && !video_wants_thumbs)
+}
+
+/// What brings one record up to date, as a transaction step (thumbnails are
+/// stored already): what its content gives when that's stale, then its derived
+/// keys (ADR-0041) from the attributes as they will be after this step, in
+/// the same step. `Ok(None)`: it was up to date. `sheets` are the library's
+/// cue sheets.
+fn update(conn: &mut Conn, ns: &str, r: &RecordView, sheets: &[libvork::cue::Sheet]) -> Result<Option<TxStep>, String> {
+    update_with(r, sheets, |r| extract_content(conn, ns, r))
+}
+
+/// [`update`], with the reading of content as a function (called only when
+/// the record's content attributes are stale).
+fn update_with(r: &RecordView, sheets: &[libvork::cue::Sheet], extract_content: impl FnOnce(&RecordView) -> Result<Option<Extraction>, String>) -> Result<Option<TxStep>, String> {
+    let extraction = if content_is_stale(r) { extract_content(r)? } else { None };
+    let (mut attrs, mut unset, blocks) = match extraction {
+        Some(e) => (e.attrs, e.unset, e.blocks),
+        None => (Vec::new(), Vec::new(), None),
+    };
+    // The attributes as they will be after this step.
+    let mut after: Vec<(String, AttrValue)> = r.attrs.iter().filter(|(k, _)| !unset.contains(k) && !attrs.iter().any(|(a, _)| a == k)).cloned().collect();
+    after.extend(attrs.iter().cloned());
+    let sheet = vork_extract::derived_sheet(&after, sheets);
+    let (set, gone) = vork_extract::derived_changes(&after, sheet.as_ref());
+    attrs.extend(set);
+    unset.extend(gone);
+    // Only what changes: the same values again would be a new version.
+    attrs.retain(|(k, v)| attr(r, k) != Some(v));
+    if attrs.is_empty() && unset.is_empty() && blocks.is_none() {
         return Ok(None);
     }
+    // Attributes and blocks in one step.
+    Ok(Some(TxStep::Set { id: r.id.clone(), attrs, unset, data: None, blocks }))
+}
+
+/// Reads the record's content for what's in it. `None`: nothing to read
+/// (no size to go by).
+fn extract_content(conn: &mut Conn, ns: &str, r: &RecordView) -> Result<Option<Extraction>, String> {
+    let Some(cap) = r.blocks.first() else { return Ok(None) };
+    let mime = match attr(r, "type") { Some(AttrValue::Str(t)) => t.as_str(), _ => "" };
+    let path = match attr(r, "path") { Some(AttrValue::Str(p)) => Some(p.as_str()), _ => None };
+    let mark = content_mark(r, cap);
     let size = match attr(r, "size") {
         Some(AttrValue::Int(n)) if *n > 0 => *n as u64,
         _ => return Ok(None),
@@ -212,13 +263,7 @@ fn update(conn: &mut Conn, ns: &str, r: &RecordView) -> Result<Option<TxStep>, S
     }
     // What earlier content had and this one hasn't.
     let unset: Vec<String> = r.attrs.iter().map(|(k, _)| k).filter(|k| is_extracted_key(k) && !attrs.iter().any(|(a, _)| a == *k)).cloned().collect();
-    // Only what changes: the same values again would be a new version.
-    attrs.retain(|(k, v)| attr(r, k) != Some(v));
-    if attrs.is_empty() && unset.is_empty() && blocks.is_none() {
-        return Ok(None);
-    }
-    // Attributes and blocks in one step.
-    Ok(Some(TxStep::Set { id: r.id.clone(), attrs, unset, data: None, blocks }))
+    Ok(Some(Extraction { attrs, unset, blocks }))
 }
 
 fn name_of(r: &RecordView) -> String {
@@ -274,10 +319,13 @@ fn runtime() -> tokio::runtime::Runtime {
 /// store thumbnails; the attributes are committed here, [`BATCH`] at a time.
 fn scan(conn: &mut Conn, ns: &str, jobs: usize) -> Result<(usize, usize, bool), String> {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
-    let records = match conn.call(Request::Query { ns: ns.into(), terms: vec!["has:size".into()], at: None })? {
+    let records = match conn.call(Request::Query { ns: ns.into(), terms: vec![], at: None })? {
         Response::Records { records } => records,
         _ => return Ok((0, 0, false)),
     };
+    // Every record gets its derived keys (ADR-0041), not only files; the cue
+    // sheets of the library, made once, tell a music file its album.
+    let sheets = vork_extract::cue_sheets(&records);
     let mut more = false;
     let (mut done, mut failed) = (0, 0);
     let mut batch: Vec<(String, TxStep)> = Vec::new();
@@ -288,7 +336,7 @@ fn scan(conn: &mut Conn, ns: &str, jobs: usize) -> Result<(usize, usize, bool), 
         for _ in 0..jobs.max(1) {
             let tx = tx.clone();
             let (store, token, via) = (conn.store.clone(), conn.token.clone(), conn.via.clone());
-            let (records, next, stop) = (&records, &next, &stop);
+            let (records, sheets, next, stop) = (&records, &sheets, &next, &stop);
             s.spawn(move || {
                 let rt = runtime();
                 let client = match Conn::open(&rt, &store, &token, &via) {
@@ -301,7 +349,7 @@ fn scan(conn: &mut Conn, ns: &str, jobs: usize) -> Result<(usize, usize, bool), 
                 let mut own = Conn { rt, client, store, token, via };
                 while !stop.load(Relaxed) {
                     let Some(r) = records.get(next.fetch_add(1, Relaxed)) else { break };
-                    if tx.send((name_of(r), update(&mut own, ns, r))).is_err() {
+                    if tx.send((name_of(r), update(&mut own, ns, r, sheets))).is_err() {
                         break;
                     }
                 }
@@ -432,5 +480,62 @@ fn main() {
             break;
         }
         std::thread::sleep(every);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rec(blocks: &[&str], attrs: &[(&str, AttrValue)]) -> RecordView {
+        RecordView { id: "00".repeat(16), attrs: attrs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(), blocks: blocks.iter().map(|b| b.to_string()).collect() }
+    }
+
+    fn s(v: &str) -> AttrValue {
+        AttrValue::Str(v.into())
+    }
+
+    fn never(_: &RecordView) -> Result<Option<Extraction>, String> {
+        panic!("its content is described already")
+    }
+
+    #[test]
+    fn moved_file_is_derived_again() {
+        // The content marker is current; only the path changed.
+        let mark = format!("{}-v3", marker("cap1")); // a Matroska video, read again once for its kind
+        let r = rec(
+            &["cap1"],
+            &[("path", s("/Movies/Heat (1995)/Heat (1995).mkv")), ("size", AttrValue::Int(10)), (MARKER, s(&mark)), ("type", s("video/x-matroska")), ("block:thumb", s("t")), ("file.title", s("Old")), ("file.kind", s("movie"))],
+        );
+        let Some(TxStep::Set { attrs, unset, .. }) = update_with(&r, &[], never).unwrap() else { panic!("no step") };
+        assert!(attrs.iter().any(|(k, v)| k == "file.title" && *v == s("Heat")), "{attrs:?}");
+        assert!(!attrs.iter().any(|(k, _)| k == "file.kind"), "{attrs:?}");
+        assert!(unset.is_empty());
+    }
+
+    #[test]
+    fn records_without_content_are_derived() {
+        let r = rec(&[], &[("name", s("The Smith")), ("phone", s("+372 5555 1234"))]);
+        let Some(TxStep::Set { attrs, blocks, .. }) = update_with(&r, &[], never).unwrap() else { panic!("no step") };
+        assert!(blocks.is_none());
+        assert!(attrs.iter().any(|(k, _)| k == "sort.name") && attrs.iter().any(|(k, _)| k == "phone.norm"), "{attrs:?}");
+        assert!(attrs.iter().any(|(k, v)| k == "derived" && *v == AttrValue::Int(1)));
+    }
+
+    #[test]
+    fn current_record_needs_nothing() {
+        let mut r = rec(&[], &[("name", s("Smith")), ("phone", s("+372 5555 1234"))]);
+        let Some(TxStep::Set { attrs, .. }) = update_with(&r, &[], never).unwrap() else { panic!() };
+        r.attrs.extend(attrs);
+        assert!(update_with(&r, &[], never).unwrap().is_none());
+    }
+
+    #[test]
+    fn derived_keys_follow_what_extraction_finds() {
+        // Stale content: extraction adds a geo; the cells come in the same step.
+        let r = rec(&["cap1"], &[("path", s("/p/a.jpg")), ("size", AttrValue::Int(10))]);
+        let found = |_: &RecordView| Ok(Some(Extraction { attrs: vec![("geo".into(), AttrValue::List(vec![AttrValue::Float(59.4), AttrValue::Float(24.7)]))], unset: vec![], blocks: None }));
+        let Some(TxStep::Set { attrs, .. }) = update_with(&r, &[], found).unwrap() else { panic!() };
+        assert!(attrs.iter().any(|(k, _)| k == "geo") && attrs.iter().any(|(k, _)| k == "cell.12"), "{attrs:?}");
     }
 }
