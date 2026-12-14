@@ -28,14 +28,13 @@ use crate::{SlabStore, StoreError, Term};
 pub struct Filter(pub Vec<Vec<Term>>);
 
 fn term_key(t: &Term) -> &str {
-    match t {
-        Term::Eq(k, _) | Term::Range(k, ..) | Term::Prefix(k, _) | Term::Has(k) => k,
-    }
+    t.key()
 }
 
 impl Filter {
     /// Each item is a term (`type=photo`), or alternatives for one key
-    /// separated by ` | ` (`type^=image/ | type=photo`).
+    /// separated by ` | ` (`type^=image/ | type=photo`). A term's key may name
+    /// fallbacks, `a|b` (no spaces): the first one a record has counts.
     pub fn parse(terms: &[String]) -> Result<Filter, String> {
         let mut groups = Vec::new();
         for item in terms {

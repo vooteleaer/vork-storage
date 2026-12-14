@@ -29,6 +29,11 @@ pub(crate) fn open_tables(w: &redb::WriteTransaction) -> Result<(), StoreError> 
 }
 
 /// One condition of a query; a query is the AND of its terms.
+///
+/// A key may name fallbacks, `a|b` (as order and group keys do): the term
+/// compares the first of them the record has a value for in the index
+/// (`media.series|file.series="X"` matches a record whose `media.series` is
+/// X, or which has no `media.series` and whose `file.series` is X).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Term {
     Eq(String, Value),
@@ -43,6 +48,14 @@ impl Term {
     /// `key^=prefix`, `has:key`. Values: `true`/`false`, integers, decimals,
     /// otherwise a string (quote with "" to force a string).
     pub fn parse(s: &str) -> Result<Term, String> {
+        let t = Term::parse_one(s)?;
+        if t.key().split('|').any(|k| k.trim().is_empty()) {
+            return Err(format!("empty key in query term {s:?}"));
+        }
+        Ok(t)
+    }
+
+    fn parse_one(s: &str) -> Result<Term, String> {
         if let Some(k) = s.strip_prefix("has:") {
             return Ok(Term::Has(k.to_string()));
         }
@@ -67,9 +80,44 @@ impl Term {
 }
 
 impl Term {
+    /// The key it compares (`a|b` for fallbacks).
+    pub fn key(&self) -> &str {
+        match self {
+            Term::Eq(k, _) | Term::Range(k, ..) | Term::Prefix(k, _) | Term::Has(k) => k,
+        }
+    }
+
+    /// The fallbacks its key names, in order (one for a plain key).
+    pub(crate) fn fallbacks(&self) -> Vec<&str> {
+        self.key().split('|').map(str::trim).collect()
+    }
+
+    /// The same term on `key` alone.
+    pub(crate) fn on_key(&self, key: &str) -> Term {
+        let key = key.to_string();
+        match self {
+            Term::Eq(_, v) => Term::Eq(key, v.clone()),
+            Term::Range(_, lo, hi, li, hi_i) => Term::Range(key, lo.clone(), hi.clone(), *li, *hi_i),
+            Term::Prefix(_, p) => Term::Prefix(key, p.clone()),
+            Term::Has(_) => Term::Has(key),
+        }
+    }
+
     /// Whether a record satisfies this term, the same way the index answers it
-    /// (for records held in memory, e.g. an older version's snapshot).
+    /// (for records held in memory, e.g. an older version's snapshot). With
+    /// fallback keys, only the first the index holds a value for counts.
     pub fn matches(&self, r: &Record) -> bool {
+        let keys = self.fallbacks();
+        if keys.len() == 1 {
+            return self.matches_key(r);
+        }
+        match keys.into_iter().find(|k| r.attrs.get(*k).is_some_and(|v| !index_values(v).is_empty())) {
+            Some(k) => self.on_key(k).matches_key(r),
+            None => false,
+        }
+    }
+
+    fn matches_key(&self, r: &Record) -> bool {
         let keys = |k: &str| r.attrs.get(k).map(index_values).unwrap_or_default();
         match self {
             Term::Has(k) => r.attrs.contains_key(k),
@@ -369,6 +417,23 @@ impl SlabStore {
     /// key's value part (unambiguous: the ID is the last 16 bytes) is compared
     /// exactly, the same way [`Term::matches`] does.
     pub(crate) fn term_ids(&self, ns: &str, t: &Term) -> Result<BTreeSet<RecordId>, StoreError> {
+        let keys = t.fallbacks();
+        if keys.len() == 1 {
+            return self.key_term_ids(ns, t);
+        }
+        // Fallbacks: each key's matches, less the records an earlier key has
+        // a value for (that one decides for them), as [`Term::matches`].
+        let (mut out, mut decided) = (BTreeSet::new(), BTreeSet::new());
+        for (i, k) in keys.iter().enumerate() {
+            out.extend(self.key_term_ids(ns, &t.on_key(k))?.into_iter().filter(|id| !decided.contains(id)));
+            if i + 1 < keys.len() {
+                decided.extend(self.key_term_ids(ns, &Term::Has(k.to_string()))?);
+            }
+        }
+        Ok(out)
+    }
+
+    fn key_term_ids(&self, ns: &str, t: &Term) -> Result<BTreeSet<RecordId>, StoreError> {
         let r = self.db.begin_read()?;
         let attrs = r.open_table(ATTRS)?;
         let base = match t {

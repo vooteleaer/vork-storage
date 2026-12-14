@@ -252,3 +252,19 @@ fn more_changes_than_kept_rebuild_without_reading_each() {
     assert_eq!(ops(&g, g.version), vec![]);
     assert_eq!(counts(&g), vec![("jazz".into(), 129), ("rock".into(), 129)]);
 }
+
+#[test]
+fn a_fallback_filter_groups_by_the_first_key_present() {
+    let (_d, st) = store();
+    put(&st, rec(1, &[("media.series", s("X")), ("file.series", s("Y")), ("media.season", Value::Int(2)), ("file.season", Value::Int(1))]));
+    put(&st, rec(2, &[("file.series", s("X")), ("file.season", Value::Int(1))]));
+    put(&st, rec(3, &[("media.series", s("Y")), ("file.series", s("X")), ("file.season", Value::Int(1))]));
+    let filter = Filter::parse(&strs(&["media.series|file.series=\"X\""])).unwrap();
+    let mut g = st
+        .build_groups(&strs(&["p"]), filter, strs(&["media.season", "file.season"]), Bucket::parse("value").unwrap(), Order::parse(&[]).unwrap(), false)
+        .unwrap();
+    assert_eq!(counts(&g), vec![("1".to_string(), 1), ("2".to_string(), 1)], "3 is series Y");
+    put(&st, rec(3, &[("media.series", s("X")), ("file.series", s("X")), ("file.season", Value::Int(1))]));
+    g.catch_up(&st).unwrap();
+    assert_eq!(counts(&g), vec![("1".to_string(), 2), ("2".to_string(), 1)], "3 comes in once its media.series is X");
+}

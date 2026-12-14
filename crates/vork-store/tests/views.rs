@@ -529,3 +529,55 @@ fn more_changes_than_kept_rebuild_without_reading_each() {
     assert_eq!(l.set.entries, fresh.entries);
     assert_eq!(l.set.counts, fresh.counts);
 }
+
+// --- Fallback keys in filters: `a|b=v` compares the first key present ---
+
+fn series(id: u8, media: Option<&str>, file: Option<&str>) -> Record {
+    let mut attrs = vec![("file.kind", s("episode"))];
+    if let Some(m) = media {
+        attrs.push(("media.series", s(m)));
+    }
+    if let Some(f) = file {
+        attrs.push(("file.series", s(f)));
+    }
+    rec(id, &attrs)
+}
+
+#[test]
+fn a_fallback_filter_compares_the_first_key_present() {
+    let (_d, st) = store();
+    let recs = [series(1, Some("X"), Some("Y")), series(2, None, Some("X")), series(3, None, Some("Y")), series(4, Some("Y"), Some("X"))];
+    for r in &recs {
+        st.put_record("p", r).unwrap();
+    }
+    let f = &["media.series|file.series=\"X\""];
+    assert_eq!(ids(view(&st, &["p"], f, &["file.series"])), vec![2, 1], "by file.series; 4's media.series is Y: its file.series X doesn't count");
+    let filter = Filter::parse(&strs(f)).unwrap();
+    let matched: Vec<u8> = recs.iter().filter(|r| filter.matches(r)).map(|r| r.id[0]).collect();
+    assert_eq!(matched, vec![1, 2], "a record held in memory matches the same way");
+    // Numbers, alternatives on the same fallback key, and `has:`.
+    st.put_record("p", &rec(5, &[("media.season", Value::Int(2)), ("file.season", Value::Int(1))])).unwrap();
+    st.put_record("p", &rec(6, &[("file.season", Value::Int(2))])).unwrap();
+    st.put_record("p", &rec(7, &[("file.season", Value::Int(1))])).unwrap();
+    assert_eq!(ids(view(&st, &["p"], &["media.season|file.season=2"], &[])), vec![5, 6]);
+    assert_eq!(ids(view(&st, &["p"], &["media.season|file.season=1"], &[])), vec![7]);
+    assert_eq!(ids(view(&st, &["p"], &["media.season|file.season=1 | media.season|file.season=2"], &[])), vec![5, 6, 7]);
+    assert_eq!(ids(view(&st, &["p"], &["has:media.season|file.season"], &[])), vec![5, 6, 7]);
+    assert!(Filter::parse(&strs(&["media.series|=1"])).is_err(), "an empty fallback key");
+}
+
+#[test]
+fn a_fallback_filter_stays_live() {
+    let (_d, st) = store();
+    for r in [series(1, Some("X"), Some("Y")), series(2, None, Some("X")), series(3, None, Some("Y"))] {
+        put(&st, r);
+    }
+    let mut l = live(&st, &["media.series|file.series=\"X\""], &["file.series"]);
+    assert_eq!(ids_of(&l), vec![2, 1]);
+    put(&st, series(3, Some("X"), Some("Y")));
+    l.catch_up(&st).unwrap();
+    assert_eq!(ids_of(&l), vec![2, 1, 3], "its media.series now X: it comes in");
+    put(&st, series(2, Some("Z"), Some("X")));
+    l.catch_up(&st).unwrap();
+    assert_eq!(ids_of(&l), vec![1, 3], "its media.series now Z: it leaves");
+}
