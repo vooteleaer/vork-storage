@@ -314,29 +314,50 @@ fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a tokio runtime")
 }
 
+/// A library's records as one pass reads them, and where its next turn
+/// starts: a big library (half a million addresses) is read once per pass,
+/// not once per [`TURN`].
+struct Pass {
+    records: Vec<RecordView>,
+    sheets: Vec<libvork::cue::Sheet>,
+    start: usize,
+}
+
+/// Where the next turn starts after workers fetched up to `next` of `len`
+/// records (each worker's last fetch may overshoot); None: the pass is over.
+fn resume_at(next: usize, len: usize) -> Option<usize> {
+    (next < len).then_some(next)
+}
+
 /// Describes what's new in `ns`, up to [`TURN`] records, `jobs` at a time:
 /// (described, failed, whether there's more). The workers only read and
 /// store thumbnails; the attributes are committed here, [`BATCH`] at a time.
-fn scan(conn: &mut Conn, ns: &str, jobs: usize) -> Result<(usize, usize, bool), String> {
+/// `pass` carries a library's records from one turn to the next.
+fn scan(conn: &mut Conn, ns: &str, jobs: usize, pass: &mut Option<Pass>) -> Result<(usize, usize, bool), String> {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
-    let records = match conn.call(Request::Query { ns: ns.into(), terms: vec![], at: None })? {
-        Response::Records { records } => records,
-        _ => return Ok((0, 0, false)),
-    };
-    // Every record gets its derived keys (ADR-0041), not only files; the cue
-    // sheets of the library, made once, tell a music file its album.
-    let sheets = vork_extract::cue_sheets(&records);
+    if pass.is_none() {
+        let records = match conn.call(Request::Query { ns: ns.into(), terms: vec![], at: None })? {
+            Response::Records { records } => records,
+            _ => return Ok((0, 0, false)),
+        };
+        // Every record gets its derived keys (ADR-0041), not only files; the cue
+        // sheets of the library, made once, tell a music file its album.
+        let sheets = vork_extract::cue_sheets(&records);
+        *pass = Some(Pass { records, sheets, start: 0 });
+    }
+    let p = pass.as_ref().expect("read above");
+    let (records, sheets) = (&p.records, &p.sheets);
     let mut more = false;
     let (mut done, mut failed) = (0, 0);
     let mut batch: Vec<(String, TxStep)> = Vec::new();
-    let next = AtomicUsize::new(0);
+    let next = AtomicUsize::new(p.start);
     let stop = AtomicBool::new(false);
     std::thread::scope(|s| {
         let (tx, rx) = std::sync::mpsc::channel::<(String, Result<Option<TxStep>, String>)>();
         for _ in 0..jobs.max(1) {
             let tx = tx.clone();
             let (store, token, via) = (conn.store.clone(), conn.token.clone(), conn.via.clone());
-            let (records, sheets, next, stop) = (&records, &sheets, &next, &stop);
+            let (records, sheets, next, stop) = (records, sheets, &next, &stop);
             s.spawn(move || {
                 let rt = runtime();
                 let client = match Conn::open(&rt, &store, &token, &via) {
@@ -388,6 +409,17 @@ fn scan(conn: &mut Conn, ns: &str, jobs: usize) -> Result<(usize, usize, bool), 
     let ok = commit(conn, ns, &mut batch);
     done += ok;
     failed += n - ok;
+    let len = records.len();
+    match resume_at(next.load(Relaxed), len) {
+        Some(start) => {
+            pass.as_mut().expect("read above").start = start;
+            more = true;
+        }
+        None => {
+            *pass = None;
+            more = false;
+        }
+    }
     Ok((done, failed, more))
 }
 
@@ -435,6 +467,11 @@ fn main() {
 
     // Each library's change count when last looked at.
     let mut seen: HashMap<String, u64> = HashMap::new();
+    // A library's pass under way, kept from one turn to its next.
+    let mut passes: HashMap<String, Pass> = HashMap::new();
+    // Each pass's library count when it began: what others changed while a
+    // long pass went on is looked at in the next one.
+    let mut began: HashMap<String, u64> = HashMap::new();
     loop {
         let names = match conn.call(Request::Namespaces) {
             Ok(Response::Names { names }) => names,
@@ -458,8 +495,14 @@ fn main() {
                 continue;
             }
             let mut more = false;
-            match scan(&mut conn, &ns, jobs) {
-                Ok((0, 0, _)) => {}
+            began.entry(ns.clone()).or_insert(count);
+            let mut pass = passes.remove(&ns);
+            let scanned = scan(&mut conn, &ns, jobs, &mut pass);
+            if let Some(p) = pass {
+                passes.insert(ns.clone(), p);
+            }
+            match scanned {
+                Ok((0, 0, m)) => more = m,
                 Ok((done, failed, m)) => {
                     more = m;
                     eprintln!("{ns}: {done} record(s) described{}{}", if failed > 0 { format!(", {failed} to look at again") } else { String::new() }, if m { "; more next turn" } else { "" })
@@ -469,10 +512,18 @@ fn main() {
             if more {
                 continue; // not marked seen: the next round goes on with it
             }
-            // Its own writes change the count too: the next look finds them done.
-            let count = match conn.call(Request::Watch { ns: ns.clone(), since: 0, timeout_ms: 0 }) {
-                Ok(Response::Changed { count }) => count,
-                _ => count,
+            // A pass of one turn: its own writes change the count too, and the
+            // next look finds them done. A longer one: others' changes made
+            // meanwhile were maybe read before they came, so the next round
+            // looks again (finding its own writes done, and stopping).
+            let first = began.remove(&ns).unwrap_or(count);
+            let count = if first == count {
+                match conn.call(Request::Watch { ns: ns.clone(), since: 0, timeout_ms: 0 }) {
+                    Ok(Response::Changed { count }) => count,
+                    _ => count,
+                }
+            } else {
+                first
             };
             seen.insert(ns, count);
         }
@@ -497,6 +548,15 @@ mod tests {
 
     fn never(_: &RecordView) -> Result<Option<Extraction>, String> {
         panic!("its content is described already")
+    }
+
+    #[test]
+    fn a_pass_goes_on_where_the_last_turn_ended() {
+        // Workers fetched up to index 812 of 2000: the next turn starts there.
+        assert_eq!(resume_at(812, 2000), Some(812));
+        // Past the end (each worker's last fetch overshoots): the pass is over.
+        assert_eq!(resume_at(2003, 2000), None);
+        assert_eq!(resume_at(2000, 2000), None);
     }
 
     #[test]
