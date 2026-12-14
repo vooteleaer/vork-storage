@@ -1,5 +1,5 @@
 {
-  "about": "Derived keys v1 (ADR-0041 decisions 4 and 5): general keys only (when, find, sort.title, sort.name, cell.*, phone.norm, email.norm, derived). Hand-written from the rules in the plan; the cell values were computed with a separate Python one-liner of the Web Mercator formula. attrs/derived: string, integer, or array of strings; geo is [lat, lon] numbers.",
+  "about": "Derived keys v1 (ADR-0041 decisions 4 and 5): general keys (when, find, sort.*, cell.*, phone.norm, email.norm, derived) and the media and music keys (file.*, audio.albumkey). Hand-written from the rules in the plan; the cell values were computed with a separate Python one-liner of the Web Mercator formula. attrs/derived: string, integer, or array of strings; geo is [lat, lon] numbers.",
   "cases": [
     {
       "name": "taken string and file name",
@@ -80,6 +80,67 @@
       "name": "a and punctuation",
       "attrs": {"title": "A  Day, A Night!"},
       "derived": {"sort.title": "day, a night!", "find": ["day", "night"], "derived": 1}
+    },
+    {
+      "name": "film named by its folder, quality in the file name",
+      "attrs": {"path": "/Movies/Slingshot (2024)/Slingshot.2024.1080p.WEB-DL.mkv"},
+      "derived": {"file.kind": "movie", "file.title": "Slingshot", "file.year": 2024, "sort.title": "slingshot", "find": ["1080p", "2024", "dl", "slingshot", "web"], "derived": 1}
+    },
+    {
+      "name": "film named by its stem when the stem has a year",
+      "attrs": {"path": "/Movies/Two Films/Alien (1979).mkv"},
+      "derived": {"file.kind": "movie", "file.title": "Alien", "file.year": 1979, "sort.title": "alien", "find": ["1979", "alien"], "derived": 1}
+    },
+    {
+      "name": "episode in a season folder",
+      "attrs": {"path": "/Series/Mr. Bean/Season 1/Mr. Bean - S01E03 - The Return of Mr. Bean WEBDL-1080p.mkv"},
+      "derived": {"file.kind": "episode", "file.series": "Mr. Bean", "file.season": 1, "file.episode": 3, "file.title": "The Return of Mr. Bean", "sort.title": "return of mr. bean", "find": ["1080p", "bean", "mr", "of", "return", "s01e03", "the", "webdl"], "derived": 1}
+    },
+    {
+      "name": "episode in the specials folder",
+      "attrs": {"path": "/Series/Mr. Bean/Specials/Mr. Bean - S00E08 - Bean.mkv"},
+      "derived": {"file.kind": "episode", "file.series": "Mr. Bean", "file.season": 0, "file.episode": 8, "file.title": "Bean", "sort.title": "bean", "find": ["bean", "mr", "s00e08"], "derived": 1}
+    },
+    {
+      "name": "camera file is personal and has no title",
+      "attrs": {"path": "/Photos/2023/05/VID_20230501_101010.mp4"},
+      "derived": {"file.kind": "personal", "find": ["101010", "20230501", "vid"], "derived": 1}
+    },
+    {
+      "name": "named home video with a camera takes its year from when",
+      "attrs": {"path": "/Family/Trip to Tartu.mp4", "camera": "Pixel 6", "taken": "2022-08-15T14:00:00"},
+      "derived": {"file.kind": "personal", "file.title": "Trip to Tartu", "file.year": 2022, "when": "2022-08-15T14:00:00", "sort.title": "trip to tartu", "find": ["tartu", "to", "trip"], "derived": 1}
+    },
+    {
+      "name": "media.kind does not change file.kind: a video in a year folder is personal",
+      "attrs": {"path": "/2023/Some Film.mp4", "media.kind": "movie"},
+      "derived": {"file.kind": "personal", "file.title": "Some Film", "sort.title": "some film", "find": ["film", "some"], "derived": 1}
+    },
+    {
+      "name": "music from tags",
+      "attrs": {"path": "/Music/Asia/Aqua (1992)/03 - Lay Down Your Arms.flac", "audio.albumartist": "Asia", "audio.album": "Aqua", "audio.year": 1992},
+      "derived": {"file.kind": "music", "file.artist": "Asia", "file.album": "Aqua", "file.year": 1992, "file.title": "Lay Down Your Arms", "file.track": 3, "audio.albumkey": "asia\u001faqua\u001f1992", "sort.title": "lay down your arms", "sort.artist": "asia", "sort.album": "aqua", "find": ["03", "aqua", "arms", "asia", "down", "lay", "your"], "derived": 1}
+    },
+    {
+      "name": "music: the cue sheet beats wrong tags",
+      "attrs": {"path": "/Music/Finisterre/Finisterre XXV/Finisterre - XXV.flac", "audio.album": "Sony Music Japan Mini LP"},
+      "sheet": {"title": "Finisterre XXV", "performer": "Finisterre"},
+      "derived": {"file.kind": "music", "file.artist": "Finisterre", "file.album": "Finisterre XXV", "file.title": "Finisterre - XXV", "audio.albumkey": "finisterre\u001ffinisterre xxv\u001f", "sort.title": "finisterre - xxv", "sort.artist": "finisterre", "sort.album": "finisterre xxv", "find": ["finisterre", "japan", "lp", "mini", "music", "sony", "xxv"], "derived": 1}
+    },
+    {
+      "name": "music without tags: artist and album from folders, disc and track from the name",
+      "attrs": {"path": "/Music/Queen/A Night at the Opera/01-02 Death on Two Legs.mp3"},
+      "derived": {"file.kind": "music", "file.artist": "Queen", "file.album": "A Night at the Opera", "file.title": "Death on Two Legs", "file.track": 2, "file.disc": 1, "audio.albumkey": "queen\u001fnight at the opera\u001f", "sort.title": "death on two legs", "sort.artist": "queen", "sort.album": "night at the opera", "find": ["01", "02", "at", "death", "legs", "night", "on", "opera", "queen", "the", "two"], "derived": 1}
+    },
+    {
+      "name": "audiobook in a book folder",
+      "attrs": {"path": "/Books/Tolkien/The Hobbit/part 01.mp3"},
+      "derived": {"file.kind": "audiobook", "file.title": "The Hobbit", "file.artist": "Tolkien", "sort.title": "hobbit", "sort.artist": "tolkien", "find": ["01", "hobbit", "part", "the", "tolkien"], "derived": 1}
+    },
+    {
+      "name": "one m4b file: author prefix dropped, year from the title",
+      "attrs": {"path": "/Books/Tolkien - The Hobbit (1937).m4b", "audio.artist": "Tolkien"},
+      "derived": {"file.kind": "audiobook", "file.title": "The Hobbit", "file.year": 1937, "file.artist": "Tolkien", "sort.title": "hobbit", "sort.artist": "tolkien", "find": ["1937", "hobbit", "the", "tolkien"], "derived": 1}
     },
     {
       "name": "nothing to derive",

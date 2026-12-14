@@ -7,6 +7,9 @@
 //! A key whose value can't be derived is absent, never an empty string or list.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::LazyLock;
+
+use regex::Regex;
 
 use crate::record::Value;
 
@@ -210,11 +213,178 @@ fn str_list(items: BTreeSet<String>) -> Value {
     Value::List(items.into_iter().map(Value::Str).collect())
 }
 
+const VIDEO: &[&str] = &["mkv", "mp4", "m4v", "avi", "mov", "webm", "ts", "m2ts", "wmv", "mpg", "mpeg", "ogv", "3gp"];
+const AUDIO: &[&str] = &["mp3", "flac", "m4a", "ogg", "opus", "wav", "aac", "wma", "alac", "aiff", "ape", "wv"];
+
+struct Patterns {
+    episode: Regex,
+    year: Regex,
+    quality: Regex,
+    season_dir: Regex,
+    track: Regex,
+    camera_file: Regex,
+    uuid: Regex,
+}
+
+static PATTERNS: LazyLock<Patterns> = LazyLock::new(|| Patterns {
+    episode: Regex::new(r"(?i)\bS(\d{1,2})\s?E(\d{1,3})(?:-?E\d{1,3})?\b").unwrap(),
+    year: Regex::new(r"^(.*?)\s*\((\d{4})\)\s*$").unwrap(),
+    quality: Regex::new(r"(?i)\s+(?:[\[(]?(?:WEB-?Rip|WEB-?DL|Blu-?Ray|BDRip|BRRip|HDTV|DVDRip|Remux|\d{3,4}p)\b).*$").unwrap(),
+    season_dir: Regex::new(r"(?i)^(?:season\s*(\d+)|specials|s(\d+))$").unwrap(),
+    track: Regex::new(r"^(?:(\d{1,2})-)?(\d{1,3})[\s._-]+(.+)$").unwrap(),
+    camera_file: Regex::new(r"(?i)^(?:(?:VID|IMG|PXL|MOV|MVI|DSC|DJI|GOPR|GX\d{2}|Screen[_ ]?Recording)[_-]?\d|\d{8}[_-]\d{6})").unwrap(),
+    uuid: Regex::new(r"(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}").unwrap(),
+});
+
+/// `Title (2023) WEBRip-1080p` gives (`Title`, 2023): quality suffix removed,
+/// then a trailing `(year)` split off.
+fn title_year(s: &str) -> (String, Option<i64>) {
+    let p = &*PATTERNS;
+    let s = p.quality.replace(s, "").trim().to_string();
+    match p.year.captures(&s) {
+        Some(c) => (c[1].trim().to_string(), c[2].parse().ok()),
+        None => (s, None),
+    }
+}
+
+fn put_str(out: &mut BTreeMap<String, Value>, key: &str, v: impl Into<String>) {
+    let v = v.into();
+    if !v.is_empty() {
+        out.insert(key.into(), Value::Str(v));
+    }
+}
+
+fn put_int(out: &mut BTreeMap<String, Value>, key: &str, v: Option<i64>) {
+    if let Some(v) = v {
+        out.insert(key.into(), Value::Int(v));
+    }
+}
+
+/// A whole number from an attribute; a text like `3/12` counts as 3.
+fn count(attrs: &BTreeMap<String, Value>, key: &str) -> Option<i64> {
+    match attrs.get(key)? {
+        Value::Str(s) => s.split('/').next()?.trim().parse().ok(),
+        v => number(v),
+    }
+}
+
+/// Whether a video is the owner's own: by its attributes or by how it is named
+/// and where it lies (`media.kind` is not read).
+fn personal(attrs: &BTreeMap<String, Value>, dirs: &[&str], stem: &str) -> bool {
+    attrs.contains_key("camera")
+        || attrs.contains_key("geo")
+        || attrs.contains_key("immich.id")
+        || PATTERNS.camera_file.is_match(stem)
+        || dirs.iter().any(|d| d.len() == 4 && (d.starts_with("19") || d.starts_with("20")) && d.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// `file.*` and `audio.albumkey`, for records whose `path` is a video, audio or audiobook file.
+fn file_keys(attrs: &BTreeMap<String, Value>, sheet: Option<&Sheet>, when: Option<&str>, out: &mut BTreeMap<String, Value>) {
+    let p = &*PATTERNS;
+    let Some(Value::Str(path)) = attrs.get("path") else { return };
+    let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
+    let file = parts.last().copied().unwrap_or("");
+    let dirs = &parts[..parts.len() - 1];
+    let Some(dot) = file.rfind('.') else { return };
+    let (stem, ext) = (&file[..dot], file[dot + 1..].to_lowercase());
+    let attr_text = |k: &str| attrs.get(k).and_then(text).map(String::from);
+
+    if VIDEO.contains(&ext.as_str()) {
+        if personal(attrs, dirs, stem) {
+            put_str(out, "file.kind", "personal");
+            if !(p.camera_file.is_match(stem) || p.uuid.is_match(stem)) {
+                put_str(out, "file.title", stem);
+            }
+            put_int(out, "file.year", when.and_then(|w| w.get(..4)).and_then(|y| y.parse().ok()));
+        } else if let Some(ep) = p.episode.captures(stem) {
+            put_str(out, "file.kind", "episode");
+            put_int(out, "file.season", ep[1].parse().ok());
+            put_int(out, "file.episode", ep[2].parse().ok());
+            let series_dir = match dirs.iter().rposition(|d| p.season_dir.is_match(d)) {
+                Some(i) if i > 0 => dirs[i - 1],
+                _ => dirs.last().copied().unwrap_or(stem),
+            };
+            let (series, year) = title_year(series_dir);
+            put_str(out, "file.series", series);
+            put_int(out, "file.year", year);
+            let after = stem[ep.get(0).unwrap().end()..].trim_start_matches([' ', '-', '.', '_']);
+            put_str(out, "file.title", title_year(after).0);
+        } else {
+            put_str(out, "file.kind", "movie");
+            let name = if dirs.len() < 2 || title_year(stem).1.is_some() { stem } else { dirs[dirs.len() - 1] };
+            let (title, year) = title_year(name);
+            put_str(out, "file.title", title);
+            put_int(out, "file.year", year);
+        }
+    } else if ext == "m4b" || (AUDIO.contains(&ext.as_str()) && dirs.first().is_some_and(|d| d.to_lowercase() == "books")) {
+        put_str(out, "file.kind", "audiobook");
+        let skip = usize::from(dirs.first().is_some_and(|d| d.to_lowercase() == "books"));
+        let inner = &dirs[skip..];
+        let (name, folder_author) = match inner.len() {
+            0 => (stem, None),
+            1 if ext == "m4b" => (stem, Some(inner[0])),
+            1 => (inner[0], None),
+            n => (inner[n - 1], Some(inner[n - 2])),
+        };
+        let author = folder_author.map(String::from).or_else(|| attr_text("audio.artist"));
+        let name = match &author {
+            Some(a) => name.strip_prefix(&format!("{a} - ")).unwrap_or(name),
+            None => name,
+        };
+        let (title, year) = title_year(name);
+        put_str(out, "file.title", title);
+        put_int(out, "file.year", year.or_else(|| count(attrs, "audio.year")));
+        if let Some(a) = author {
+            put_str(out, "file.artist", a);
+        }
+    } else if AUDIO.contains(&ext.as_str()) {
+        put_str(out, "file.kind", "music");
+        let artist = sheet
+            .and_then(|s| s.performer.clone())
+            .or_else(|| attr_text("audio.albumartist"))
+            .or_else(|| attr_text("audio.artist"))
+            .or_else(|| if dirs.len() >= 3 { Some(dirs[dirs.len() - 2].to_string()) } else { None });
+        if let Some(a) = &artist {
+            put_str(out, "file.artist", a.as_str());
+        }
+        let album_name = sheet
+            .and_then(|s| s.title.clone())
+            .or_else(|| attr_text("audio.album"))
+            .or_else(|| dirs.last().map(|d| d.to_string()));
+        let mut year = None;
+        if let Some(n) = album_name {
+            let (album, y) = title_year(&n);
+            put_str(out, "file.album", album);
+            year = y;
+        }
+        put_int(out, "file.year", year.or_else(|| count(attrs, "audio.year")));
+        let tr = p.track.captures(stem);
+        let title = attr_text("audio.title").or_else(|| tr.as_ref().map(|c| c[3].to_string()));
+        put_str(out, "file.title", title.unwrap_or_else(|| stem.to_string()));
+        put_int(out, "file.track", count(attrs, "audio.track").or_else(|| tr.as_ref().and_then(|c| c[2].parse().ok())));
+        put_int(out, "file.disc", count(attrs, "audio.disc").or_else(|| tr.as_ref().and_then(|c| c.get(1)).and_then(|m| m.as_str().parse().ok())));
+        if let Some(Value::Str(album)) = out.get("file.album") {
+            let artist = match out.get("file.artist") {
+                Some(Value::Str(a)) => sort_form(a),
+                _ => String::new(),
+            };
+            let y = match out.get("file.year") {
+                Some(Value::Int(y)) => y.to_string(),
+                _ => String::new(),
+            };
+            let key = format!("{}\u{1f}{}\u{1f}{}", fold(&artist), fold(&sort_form(album)), y);
+            out.insert("audio.albumkey".into(), Value::Str(key));
+        }
+    }
+}
+
 /// Derives the keys of [`DERIVED_KEYS`] from a record's attributes.
-pub fn derive(attrs: &BTreeMap<String, Value>, _sheet: Option<&Sheet>) -> BTreeMap<String, Value> {
+pub fn derive(attrs: &BTreeMap<String, Value>, sheet: Option<&Sheet>) -> BTreeMap<String, Value> {
     let mut out: BTreeMap<String, Value> = BTreeMap::new();
 
-    // file.* keys (Task 2) are inserted here, before sort.* and find read them.
+    let when_value = when(attrs);
+    // The file.* keys come first: sort.* and find read them.
+    file_keys(attrs, sheet, when_value.as_deref(), &mut out);
 
     // `file.*` come from what was derived above, the rest from the record itself.
     let get = |out: &BTreeMap<String, Value>, key: &str| -> Option<String> {
@@ -222,7 +392,7 @@ pub fn derive(attrs: &BTreeMap<String, Value>, _sheet: Option<&Sheet>) -> BTreeM
         v.and_then(text).map(String::from)
     };
 
-    if let Some(w) = when(attrs) {
+    if let Some(w) = when_value {
         out.insert("when".into(), Value::Str(w));
     }
 
