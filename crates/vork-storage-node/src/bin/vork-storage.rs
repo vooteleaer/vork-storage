@@ -1646,7 +1646,7 @@ fn group_open(it: &mut impl Iterator<Item = String>) -> Option<libvork::Request>
         }
     }
     let window = libvork::WindowSpec::Start { pos: from, len };
-    Some(libvork::Request::GroupOpen { libraries: libs, terms, key: key?, bucket, order, desc, keys: Vec::new(), window })
+    Some(libvork::Request::GroupOpen { libraries: libs, terms, key: key?, bucket, order, desc, keys: Vec::new(), blocks: false, window })
 }
 
 fn print_op(name: &str, pos: u64, row: Option<&libvork::ViewRow>) {

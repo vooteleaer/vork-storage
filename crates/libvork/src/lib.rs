@@ -268,8 +268,8 @@ pub enum Request {
     /// ordered by value (`desc` reverses). `order` orders the records inside
     /// a group (the group's `first` is the first of them). `keys` names the
     /// attributes the `first` rows carry, as for `ViewOpen` (`prefix*` by
-    /// prefix; `*`: all; empty: the record ID and sort key only). Answers
-    /// `Groups`.
+    /// prefix; `*`: all; empty: the record ID and sort key only); `blocks`
+    /// asks for the `first` rows' content blocks too. Answers `Groups`.
     GroupOpen {
         libraries: Vec<String>,
         terms: Vec<String>,
@@ -278,6 +278,8 @@ pub enum Request {
         order: Vec<String>,
         desc: bool,
         keys: Vec<String>,
+        #[serde(default)]
+        blocks: bool,
         window: WindowSpec,
     },
     GroupRead { view: u64, window: WindowSpec },
@@ -2053,7 +2055,7 @@ mod tests {
             Request::ViewRead { view: 1, window: wins[2].clone() },
             Request::ViewWait { view: 1, version: 7, window: wins[1].clone(), timeout_ms: 500 },
             Request::ViewClose { view: 1 },
-            Request::GroupOpen { libraries: vec!["L".into()], terms: vec![], key: "a|b".into(), bucket: "year".into(), order: vec![], desc: true, keys: vec![], window: wins[0].clone() },
+            Request::GroupOpen { libraries: vec!["L".into()], terms: vec![], key: "a|b".into(), bucket: "year".into(), order: vec![], desc: true, keys: vec![], blocks: false, window: wins[0].clone() },
             Request::GroupRead { view: 2, window: wins[3].clone() },
             Request::GroupWait { view: 2, version: 1, window: wins[0].clone(), timeout_ms: 0 },
             Request::GroupClose { view: 2 },

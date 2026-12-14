@@ -306,7 +306,7 @@ impl Views {
                 let build = Box::new(move |libs: &[String]| store.build_view(libs, filter, parsed).map(|s| Kind::Rows(Live::new(s))).map_err(|e| e.to_string()));
                 (libs, def, false, keys, blocks, w, build as Build)
             }
-            Request::GroupOpen { libraries: libs, terms, key, bucket, order, desc, keys, window: w } => {
+            Request::GroupOpen { libraries: libs, terms, key, bucket, order, desc, keys, blocks, window: w } => {
                 let libs = libraries(libs)?;
                 let order = order_items(&order);
                 let filter = Filter::parse(&terms)?;
@@ -316,11 +316,11 @@ impl Views {
                 if key.iter().any(|k| k.is_empty()) && !matches!(b, Bucket::Keys(_)) {
                     return Err("a group view needs a key".into());
                 }
-                let def = format!("groups\n{:?}\n{:?}\n{:?}\n{}\n{:?}\n{}", libs, terms, key, bucket.trim(), order, desc);
+                let def = format!("groups\n{:?}\n{:?}\n{:?}\n{}\n{:?}\n{}\n{}", libs, terms, key, bucket.trim(), order, desc, blocks);
                 let build = Box::new(move |libs: &[String]| {
                     store.build_groups(libs, filter, key, b, parsed, desc).map(Kind::Groups).map_err(|e| e.to_string())
                 });
-                (libs, def, true, keys, false, w, build as Build)
+                (libs, def, true, keys, blocks, w, build as Build)
             }
             _ => return Err("not a view request".into()),
         };
@@ -714,6 +714,7 @@ mod tests {
             order: strs(&["track"]),
             desc: false,
             keys: strs(&["album"]),
+            blocks: false,
             window: WindowSpec::Start { pos: 0, len: 10 },
         };
         let r = views.open(&st, req.clone(), &all).unwrap();
@@ -742,6 +743,47 @@ mod tests {
         // The new first of y (track 0).
         assert_eq!(group.first.record.id, "03".repeat(16));
         assert_eq!(group.first.library, "p");
+    }
+
+    fn open_groups(views: &Views, st: &SlabStore, blocks: bool) -> Response {
+        let req = Request::GroupOpen {
+            libraries: strs(&["p"]),
+            terms: vec![],
+            key: "g".into(),
+            bucket: "value".into(),
+            order: strs(&["n desc"]),
+            desc: false,
+            keys: strs(&["block:*"]),
+            blocks,
+            window: WindowSpec::Start { pos: 0, len: 10 },
+        };
+        views.open(st, req, &all).unwrap()
+    }
+
+    #[test]
+    fn group_rows_carry_blocks_when_asked() {
+        let t = store("groupblocks");
+        let st = &t.1;
+        put(st, "p", 1, &[("g", Value::Str("a".into())), ("n", Value::Int(1))]);
+        // The first of group a (n 2) has a content block.
+        let r = Record {
+            id: [2; 16],
+            attrs: [("g".to_string(), Value::Str("a".into())), ("n".to_string(), Value::Int(2))].into_iter().collect(),
+            blocks: vec![vork_core::FileRef {
+                root: vork_core::Cid::from_bytes([1u8; 33]).expect("CID version"),
+                seed: vork_core::Seed([3u8; 32]),
+                size: 5,
+            }],
+        };
+        st.apply_records("p", &[(r.id, Some(r))]).unwrap();
+        let views = Views::new();
+        let Response::Groups { groups, .. } = open_groups(&views, st, true) else { panic!() };
+        assert_eq!(groups[0].first.record.id, "02".repeat(16));
+        assert!(!groups[0].first.record.blocks.is_empty());
+        let Response::Groups { groups, .. } = open_groups(&views, st, false) else { panic!() };
+        assert!(groups[0].first.record.blocks.is_empty());
+        // Opens differing only in blocks do not share a view.
+        assert_eq!(views.shared_states(), 2);
     }
 
     #[tokio::test]
@@ -884,6 +926,7 @@ mod tests {
             order: vec![],
             desc: false,
             keys: vec![],
+            blocks: false,
             window: WindowSpec::Start { pos: 0, len: 10 },
         };
         assert_eq!(views.open(st, req, &all).unwrap_err(), "no such library: nope");

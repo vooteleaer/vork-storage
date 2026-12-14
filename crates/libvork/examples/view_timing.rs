@@ -23,7 +23,7 @@ async fn main() {
     let mut groups = Vec::new();
     for pass in ["cold", "shared"] {
         let t = std::time::Instant::now();
-        let req = Request::GroupOpen { libraries: vec![lib.clone()], terms: vec![], key: "mtime".into(), bucket: "month".into(), order: vec![], desc: true, keys: vec![], window: WindowSpec::Start { pos: 0, len: 50 } };
+        let req = Request::GroupOpen { libraries: vec![lib.clone()], terms: vec![], key: "mtime".into(), bucket: "month".into(), order: vec![], desc: true, keys: vec![], blocks: false, window: WindowSpec::Start { pos: 0, len: 50 } };
         let v = libvork::GroupView::open(Client::connect(&store).await.expect("vorkd"), req).await.expect("groups");
         println!("groups mtime by month ({pass}): {:.3} s, {} groups", t.elapsed().as_secs_f64(), v.total);
         groups.push(v);
