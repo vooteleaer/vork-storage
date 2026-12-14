@@ -231,17 +231,23 @@ A library's extractor (vork-extractd) writes these into every record of a librar
 | Key | Type | Meaning |
 |---|---|---|
 | `derived` | Int | version of the rules that wrote the keys (1) |
-| `when` | Str | `YYYY-MM-DDTHH:MM:SS`: `taken`, else `mtime` |
-| `find` | Str list | lowercased words (and accent-folded forms) of the record's names, titles and file name, at most 64 |
-| `sort.title`, `sort.name`, `sort.artist`, `sort.album` | Str | lowercased, spaces collapsed, one leading article dropped |
+| `when` | Str | `YYYY-MM-DDTHH:MM:SS`, years 1800-2199: a `taken` date string kept as written (local time, its zone dropped), else `taken` or `mtime` as seconds or milliseconds, in UTC |
+| `find` | Str list | lowercased words of the record's names, titles and file stem, each with its folded form (NFD without marks, `ß`→`ss`, `ø`→`o`, …): the first 64 distinct in source order, sorted |
+| `sort.title`, `sort.artist`, `sort.album` | Str | lowercased, spaces collapsed, one leading article (`the`, `a`, `an`) dropped |
+| `sort.name` | Str | lowercased, spaces collapsed (no article dropped) |
 | `file.kind` | Str | `movie`, `episode`, `personal`, `music` or `audiobook` |
-| `file.title`, `file.series`, `file.artist`, `file.album` | Str | read from the path (and tags, cue sheet) |
+| `file.title`, `file.series`, `file.artist`, `file.album` | Str | read from the path (and tags, cue sheet); for music `file.artist` is the album's artist |
 | `file.year`, `file.season`, `file.episode`, `file.track`, `file.disc` | Int | likewise |
 | `audio.albumkey` | Str | groups a music album: artist, album and year, folded, joined by U+001F |
 | `cell.4`, `cell.8`, `cell.12`, `cell.16` | Str | `z/x/y` map tile of `geo` at that zoom |
 | `phone.norm`, `email.norm` | Str list | the last 8 digits of each phone number; lowercased addresses |
 
-Extraction never takes these back with the content keys (`audio.albumkey` is derived although it starts with `audio.`); the extractor sets only what differs and unsets what a record no longer gets.
+Extraction never takes these back with the content keys (`audio.albumkey` is derived although it starts with `audio.`); the extractor sets only what differs.
+
+- **Who owns them.** On a record with a `path` (a file) the extractor owns every derived key: it sets them and unsets what the record no longer gets. On a record without a `path` (a contact, an event, an imported place) apps and importers may write some of them themselves (the map importer writes `find` and `cell`, the contacts app `phone.norm`): there the extractor only adds the derived keys the record lacks and never changes or removes one.
+- **Versions.** A record whose `derived` is above the version an extractor knows is left alone by it: an older extractor never rewrites keys a newer one wrote.
+- **App tokens.** An extractor running on an app token needs every derived key among the token's keys (`derived`, `when`, `find`, `sort.*`, `file.*`, `audio.albumkey`, `cell.*`, `phone.norm`, `email.norm`), besides the content keys.
+- **Deploying a new extractor.** Upgrade the always-on nodes that run vork-extractd for a library (TrueNAS, cafa) first, and let their first pass, which writes every record once, sync to the other members before upgrading the extractors on desktops and laptops. Every node that runs vork-extractd on one library should be upgraded together: an older extractor re-extracting a record unsets `audio.albumkey` as an `audio.` key its content no longer has.
 
 ## 7. Blocks (content)
 

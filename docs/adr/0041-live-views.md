@@ -95,6 +95,12 @@ Apps no longer parse paths for grouping. A writer's rules for these keys live on
 
 **The first pass writes every record once.** Existing libraries gain the keys through extractd's version marker (as the `-v2` re-read of videos on 2026-12-11), in batches, on the always-on node that runs extractd for the library (TrueNAS, cafa), not on phones or laptops. Every member syncs those changes once and every node's change log starts afresh once; that cost is accepted.
 
+**Deployment order** (2026-12-14): the servers that run extractd for a library (TrueNAS, cafa) are upgraded first and their first pass is let sync before desktops' and laptops' extractd is upgraded; all nodes running extractd on one library are upgraded together, because an extractd from before part 2 unsets `audio.albumkey` (an `audio.` key) when it re-extracts a record. An extractd on an app token needs the derived keys among the token's keys.
+
+**Who owns a derived key** (2026-12-14): extractd owns the derived keys only on records with a `path`; on records without one (contacts, events, imported places, whose writers may set `find`, `cell`, `phone.norm` themselves) it only adds the derived keys that are absent and never changes or removes one. A record whose `derived` is above the version an extractd knows gets no changes from it.
+
+**Rules of v1** (2026-12-14): stated in `vork_core::derived`'s module doc, one by one, and pinned by the vectors. The music keys follow vork-music's rules (album artist from tags, the artist's folder, the first artist of `A; B`, else `Various Artists`; disc folders; `(year)`/`[year]` album names), with the cue sheet first.
+
 ### 6. Things that need a whole set
 - **Contacts' duplicates:** a group view over normalized phone and email keys (`phone.norm`, `email.norm`, written by the contacts app and the phone sync) returns only groups with count ≥ 2.
 - **Calendar:** events in a date window (`start` range) plus every repeating event (`has:rrule`), which is few. Birthdays: a group view of contacts by `birthday` month-day bucket.
