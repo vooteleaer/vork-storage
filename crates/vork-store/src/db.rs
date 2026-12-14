@@ -18,8 +18,8 @@ use vork_core::record::{Record, RecordId, Value};
 use crate::{SlabStore, StoreError};
 
 const NAMESPACES: TableDefinition<&str, ()> = TableDefinition::new("namespaces");
-const RECORDS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("records");
-const ATTRS: TableDefinition<&[u8], ()> = TableDefinition::new("attrs");
+pub(crate) const RECORDS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("records");
+pub(crate) const ATTRS: TableDefinition<&[u8], ()> = TableDefinition::new("attrs");
 
 pub(crate) fn open_tables(w: &redb::WriteTransaction) -> Result<(), StoreError> {
     w.open_table(NAMESPACES)?;
@@ -109,7 +109,7 @@ pub fn parse_value(v: &str) -> Value {
 }
 
 /// Order-preserving encoding of a scalar value (type tag first).
-fn sort_key(v: &Value) -> Option<Vec<u8>> {
+pub(crate) fn sort_key(v: &Value) -> Option<Vec<u8>> {
     Some(match v {
         Value::Null => vec![0],
         Value::Bool(b) => vec![1, *b as u8],
@@ -132,11 +132,11 @@ fn index_values(v: &Value) -> Vec<Vec<u8>> {
     }
 }
 
-fn ns_prefix(ns: &str) -> Vec<u8> {
+pub(crate) fn ns_prefix(ns: &str) -> Vec<u8> {
     [ns.as_bytes(), &[0]].concat()
 }
 
-fn attr_prefix(ns: &str, key: &str) -> Vec<u8> {
+pub(crate) fn attr_prefix(ns: &str, key: &str) -> Vec<u8> {
     [ns.as_bytes(), &[0], key.as_bytes(), &[0]].concat()
 }
 
@@ -154,7 +154,7 @@ fn index_keys(ns: &str, r: &Record) -> Vec<Vec<u8>> {
 /// Which value parts of index keys a term keeps.
 type ValueFilter = Box<dyn Fn(&[u8]) -> bool>;
 
-fn after(prefix: &[u8]) -> Vec<u8> {
+pub(crate) fn after(prefix: &[u8]) -> Vec<u8> {
     let mut end = prefix.to_vec();
     while let Some(last) = end.pop() {
         if last < 0xff {
@@ -368,7 +368,7 @@ impl SlabStore {
     /// that start with it (`a7` then `a74`): the scan is wide enough, and each
     /// key's value part (unambiguous: the ID is the last 16 bytes) is compared
     /// exactly, the same way [`Term::matches`] does.
-    fn term_ids(&self, ns: &str, t: &Term) -> Result<BTreeSet<RecordId>, StoreError> {
+    pub(crate) fn term_ids(&self, ns: &str, t: &Term) -> Result<BTreeSet<RecordId>, StoreError> {
         let r = self.db.begin_read()?;
         let attrs = r.open_table(ATTRS)?;
         let base = match t {

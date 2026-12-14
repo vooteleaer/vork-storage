@@ -1,0 +1,240 @@
+//! Views (ADR-0041, Decision 1): an ordered, filtered list of the records of
+//! one or more libraries, built from the attribute index.
+//!
+//! A view's order is materialized as one byte string per record (`Entry::key`)
+//! so that later changes can be placed by binary search. Per order key the
+//! string holds:
+//!
+//! ```text
+//! present, asc    01 ‖ esc(sort key) ‖ 00 00
+//! present, desc   01 ‖ !(esc(sort key) ‖ 00 00)      (every byte inverted)
+//! missing         02                                  (after every value, both ways)
+//! ```
+//!
+//! `esc` turns each `00` byte into `00 01`, so the `00 00` terminator is below
+//! any continuation: a value sorts before a longer one it prefixes (asc), and
+//! after it once inverted (desc). Components are self-delimiting, so several
+//! order keys just concatenate.
+
+use std::collections::{BTreeSet, HashMap};
+
+use vork_core::record::{Record, RecordId, Value};
+
+use crate::db::{after, attr_prefix, ns_prefix, sort_key, ATTRS, RECORDS};
+use crate::{SlabStore, StoreError, Term};
+
+/// The AND of its groups; a group is the OR of its terms, all on one key.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Filter(pub Vec<Vec<Term>>);
+
+fn term_key(t: &Term) -> &str {
+    match t {
+        Term::Eq(k, _) | Term::Range(k, ..) | Term::Prefix(k, _) | Term::Has(k) => k,
+    }
+}
+
+impl Filter {
+    /// Each item is a term (`type=photo`), or alternatives for one key
+    /// separated by ` | ` (`type^=image/ | type=photo`).
+    pub fn parse(terms: &[String]) -> Result<Filter, String> {
+        let mut groups = Vec::new();
+        for item in terms {
+            let group = item.split(" | ").map(|t| Term::parse(t.trim())).collect::<Result<Vec<_>, _>>()?;
+            if let Some(first) = group.first()
+                && group.iter().any(|t| term_key(t) != term_key(first))
+            {
+                return Err(format!("alternatives must be on one key: {item:?}"));
+            }
+            groups.push(group);
+        }
+        Ok(Filter(groups))
+    }
+
+    pub fn matches(&self, r: &Record) -> bool {
+        self.0.iter().all(|g| g.iter().any(|t| t.matches(r)))
+    }
+}
+
+/// One order key: the first of `keys` a record has, ascending or descending.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OrderKey {
+    pub keys: Vec<String>,
+    pub desc: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Order(pub Vec<OrderKey>);
+
+impl Order {
+    /// Items like `"taken|mtime desc"` or `"title"` (ascending by default).
+    pub fn parse(spec: &[String]) -> Result<Order, String> {
+        let mut out = Vec::new();
+        for item in spec {
+            let item = item.trim();
+            let (keys, desc) = match item.rsplit_once(char::is_whitespace) {
+                Some((k, "desc")) => (k.trim(), true),
+                Some((k, "asc")) => (k.trim(), false),
+                _ => (item, false),
+            };
+            let keys: Vec<String> = keys.split('|').map(|k| k.trim().to_string()).collect();
+            if keys.iter().any(|k| k.is_empty()) {
+                return Err(format!("empty order key in {item:?}"));
+            }
+            out.push(OrderKey { keys, desc });
+        }
+        Ok(Order(out))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    /// The composed sort bytes (see the module docs).
+    pub key: Vec<u8>,
+    pub ns: String,
+    pub id: RecordId,
+}
+
+#[derive(Debug, Clone)]
+pub struct ViewSet {
+    pub libs: Vec<String>,
+    pub filter: Filter,
+    pub order: Order,
+    /// Sorted by `(key, ns, id)`.
+    pub entries: Vec<Entry>,
+    /// Each library's change count when the view was built.
+    pub counts: HashMap<String, u64>,
+}
+
+impl ViewSet {
+    pub fn position(&self, ns: &str, id: &RecordId) -> Option<usize> {
+        self.entries.iter().position(|e| e.ns == ns && e.id == *id)
+    }
+}
+
+/// Appends one order key's component to `out`; `value` is the value's sort key.
+fn push_component(out: &mut Vec<u8>, value: Option<&[u8]>, desc: bool) {
+    let Some(v) = value else {
+        out.push(2);
+        return;
+    };
+    let mut body = Vec::with_capacity(v.len() + 2);
+    for &b in v {
+        body.push(b);
+        if b == 0 {
+            body.push(1);
+        }
+    }
+    body.extend([0, 0]);
+    out.push(1);
+    if desc {
+        out.extend(body.iter().map(|b| !b));
+    } else {
+        out.extend(body);
+    }
+}
+
+/// A record's value for `key` as its index holds it (a list: its first element).
+fn first_value(r: &Record, key: &str) -> Option<Vec<u8>> {
+    match r.attrs.get(key)? {
+        Value::List(items) => items.first().and_then(sort_key),
+        v => sort_key(v),
+    }
+}
+
+impl SlabStore {
+    /// The records of `libs` matching `filter`, ordered by `order`. Candidates
+    /// and order values come from the attribute index; a record is decoded
+    /// only to read the first element of a list value.
+    pub fn build_view(&self, libs: &[String], filter: Filter, order: Order) -> Result<ViewSet, StoreError> {
+        let mut counts = HashMap::new();
+        let mut entries = Vec::new();
+        for ns in libs {
+            // Before reading anything: a change that lands meanwhile is then
+            // replayed from the log rather than missed.
+            counts.insert(ns.clone(), self.change_count(ns)?);
+            let candidates = self.view_candidates(ns, &filter)?;
+            // Per order key and fallback: id → (value, how many index entries).
+            let mut cols: Vec<Vec<HashMap<RecordId, (Vec<u8>, usize)>>> = Vec::new();
+            for ok in &order.0 {
+                let mut per_key = Vec::new();
+                for key in &ok.keys {
+                    per_key.push(self.order_values(ns, key, &candidates)?);
+                }
+                cols.push(per_key);
+            }
+            for id in candidates {
+                let mut composed = Vec::new();
+                for (ok, per_key) in order.0.iter().zip(&cols) {
+                    let mut value = None;
+                    for (key, col) in ok.keys.iter().zip(per_key) {
+                        match col.get(&id) {
+                            None => continue,
+                            Some((v, 1)) => value = Some(v.clone()),
+                            // Several index entries: a list, whose first element counts.
+                            Some(_) => value = self.get_record(ns, &id)?.and_then(|r| first_value(&r, key)),
+                        }
+                        break;
+                    }
+                    push_component(&mut composed, value.as_deref(), ok.desc);
+                }
+                entries.push(Entry { key: composed, ns: ns.clone(), id });
+            }
+        }
+        entries.sort_by(|a, b| (&a.key, &a.ns, a.id).cmp(&(&b.key, &b.ns, b.id)));
+        Ok(ViewSet { libs: libs.to_vec(), filter, order, entries, counts })
+    }
+
+    fn view_candidates(&self, ns: &str, filter: &Filter) -> Result<BTreeSet<RecordId>, StoreError> {
+        let mut ids: Option<BTreeSet<RecordId>> = None;
+        for group in &filter.0 {
+            let mut found = BTreeSet::new();
+            for t in group {
+                found.extend(self.term_ids(ns, t)?);
+            }
+            ids = Some(match ids {
+                None => found,
+                Some(prev) => prev.intersection(&found).copied().collect(),
+            });
+        }
+        if let Some(ids) = ids {
+            return Ok(ids);
+        }
+        let r = self.db.begin_read()?;
+        let t = r.open_table(RECORDS)?;
+        let start = ns_prefix(ns);
+        let end = after(&start);
+        let mut out = BTreeSet::new();
+        for e in t.range(start.as_slice()..end.as_slice())? {
+            let (k, _) = e?;
+            let k = k.value();
+            if k.len() == start.len() + 16 {
+                out.insert(k[k.len() - 16..].try_into().unwrap());
+            }
+        }
+        Ok(out)
+    }
+
+    /// For the candidates that have `key`: the value (the smallest, for a list;
+    /// `build_view` re-reads lists) and how many values the index holds.
+    fn order_values(&self, ns: &str, key: &str, candidates: &BTreeSet<RecordId>) -> Result<HashMap<RecordId, (Vec<u8>, usize)>, StoreError> {
+        let r = self.db.begin_read()?;
+        let attrs = r.open_table(ATTRS)?;
+        let base = attr_prefix(ns, key);
+        let end = after(&base);
+        let mut out: HashMap<RecordId, (Vec<u8>, usize)> = HashMap::new();
+        for e in attrs.range(base.as_slice()..end.as_slice())? {
+            let (k, _) = e?;
+            let k = k.value();
+            if k.len() < base.len() + 16 {
+                continue;
+            }
+            let id: RecordId = k[k.len() - 16..].try_into().unwrap();
+            if !candidates.contains(&id) {
+                continue;
+            }
+            let v = k[base.len()..k.len() - 16].to_vec();
+            out.entry(id).and_modify(|(_, n)| *n += 1).or_insert((v, 1));
+        }
+        Ok(out)
+    }
+}
