@@ -48,6 +48,19 @@ vork-storage query '*' type=image/jpeg --save Photos   # saved in your library m
 vork-storage saved run Photos --watch                  # live: again whenever it changes
 ```
 
+### Live views
+
+A window of a library sorted by a key, without reading the library (ADR-0041):
+
+```sh
+vork-storage view photos --order "mtime desc" --len 5          # pos id key=value…
+vork-storage view photos,music --where type=photo --order "mtime desc" --keys mtime,path --from 100 --len 20
+vork-storage view photos --order "mtime desc" --len 3 --follow # stays open: prints insert/update/remove as they happen
+vork-storage groups photos --key mtime --bucket month --len 5  # value count, newest first (--asc reverses)
+```
+
+`--keys` defaults to the attributes `--order` names (empty would mean the ID only; `*` all). The window is `--from` (position) and `--len`.
+
 ## As a file tree
 
 On Linux and Windows alike:

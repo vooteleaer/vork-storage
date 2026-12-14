@@ -266,7 +266,10 @@ pub enum Request {
     /// `terms`, grouped by the value of `key` (`"a|b"`: the first attribute
     /// present; `bucket` coarsens it, e.g. dates to years), the groups
     /// ordered by value (`desc` reverses). `order` orders the records inside
-    /// a group (the group's `first` is the first of them). Answers `Groups`.
+    /// a group (the group's `first` is the first of them). `keys` names the
+    /// attributes the `first` rows carry, as for `ViewOpen` (`prefix*` by
+    /// prefix; `*`: all; empty: the record ID and sort key only). Answers
+    /// `Groups`.
     GroupOpen {
         libraries: Vec<String>,
         terms: Vec<String>,

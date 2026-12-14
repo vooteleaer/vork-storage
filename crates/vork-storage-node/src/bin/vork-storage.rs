@@ -76,6 +76,8 @@ fn usage() -> ! {
          vork [--store DIR] follow ADDRESS [--from NODE]... | channels\n\
          vork [--store DIR] rec add LIB [KEY=VALUE]... [--file PATH] | rec set LIB ID [KEY=VALUE]... [--unset KEY]... [--file PATH]\n\
          vork [--store DIR] changes LIB SINCE\n\
+         vork [--store DIR] view LIB[,LIB] [--where TERM]... [--order \"K desc\"] [--keys K,K] [--from N] [--len N] [--follow]\n\
+         vork [--store DIR] groups LIB[,LIB] --key K [--bucket year|month|day|…] [--where TERM]... [--order \"K desc\"] [--asc] [--from N] [--len N]\n\
          vork [--store DIR] rec get LIB ID | rec rm LIB ID | rec rm LIB - < IDS | rec history LIB ID | rec import LIB < LINES | rec copy LIB TO [TERM]... | query LIB[,LIB]... [--at VERSION] [TERM]... [--search NODE]\n\
          vork [--store DIR] library address LIB | library info LIB | library paths LIB | library checkpoint LIB | library lost LIB | library search LIB | library verify LIB | library keep LIB all|rules | library copies LIB [N] | library join NAME ADDRESS [--from NODE]... [--lazy]\n\
          vork [--store DIR] library announce LIB [off] [--name LABEL] [--about TEXT] | heard | library leave LIB [--mine] | library delete LIB --yes\n\
@@ -427,6 +429,84 @@ Covered ({}): {}", covered.len(), if covered.is_empty() { "none".into() } else {
                 libvork::Response::Error { message } => fail(message),
                 _ => fail("unexpected response"),
             }
+        }
+        "view" => {
+            // A live view's window (ADR-0041): `pos id key=value…`; --follow
+            // keeps the view open and prints its ops as they come.
+            let libs: Vec<String> = it.next().unwrap_or_else(|| usage()).split(',').map(String::from).collect();
+            let (mut terms, mut order, mut keys) = (Vec::new(), Vec::new(), None);
+            let (mut from, mut len, mut follow) = (0u64, 20u64, false);
+            while let Some(arg) = it.next() {
+                match arg.as_str() {
+                    "--where" => terms.push(it.next().unwrap_or_else(|| usage())),
+                    "--order" => order = order_keys(&it.next().unwrap_or_else(|| usage())),
+                    "--keys" => keys = Some(it.next().unwrap_or_else(|| usage()).split(',').map(String::from).collect::<Vec<_>>()),
+                    "--from" => from = it.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
+                    "--len" => len = it.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
+                    "--follow" => follow = true,
+                    _ => usage(),
+                }
+            }
+            // Without --keys: the attributes the order names.
+            let keys = keys.unwrap_or_else(|| order.iter().map(|k| k.trim_start_matches('-').to_string()).collect());
+            let window = libvork::WindowSpec::Start { pos: from, len };
+            let req = libvork::Request::ViewOpen { libraries: libs, terms, order, keys, blocks: false, window };
+            let mut view = libvork::View::open(client, req).await.unwrap_or_else(|e| fail(e));
+            println!("{} row(s), version {}", view.total, view.version);
+            let print_rows = |rows: &[libvork::ViewRow], start: u64| {
+                for (i, r) in rows.iter().enumerate() {
+                    let attrs: Vec<String> = r.record.attrs.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                    println!("{} {} {}", start + i as u64, r.record.id, attrs.join(" "));
+                }
+            };
+            print_rows(&view.rows, view.start);
+            if follow {
+                loop {
+                    match view.wait(std::time::Duration::from_secs(30)).await.unwrap_or_else(|e| fail(e)) {
+                        Some(ops) => {
+                            for op in ops {
+                                match op {
+                                    libvork::ViewOp::Insert { pos, row } => print_op("insert", pos, row.as_ref()),
+                                    libvork::ViewOp::Update { pos, row } => print_op("update", pos, row.as_ref()),
+                                    libvork::ViewOp::Remove { pos } => println!("remove {pos}"),
+                                }
+                            }
+                        }
+                        None => {
+                            println!("reset: {} row(s)", view.total);
+                            print_rows(&view.rows, view.start);
+                        }
+                    }
+                }
+            }
+            let _ = view.close().await;
+        }
+        "groups" => {
+            // A group view (ADR-0041): `value count`.
+            let libs: Vec<String> = it.next().unwrap_or_else(|| usage()).split(',').map(String::from).collect();
+            let (mut terms, mut order, mut key, mut bucket) = (Vec::new(), Vec::new(), None, String::new());
+            let (mut from, mut len, mut desc) = (0u64, 50u64, true);
+            while let Some(arg) = it.next() {
+                match arg.as_str() {
+                    "--where" => terms.push(it.next().unwrap_or_else(|| usage())),
+                    "--order" => order = order_keys(&it.next().unwrap_or_else(|| usage())),
+                    "--key" => key = Some(it.next().unwrap_or_else(|| usage())),
+                    "--bucket" => bucket = it.next().unwrap_or_else(|| usage()),
+                    "--from" => from = it.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
+                    "--len" => len = it.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
+                    "--asc" => desc = false,
+                    _ => usage(),
+                }
+            }
+            let key = key.unwrap_or_else(|| usage());
+            let window = libvork::WindowSpec::Start { pos: from, len };
+            let req = libvork::Request::GroupOpen { libraries: libs, terms, key, bucket, order, desc, keys: Vec::new(), window };
+            let view = libvork::GroupView::open(client, req).await.unwrap_or_else(|e| fail(e));
+            println!("{} group(s)", view.total);
+            for g in &view.groups {
+                println!("{} {}", g.value, g.count);
+            }
+            let _ = view.close().await;
         }
         "rec" => {
             let sub = it.next().unwrap_or_else(|| usage());
@@ -1550,6 +1630,27 @@ fn parse_time(s: &str) -> Result<u64, String> {
         return u64::try_from(days * 86_400_000).map_err(|_| format!("{s} is before 1970"));
     }
     s.parse().map_err(|_| format!("bad time {s}: YYYY-MM-DD, +30d or milliseconds"))
+}
+
+/// `"K desc"` / `"K asc"` / `"K"` (several, comma separated) as the order keys a view takes (`-K` descending).
+fn order_keys(spec: &str) -> Vec<String> {
+    spec.split(',')
+        .map(|part| {
+            let mut w = part.split_whitespace();
+            let k = w.next().unwrap_or_default();
+            if w.next().is_some_and(|d| d.eq_ignore_ascii_case("desc")) { format!("-{k}") } else { k.to_string() }
+        })
+        .collect()
+}
+
+fn print_op(name: &str, pos: u64, row: Option<&libvork::ViewRow>) {
+    match row {
+        Some(r) => {
+            let attrs: Vec<String> = r.record.attrs.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            println!("{name} {pos} {} {}", r.record.id, attrs.join(" "));
+        }
+        None => println!("{name} {pos}"),
+    }
 }
 
 fn print_record(r: &libvork::RecordView) {

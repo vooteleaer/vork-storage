@@ -304,6 +304,21 @@ while let Some(ev) = w.next().await {
 - Events are coalesced. A slow consumer gets the latest state, not every intermediate step.
 - Remote watch (over a Link) sends only new CIDs and changed attributes.
 
+### 9.1 Live views (ADR-0041)
+
+For a list or a timeline that shows a window of many records, the daemon keeps the sorted rows and the app asks only for the rows it shows. Requests (local API; `vork-storage view` and `groups` are thin wrappers):
+
+- `ViewOpen { libraries, terms, order, keys, blocks, window }` answers `View { view, version, total, start, rows }`. `order` lists attribute names, `-` before a name for descending; ties break by library and record ID, so the order is total. `keys` names the attributes each row carries (`prefix*` by prefix, `*` for all); **empty `keys` means the record ID (and the row's sort key) only**, so say what you need. `blocks: true` adds the content caps.
+- `ViewRead { view, window }`: another window of the same view (version unchanged until it moves).
+- `ViewWait { view, version, window, timeout_ms }`: parks until the view is past `version` (or the time is out), then answers `ViewChanged { version, total, ops }`. `ops` are **sequential**: apply them in order, each `pos` counted after the earlier ops. `row` is present only when `pos` is inside the window named in the wait. `ops: null` means too much changed (or the view lost track): read the window again.
+- `ViewClose { view }`.
+- `GroupOpen { libraries, terms, key, bucket, order, desc, keys, window }` answers `Groups { view, version, total, start, groups }`: records grouped by `key` (`"a|b"`: the first attribute present; `bucket` coarsens it, e.g. `year`, `month`, `day`), groups ordered by value (`desc` reverses), each with its `count` and its `first` record (by `order`). `keys` is as for `ViewOpen`. `GroupRead`, `GroupWait` (answers `GroupsChanged`) and `GroupClose` as above. A group op `Upsert { pos, group }` replaces the group at `pos` if that group has the same `value`, else inserts `group` at `pos`; `Remove { pos }` removes the group at `pos`.
+- Windows: `Start { pos, len }`, `End { len }`, `After { library, id, len, key }`, `Before { library, id, len, key }`. For an anchor, pass the row's `key` back (`ViewRow::key`): an anchor whose record was removed still finds its place. An anchor that is not in the view, and carries no usable key, is refused with "anchor not in view".
+
+**Handles.** Opens of the same definition share one live view on the daemon, but each open gets its own `view` id, with its own `keys`. Ids are never reused, so a stale id is "no such view" and never somebody else's view. A handle nobody has used for 120 s is swept, unless a wait is parked on it. An app may open or use a view only if its token allows every library the view covers; any other view id is refused.
+
+libvork's `View` and `GroupView` wrap this: `open`, `read`, `wait` (applies the version, reads again when the answer says so), `close`. The helper never applies ops to `rows`: the app does.
+
 ## 10. Transactions and history
 
 ### 10.1 Transactions
