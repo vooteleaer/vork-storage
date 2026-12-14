@@ -815,7 +815,10 @@ pub struct ViewRow {
 
 /// One change to a view's rows. Ops are sequential: apply them in order,
 /// each position counted after the earlier ops. `row` is present only when
-/// `pos` is inside the window the wait named.
+/// `pos` is inside the window the wait named. Rows that end up inside your
+/// window may come without data (a later op moves them in), or a row may
+/// slide into the window with no op of its own (an insert or remove before
+/// the window shifts it): read those positions again.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ViewOp {
