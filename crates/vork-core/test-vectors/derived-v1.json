@@ -1,5 +1,5 @@
 {
-  "about": "Derived keys v1 (ADR-0041 decisions 4 and 5): general keys (when, find, sort.*, cell.*, phone.norm, email.norm, derived) and the media and music keys (file.*, audio.albumkey). Hand-written from the rules in the plan; the cell values were computed with a separate Python one-liner of the Web Mercator formula. attrs/derived: string, integer, or array of strings; geo is [lat, lon] numbers.",
+  "about": "Derived keys v1 (ADR-0041 decisions 4 and 5): general keys (when, find, sort.*, cell.*, phone.norm, email.norm, derived) and the media and music keys (file.*, audio.albumkey). Hand-written from the rules in the module doc of crates/vork-core/src/derived.rs (music: vork-music's rules); the cell values were computed with a separate Python one-liner of the Web Mercator formula. attrs/derived: string, integer, or array of strings; geo is [lat, lon] numbers.",
   "cases": [
     {
       "name": "taken string and file name",
@@ -39,7 +39,7 @@
     {
       "name": "name with article and foreign letter",
       "attrs": {"name": "The Õnne Kohvik", "path": "/x/The Õnne Kohvik.txt"},
-      "derived": {"sort.name": "õnne kohvik", "find": ["kohvik", "onne", "the", "õnne"], "derived": 1}
+      "derived": {"sort.name": "the õnne kohvik", "find": ["kohvik", "onne", "the", "õnne"], "derived": 1}
     },
     {
       "name": "contact",
@@ -119,7 +119,7 @@
     {
       "name": "music from tags",
       "attrs": {"path": "/Music/Asia/Aqua (1992)/03 - Lay Down Your Arms.flac", "audio.albumartist": "Asia", "audio.album": "Aqua", "audio.year": 1992},
-      "derived": {"file.kind": "music", "file.artist": "Asia", "file.album": "Aqua", "file.year": 1992, "file.title": "Lay Down Your Arms", "file.track": 3, "audio.albumkey": "asia\u001faqua\u001f", "sort.title": "lay down your arms", "sort.artist": "asia", "sort.album": "aqua", "find": ["03", "aqua", "arms", "asia", "down", "lay", "your"], "derived": 1}
+      "derived": {"file.kind": "music", "file.artist": "Asia", "file.album": "Aqua", "file.year": 1992, "file.title": "Lay Down Your Arms", "file.track": 3, "audio.albumkey": "asia\u001faqua\u001f1992", "sort.title": "lay down your arms", "sort.artist": "asia", "sort.album": "aqua", "find": ["03", "aqua", "arms", "asia", "down", "lay", "your"], "derived": 1}
     },
     {
       "name": "music: the cue sheet beats wrong tags",
@@ -145,22 +145,22 @@
     {
       "name": "integer track tag",
       "attrs": {"path": "/Music/Solo/Tune.mp3", "audio.track": 3},
-      "derived": {"file.kind": "music", "file.album": "Solo", "file.title": "Tune", "file.track": 3, "audio.albumkey": "\u001fsolo\u001f", "sort.title": "tune", "sort.album": "solo", "find": ["solo", "tune"], "derived": 1}
+      "derived": {"file.kind": "music", "file.artist": "Music", "file.album": "Solo", "file.title": "Tune", "file.track": 3, "audio.albumkey": "music\u001fsolo\u001f", "sort.title": "tune", "sort.artist": "music", "sort.album": "solo", "find": ["music", "solo", "tune"], "derived": 1}
     },
     {
       "name": "track tag as 3/12 is not a number: absent, the name has none",
       "attrs": {"path": "/Music/Solo/Tune.mp3", "audio.track": "3/12"},
-      "derived": {"file.kind": "music", "file.album": "Solo", "file.title": "Tune", "audio.albumkey": "\u001fsolo\u001f", "sort.title": "tune", "sort.album": "solo", "find": ["solo", "tune"], "derived": 1}
+      "derived": {"file.kind": "music", "file.artist": "Music", "file.album": "Solo", "file.title": "Tune", "audio.albumkey": "music\u001fsolo\u001f", "sort.title": "tune", "sort.artist": "music", "sort.album": "solo", "find": ["music", "solo", "tune"], "derived": 1}
     },
     {
       "name": "track tag as 3/12 falls back to the name's track",
       "attrs": {"path": "/Music/Solo/07 Tune.mp3", "audio.track": "3/12"},
-      "derived": {"file.kind": "music", "file.album": "Solo", "file.title": "Tune", "file.track": 7, "audio.albumkey": "\u001fsolo\u001f", "sort.title": "tune", "sort.album": "solo", "find": ["07", "solo", "tune"], "derived": 1}
+      "derived": {"file.kind": "music", "file.artist": "Music", "file.album": "Solo", "file.title": "Tune", "file.track": 7, "audio.albumkey": "music\u001fsolo\u001f", "sort.title": "tune", "sort.artist": "music", "sort.album": "solo", "find": ["07", "music", "solo", "tune"], "derived": 1}
     },
     {
-      "name": "episode with the season folder first: series from the fallback (that folder)",
+      "name": "episode whose only folder is a season folder: series from the stem before SxxEyy",
       "attrs": {"path": "/Season 1/Show - S01E02.mkv"},
-      "derived": {"file.kind": "episode", "file.series": "Season 1", "file.season": 1, "file.episode": 2, "find": ["s01e02", "season", "show"], "derived": 1}
+      "derived": {"file.kind": "episode", "file.series": "Show", "file.season": 1, "file.episode": 2, "find": ["s01e02", "show"], "derived": 1}
     },
     {
       "name": "movie with fewer than two folders is named by its stem",
@@ -178,9 +178,9 @@
       "derived": {"file.kind": "audiobook", "file.title": "The Hobbit", "file.artist": "Tolkien", "sort.title": "hobbit", "sort.artist": "tolkien", "find": ["01", "hobbit", "part", "the", "tolkien"], "derived": 1}
     },
     {
-      "name": "music in fewer than three folders without artist tags has no artist",
+      "name": "music in two folders without tags: the first folder is the artist's",
       "attrs": {"path": "/Music/Album/Song.flac"},
-      "derived": {"file.kind": "music", "file.album": "Album", "file.title": "Song", "audio.albumkey": "\u001falbum\u001f", "sort.title": "song", "sort.album": "album", "find": ["album", "song"], "derived": 1}
+      "derived": {"file.kind": "music", "file.artist": "Music", "file.album": "Album", "file.title": "Song", "audio.albumkey": "music\u001falbum\u001f", "sort.title": "song", "sort.artist": "music", "sort.album": "album", "find": ["album", "music", "song"], "derived": 1}
     },
     {
       "name": "the sheet's performer wins over the folder name and tags",
@@ -191,32 +191,197 @@
     {
       "name": "audio.year 1 is not a year",
       "attrs": {"path": "/Music/Solo/Tune.mp3", "audio.year": 1},
-      "derived": {"file.kind": "music", "file.album": "Solo", "file.title": "Tune", "audio.albumkey": "\u001fsolo\u001f", "sort.title": "tune", "sort.album": "solo", "find": ["solo", "tune"], "derived": 1}
+      "derived": {"file.kind": "music", "file.artist": "Music", "file.album": "Solo", "file.title": "Tune", "audio.albumkey": "music\u001fsolo\u001f", "sort.title": "tune", "sort.artist": "music", "sort.album": "solo", "find": ["music", "solo", "tune"], "derived": 1}
     },
     {
       "name": "year tag 1992: file.year, but not in the album key",
       "attrs": {"path": "/Music/Solo/Tune.mp3", "audio.year": 1992},
-      "derived": {"file.kind": "music", "file.album": "Solo", "file.title": "Tune", "file.year": 1992, "audio.albumkey": "\u001fsolo\u001f", "sort.title": "tune", "sort.album": "solo", "find": ["solo", "tune"], "derived": 1}
+      "derived": {"file.kind": "music", "file.artist": "Music", "file.album": "Solo", "file.title": "Tune", "file.year": 1992, "audio.albumkey": "music\u001fsolo\u001f", "sort.title": "tune", "sort.artist": "music", "sort.album": "solo", "find": ["music", "solo", "tune"], "derived": 1}
     },
     {
       "name": "year tag 1993 on another track of the same album: same album key",
       "attrs": {"path": "/Music/Solo/Tune.mp3", "audio.year": 1993},
-      "derived": {"file.kind": "music", "file.album": "Solo", "file.title": "Tune", "file.year": 1993, "audio.albumkey": "\u001fsolo\u001f", "sort.title": "tune", "sort.album": "solo", "find": ["solo", "tune"], "derived": 1}
+      "derived": {"file.kind": "music", "file.artist": "Music", "file.album": "Solo", "file.title": "Tune", "file.year": 1993, "audio.albumkey": "music\u001fsolo\u001f", "sort.title": "tune", "sort.artist": "music", "sort.album": "solo", "find": ["music", "solo", "tune"], "derived": 1}
     },
     {
       "name": "album named with a year: the key has it",
       "attrs": {"path": "/Music/Aqua (1992)/Song.flac"},
-      "derived": {"file.kind": "music", "file.album": "Aqua", "file.year": 1992, "file.title": "Song", "audio.albumkey": "\u001faqua\u001f1992", "sort.title": "song", "sort.album": "aqua", "find": ["aqua", "song"], "derived": 1}
+      "derived": {"file.kind": "music", "file.artist": "Music", "file.album": "Aqua", "file.year": 1992, "file.title": "Song", "audio.albumkey": "music\u001faqua\u001f1992", "sort.title": "song", "sort.artist": "music", "sort.album": "aqua", "find": ["aqua", "music", "song"], "derived": 1}
     },
     {
       "name": "album year out of range: year tag for file.year, none in the key",
       "attrs": {"path": "/Music/Old (1750)/Song.flac", "audio.year": 1999},
-      "derived": {"file.kind": "music", "file.album": "Old", "file.year": 1999, "file.title": "Song", "audio.albumkey": "\u001fold\u001f", "sort.title": "song", "sort.album": "old", "find": ["old", "song"], "derived": 1}
+      "derived": {"file.kind": "music", "file.artist": "Music", "file.album": "Old", "file.year": 1999, "file.title": "Song", "audio.albumkey": "music\u001fold\u001f", "sort.title": "song", "sort.artist": "music", "sort.album": "old", "find": ["music", "old", "song"], "derived": 1}
     },
     {
       "name": "film folder year out of range: no file.year",
       "attrs": {"path": "/Movies/Old (1750)/Old.mkv"},
       "derived": {"file.kind": "movie", "file.title": "Old", "sort.title": "old", "find": ["old"], "derived": 1}
+    },
+    {
+      "name": "C1: backslash path, ASCII",
+      "attrs": {"path": "Muusika\\Artist\\Album\\01 - x.mp3"},
+      "derived": {"file.kind": "music", "file.artist": "Artist", "file.album": "Album", "file.title": "x", "file.track": 1, "audio.albumkey": "artist\u001falbum\u001f", "sort.title": "x", "sort.artist": "artist", "sort.album": "album", "find": ["01", "album", "artist"], "derived": 1}
+    },
+    {
+      "name": "C1: backslash path, non-ASCII folder; one folder and no artist tags: Various Artists",
+      "attrs": {"path": "ÕÕ\\ab.mp3"},
+      "derived": {"file.kind": "music", "file.artist": "Various Artists", "file.album": "ÕÕ", "file.title": "ab", "audio.albumkey": "various artists\u001foo\u001f", "sort.title": "ab", "sort.artist": "various artists", "sort.album": "õõ", "find": ["ab", "artists", "oo", "various", "õõ"], "derived": 1}
+    },
+    {
+      "name": "I1: compilation folder, first track: the folder names the album's artist",
+      "attrs": {"path": "/Music/Various/Hits/01.mp3", "audio.artist": "Abba"},
+      "derived": {"file.kind": "music", "file.artist": "Various", "file.album": "Hits", "file.title": "01", "audio.albumkey": "various\u001fhits\u001f", "sort.title": "01", "sort.artist": "various", "sort.album": "hits", "find": ["01", "abba", "hits", "various"], "derived": 1}
+    },
+    {
+      "name": "I1: compilation folder, second track by another artist: the same album key",
+      "attrs": {"path": "/Music/Various/Hits/02.mp3", "audio.artist": "Queen"},
+      "derived": {"file.kind": "music", "file.artist": "Various", "file.album": "Hits", "file.title": "02", "audio.albumkey": "various\u001fhits\u001f", "sort.title": "02", "sort.artist": "various", "sort.album": "hits", "find": ["02", "hits", "queen", "various"], "derived": 1}
+    },
+    {
+      "name": "I1: no artist folder: the first artist of A; B",
+      "attrs": {"path": "/Singles/Song.mp3", "audio.artist": "A; B"},
+      "derived": {"file.kind": "music", "file.artist": "A", "file.album": "Singles", "file.title": "Song", "audio.albumkey": "a\u001fsingles\u001f", "sort.title": "song", "sort.artist": "a", "sort.album": "singles", "find": ["singles", "song"], "derived": 1}
+    },
+    {
+      "name": "I1: no artist folder: the first artist of A / B",
+      "attrs": {"path": "/Singles/Tune.mp3", "audio.artist": "Dido / Eminem"},
+      "derived": {"file.kind": "music", "file.artist": "Dido", "file.album": "Singles", "file.title": "Tune", "audio.albumkey": "dido\u001fsingles\u001f", "sort.title": "tune", "sort.artist": "dido", "sort.album": "singles", "find": ["dido", "eminem", "singles", "tune"], "derived": 1}
+    },
+    {
+      "name": "I1: untagged, artist and album folders at the root; 01 alone is a title, not a track",
+      "attrs": {"path": "/Queen/A Night (1975)/01.mp3"},
+      "derived": {"file.kind": "music", "file.artist": "Queen", "file.album": "A Night", "file.year": 1975, "file.title": "01", "audio.albumkey": "queen\u001fnight\u001f1975", "sort.title": "01", "sort.artist": "queen", "sort.album": "night", "find": ["01", "night", "queen"], "derived": 1}
+    },
+    {
+      "name": "I1: a CD folder gives the disc and is not the album's folder",
+      "attrs": {"path": "/Music/Queen/A Night/CD 1/01.mp3"},
+      "derived": {"file.kind": "music", "file.artist": "Queen", "file.album": "A Night", "file.title": "01", "file.disc": 1, "audio.albumkey": "queen\u001fnight\u001f", "sort.title": "01", "sort.artist": "queen", "sort.album": "night", "find": ["01", "night", "queen"], "derived": 1}
+    },
+    {
+      "name": "I1: the file name's disc wins over the CD folder's",
+      "attrs": {"path": "/Pink Floyd/The Wall/CD 2/1-04 Hey You.mp3"},
+      "derived": {"file.kind": "music", "file.artist": "Pink Floyd", "file.album": "The Wall", "file.title": "Hey You", "file.track": 4, "file.disc": 1, "audio.albumkey": "pink floyd\u001fwall\u001f", "sort.title": "hey you", "sort.artist": "pink floyd", "sort.album": "wall", "find": ["04", "floyd", "hey", "pink", "the", "wall", "you"], "derived": 1}
+    },
+    {
+      "name": "I1: an album folder's [year]",
+      "attrs": {"path": "/Prince/1999 [1982]/01 1999.mp3"},
+      "derived": {"file.kind": "music", "file.artist": "Prince", "file.album": "1999", "file.year": 1982, "file.title": "1999", "file.track": 1, "audio.albumkey": "prince\u001f1999\u001f1982", "sort.title": "1999", "sort.artist": "prince", "sort.album": "1999", "find": ["01", "1999", "prince"], "derived": 1}
+    },
+    {
+      "name": "I1: vork-music's audio extensions: dsf",
+      "attrs": {"path": "/Asia/Aqua/01 - Aqua.dsf"},
+      "derived": {"file.kind": "music", "file.artist": "Asia", "file.album": "Aqua", "file.title": "Aqua", "file.track": 1, "audio.albumkey": "asia\u001faqua\u001f", "sort.title": "aqua", "sort.artist": "asia", "sort.album": "aqua", "find": ["01", "aqua", "asia"], "derived": 1}
+    },
+    {
+      "name": "M5: an untagged track in the tagged track's Aqua (1992) folder: the same album key",
+      "attrs": {"path": "/Music/Asia/Aqua (1992)/04 - Heat of the Moment.flac"},
+      "derived": {"file.kind": "music", "file.artist": "Asia", "file.album": "Aqua", "file.year": 1992, "file.title": "Heat of the Moment", "file.track": 4, "audio.albumkey": "asia\u001faqua\u001f1992", "sort.title": "heat of the moment", "sort.artist": "asia", "sort.album": "aqua", "find": ["04", "aqua", "asia", "heat", "moment", "of", "the"], "derived": 1}
+    },
+    {
+      "name": "M5: a tagged album that isn't the folder's: no year from the folder",
+      "attrs": {"path": "/Music/Asia/Aqua (1992)/05 - x.flac", "audio.album": "Alpha", "audio.albumartist": "Asia"},
+      "derived": {"file.kind": "music", "file.artist": "Asia", "file.album": "Alpha", "file.title": "x", "file.track": 5, "audio.albumkey": "asia\u001falpha\u001f", "sort.title": "x", "sort.artist": "asia", "sort.album": "alpha", "find": ["05", "alpha", "asia"], "derived": 1}
+    },
+    {
+      "name": "I3: a blank media.title gives way to file.title",
+      "attrs": {"path": "/Movies/Heat.mkv", "media.title": "  "},
+      "derived": {"file.kind": "movie", "file.title": "Heat", "sort.title": "heat", "find": ["heat"], "derived": 1}
+    },
+    {
+      "name": "I3: an empty audio.albumartist gives way to audio.artist",
+      "attrs": {"path": "/Singles/Song.mp3", "audio.albumartist": "", "audio.artist": "Abba"},
+      "derived": {"file.kind": "music", "file.artist": "Abba", "file.album": "Singles", "file.title": "Song", "audio.albumkey": "abba\u001fsingles\u001f", "sort.title": "song", "sort.artist": "abba", "sort.album": "singles", "find": ["abba", "singles", "song"], "derived": 1}
+    },
+    {
+      "name": "M1: dotted capital I folds to i, the word keeps its mark",
+      "attrs": {"name": "\u0130zmir"},
+      "derived": {"sort.name": "i\u0307zmir", "find": ["izmir", "i\u0307zmir"], "derived": 1}
+    },
+    {
+      "name": "M1: letters with marks below and double acute, caron, breve",
+      "attrs": {"title": "\u0123\u0137 \u013c\u0146 \u0151\u0159 \u011f\u011f"},
+      "derived": {"sort.title": "\u0123\u0137 \u013c\u0146 \u0151\u0159 \u011f\u011f", "find": ["gg", "gk", "ln", "or", "\u011f\u011f", "\u0123\u0137", "\u013c\u0146", "\u0151\u0159"], "derived": 1}
+    },
+    {
+      "name": "M1: letters that don't decompose",
+      "attrs": {"title": "\u00df\u00df \u00f8\u00f8 \u00e6\u00e6 \u0153\u0153 \u0111\u0111 \u0131\u0131 \u0142\u0142"},
+      "derived": {"sort.title": "\u00df\u00df \u00f8\u00f8 \u00e6\u00e6 \u0153\u0153 \u0111\u0111 \u0131\u0131 \u0142\u0142", "find": ["aeae", "dd", "ii", "ll", "oeoe", "oo", "ssss", "\u00df\u00df", "\u00e6\u00e6", "\u00f8\u00f8", "\u0111\u0111", "\u0131\u0131", "\u0142\u0142", "\u0153\u0153"], "derived": 1}
+    },
+    {
+      "name": "M2: sort.name drops no article",
+      "attrs": {"name": "An Nguyen"},
+      "derived": {"sort.name": "an nguyen", "find": ["an", "nguyen"], "derived": 1}
+    },
+    {
+      "name": "M3: find keeps the first 64 distinct words in source order, then sorts them",
+      "attrs": {"title": "zz01 zz02 zz03 zz04 zz05 zz06 zz07 zz08 zz09 zz10 zz11 zz12 zz13 zz14 zz15 zz16 zz17 zz18 zz19 zz20 zz21 zz22 zz23 zz24 zz25 zz26 zz27 zz28 zz29 zz30 zz31 zz32 zz33 zz34 zz35 zz36 zz37 zz38 zz39 zz40 zz41 zz42 zz43 zz44 zz45 zz46 zz47 zz48 zz49 zz50 zz51 zz52 zz53 zz54 zz55 zz56 zz57 zz58 zz59 zz60 zz61 zz62 zz63 zz64 zz01 aa65 aa66 aa67 aa68 aa69 aa70"},
+      "derived": {"sort.title": "zz01 zz02 zz03 zz04 zz05 zz06 zz07 zz08 zz09 zz10 zz11 zz12 zz13 zz14 zz15 zz16 zz17 zz18 zz19 zz20 zz21 zz22 zz23 zz24 zz25 zz26 zz27 zz28 zz29 zz30 zz31 zz32 zz33 zz34 zz35 zz36 zz37 zz38 zz39 zz40 zz41 zz42 zz43 zz44 zz45 zz46 zz47 zz48 zz49 zz50 zz51 zz52 zz53 zz54 zz55 zz56 zz57 zz58 zz59 zz60 zz61 zz62 zz63 zz64 zz01 aa65 aa66 aa67 aa68 aa69 aa70", "find": ["zz01", "zz02", "zz03", "zz04", "zz05", "zz06", "zz07", "zz08", "zz09", "zz10", "zz11", "zz12", "zz13", "zz14", "zz15", "zz16", "zz17", "zz18", "zz19", "zz20", "zz21", "zz22", "zz23", "zz24", "zz25", "zz26", "zz27", "zz28", "zz29", "zz30", "zz31", "zz32", "zz33", "zz34", "zz35", "zz36", "zz37", "zz38", "zz39", "zz40", "zz41", "zz42", "zz43", "zz44", "zz45", "zz46", "zz47", "zz48", "zz49", "zz50", "zz51", "zz52", "zz53", "zz54", "zz55", "zz56", "zz57", "zz58", "zz59", "zz60", "zz61", "zz62", "zz63", "zz64"], "derived": 1}
+    },
+    {
+      "name": "M4: 30 February is not a date: when from mtime",
+      "attrs": {"taken": "2023-02-30T10:00:00", "mtime": 1700000000},
+      "derived": {"when": "2023-11-14T22:13:20", "derived": 1}
+    },
+    {
+      "name": "M4: 29 February 2023 is not a date, nothing else gives one",
+      "attrs": {"taken": "2023-02-29T00:00:00"},
+      "derived": {}
+    },
+    {
+      "name": "M4: 29 February of a leap year",
+      "attrs": {"taken": "2024-02-29T23:59:59"},
+      "derived": {"when": "2024-02-29T23:59:59", "derived": 1}
+    },
+    {
+      "name": "M4: 1850 is in range (string)",
+      "attrs": {"taken": "1850-06-01 12:00"},
+      "derived": {"when": "1850-06-01T12:00:00", "derived": 1}
+    },
+    {
+      "name": "M4: 1850 is in range (negative seconds)",
+      "attrs": {"mtime": -3786825600},
+      "derived": {"when": "1850-01-01T00:00:00", "derived": 1}
+    },
+    {
+      "name": "M6: episode at the library root: series and title from the stem",
+      "attrs": {"path": "/Show - S01E01 - Pilot.mkv"},
+      "derived": {"file.kind": "episode", "file.series": "Show", "file.season": 1, "file.episode": 1, "file.title": "Pilot", "sort.title": "pilot", "find": ["pilot", "s01e01", "show"], "derived": 1}
+    },
+    {
+      "name": "M7: Float taken",
+      "attrs": {"taken": 1700000000.5},
+      "derived": {"when": "2023-11-14T22:13:20", "derived": 1}
+    },
+    {
+      "name": "M7: numeric-string taken",
+      "attrs": {"taken": "1700000000"},
+      "derived": {"when": "2023-11-14T22:13:20", "derived": 1}
+    },
+    {
+      "name": "M7: personal by immich.id, a UUID name gives no title",
+      "attrs": {"path": "/upload/0f8fad5b-d9cb-469f-a165-70867728950e.mp4", "immich.id": "x1"},
+      "derived": {"file.kind": "personal", "find": ["0f8fad5b", "469f", "70867728950e", "a165", "d9cb"], "derived": 1}
+    },
+    {
+      "name": "M7: personal by geo",
+      "attrs": {"path": "/Clips/Beach Day.mp4", "geo": [59.437, 24.7536]},
+      "derived": {"file.kind": "personal", "file.title": "Beach Day", "sort.title": "beach day", "find": ["beach", "day"], "cell.4": "4/9/4", "cell.8": "8/145/75", "cell.12": "12/2329/1202", "cell.16": "16/37274/19234", "derived": 1}
+    },
+    {
+      "name": "M7: personal by a year folder",
+      "attrs": {"path": "/1999/Party.avi"},
+      "derived": {"file.kind": "personal", "file.title": "Party", "sort.title": "party", "find": ["party"], "derived": 1}
+    },
+    {
+      "name": "M7, M9: out-of-range year in an episode's series folder: stripped, no year",
+      "attrs": {"path": "/Series/Old Show (1750)/Season 1/Old Show - S01E01 - Start.mkv"},
+      "derived": {"file.kind": "episode", "file.series": "Old Show", "file.season": 1, "file.episode": 1, "file.title": "Start", "sort.title": "start", "find": ["old", "s01e01", "show", "start"], "derived": 1}
+    },
+    {
+      "name": "M7: out-of-range when for a personal video: no when, no year",
+      "attrs": {"path": "/Family/Old Reel.mp4", "camera": "Bolex", "taken": "1750-01-01T00:00:00"},
+      "derived": {"file.kind": "personal", "file.title": "Old Reel", "sort.title": "old reel", "find": ["old", "reel"], "derived": 1}
     },
     {
       "name": "nothing to derive",
