@@ -709,6 +709,8 @@ fn size(s: &str) -> u64 {
 
 #[path = "vorkd/settings.rs"]
 mod settings;
+#[path = "vorkd/views.rs"]
+mod views;
 #[path = "vorkd/crashlog.rs"]
 mod crashlog;
 
@@ -1213,6 +1215,8 @@ struct Daemon {
     /// library not yet here.
     changes: Mutex<HashMap<String, u64>>,
     changed: Notify,
+    /// Open live views and group views (ADR-0041).
+    views: Arc<views::Views>,
     /// Open write sessions (the local API's WriteBegin … WriteCommit).
     sessions: Mutex<HashMap<u64, WriteSession>>,
     /// Commits of write sessions, by session, for an hour: a commit asked
@@ -2422,6 +2426,7 @@ async fn serve(store: Arc<SlabStore>, identity: node::IdentitySecret, endpoint: 
         device: args.device.clone(),
         changes: Mutex::new(HashMap::new()),
         changed: Notify::new(),
+        views: Arc::new(views::Views::new()),
         sessions: Mutex::new(HashMap::new()),
         commits: Mutex::new(HashMap::new()),
         next_session: std::sync::atomic::AtomicU64::new(1),
@@ -2560,6 +2565,15 @@ async fn serve(store: Arc<SlabStore>, identity: node::IdentitySecret, endpoint: 
 
     worker("default libraries", join_defaults(daemon.clone(), args.default_libraries.clone()));
     worker("holders", holders_keeper(daemon.clone()));
+    worker("views sweep", {
+        let d = daemon.clone();
+        async move {
+            loop {
+                tokio::time::sleep(views::SWEEP_EVERY).await;
+                d.views.sweep(views::IDLE_LIMIT);
+            }
+        }
+    });
 
     // Public libraries heard announced (ADR-0029): the latest of each, the
     // oldest dropped beyond HEARD_LIBS_MAX.
@@ -3076,6 +3090,18 @@ fn authorize(d: &Daemon, s: &AppScope, req: &Request) -> Result<(), String> {
         | Request::Changes { ns, .. }
         | Request::LiveQuery { ns, .. } => read(ns),
         Request::ReadRange { ns: Some(ns), .. } => read(ns),
+        // Views (ADR-0041): read rights on every library they cover, checked
+        // again on each call that names an open view by its id.
+        Request::ViewOpen { libraries, .. } | Request::GroupOpen { libraries, .. } => libraries.iter().try_for_each(|ns| read(ns)),
+        Request::ViewRead { view, .. }
+        | Request::ViewWait { view, .. }
+        | Request::ViewClose { view }
+        | Request::GroupRead { view, .. }
+        | Request::GroupWait { view, .. }
+        | Request::GroupClose { view } => match d.views.libraries(*view) {
+            Some(libs) => libs.iter().try_for_each(|ns| read(ns)),
+            None => Err("no such view".into()),
+        },
         Request::WriteAt { session, .. }
         | Request::WriteRead { session, .. }
         | Request::WriteTruncate { session, .. }
@@ -3223,6 +3249,8 @@ async fn remote_call(d: &Daemon, requester: Option<[u8; 16]>, body: &[u8]) -> Re
         }
         Request::Watch { ns, since, timeout_ms } => Request::Watch { ns, since, timeout_ms: timeout_ms.min(REMOTE_MAX_WATCH_MS) },
         Request::LiveQuery { ns, terms, since, timeout_ms } => Request::LiveQuery { ns, terms, since, timeout_ms: timeout_ms.min(REMOTE_MAX_WATCH_MS) },
+        Request::ViewWait { view, version, window, timeout_ms } => Request::ViewWait { view, version, window, timeout_ms: timeout_ms.min(REMOTE_MAX_WATCH_MS) },
+        Request::GroupWait { view, version, window, timeout_ms } => Request::GroupWait { view, version, window, timeout_ms: timeout_ms.min(REMOTE_MAX_WATCH_MS) },
         r => r,
     };
     let names_only = matches!(req, Request::Namespaces);
@@ -3238,7 +3266,10 @@ async fn remote_request(d: &Daemon, peer: &PeerId, req: &Request) -> Result<Resp
     // A watch is a long poll: the answer may come only when it ends, later
     // than the link's default response timeout.
     let watch = match req {
-        Request::Watch { timeout_ms, .. } | Request::LiveQuery { timeout_ms, .. } => {
+        Request::Watch { timeout_ms, .. }
+        | Request::LiveQuery { timeout_ms, .. }
+        | Request::ViewWait { timeout_ms, .. }
+        | Request::GroupWait { timeout_ms, .. } => {
             Some(Duration::from_millis((*timeout_ms).min(REMOTE_MAX_WATCH_MS)) + Duration::from_secs(15))
         }
         _ => None,
@@ -3266,19 +3297,33 @@ async fn remote_request(d: &Daemon, peer: &PeerId, req: &Request) -> Result<Resp
     unreachable!()
 }
 
+/// Runs view work (store reads, a view's lock) on a blocking thread.
+async fn views_blocking(
+    d: &Daemon,
+    work: impl FnOnce(&views::Views, &SlabStore) -> Result<Response, String> + Send + 'static,
+) -> Result<Response, String> {
+    let (v, st) = (d.views.clone(), d.store.clone());
+    tokio::task::spawn_blocking(move || work(&v, &st)).await.map_err(|e| format!("view work failed: {e}"))?
+}
+
 async fn handle(d: &Daemon, req: Request) -> Result<Response, String> {
     match req {
         Request::Hello { .. } => Ok(Response::Done), // the owner needs no token
 
-        // Live views (ADR-0041): served by a later change.
-        Request::ViewOpen { .. }
-        | Request::ViewRead { .. }
-        | Request::ViewWait { .. }
-        | Request::ViewClose { .. }
-        | Request::GroupOpen { .. }
-        | Request::GroupRead { .. }
-        | Request::GroupWait { .. }
-        | Request::GroupClose { .. } => Err("not supported yet".into()),
+        // Live views (ADR-0041). An app's rights were checked by `authorize`;
+        // store work runs off the runtime, under the view's own lock.
+        Request::ViewOpen { .. } | Request::GroupOpen { .. } => views_blocking(d, move |v, st| v.open(st, req, &|_| true)).await,
+        Request::ViewRead { view, window } => views_blocking(d, move |v, st| v.read(st, view, window, false, &|_| true)).await,
+        Request::GroupRead { view, window } => views_blocking(d, move |v, st| v.read(st, view, window, true, &|_| true)).await,
+        Request::ViewWait { view, version, window, timeout_ms } => {
+            d.views.wait(&d.store, &d.changed, view, version, window, false, Duration::from_millis(timeout_ms.min(600_000)), &|_| true).await
+        }
+        Request::GroupWait { view, version, window, timeout_ms } => {
+            d.views.wait(&d.store, &d.changed, view, version, window, true, Duration::from_millis(timeout_ms.min(600_000)), &|_| true).await
+        }
+        Request::ViewClose { view } | Request::GroupClose { view } => {
+            views_blocking(d, move |v, _| v.close(view, &|_| true).map(|_| Response::Done)).await
+        }
 
         Request::AppAdd { name, namespaces, write, device, keys } => {
             if name.is_empty() || namespaces.is_empty() {
