@@ -313,6 +313,18 @@ const BULK_DURABLE: usize = 256;
 /// for memory. The index stays on disk; this only bounds what's kept in RAM.
 pub const DEFAULT_DB_CACHE: usize = 64 << 20;
 
+/// Every write transaction of the index. Each keeps redb's quick-repair
+/// state (its free-page list, by a two-phase commit), so after a crash or a
+/// power cut the index opens at once instead of being checked page by page:
+/// 64 s for a 21 GB index on cafa, 7 minutes for its real 17 GB one, 0.3 s
+/// with this. A commit that skipped it would bring the full check back, so
+/// none goes around this. Costs a single small write about 5 ms more (PC).
+fn begin_write(db: &Database) -> Result<redb::WriteTransaction, redb::TransactionError> {
+    let mut w = db.begin_write()?;
+    w.set_quick_repair(true);
+    Ok(w)
+}
+
 impl SlabStore {
     pub fn open(root: impl AsRef<Path>) -> Result<Self, StoreError> {
         Self::open_with_cache(root, DEFAULT_DB_CACHE)
@@ -346,7 +358,7 @@ impl SlabStore {
     }
 
     fn with_db(root: PathBuf, db: Database) -> Result<Self, StoreError> {
-        let w = db.begin_write()?;
+        let w = begin_write(&db)?;
         w.open_table(INDEX)?;
         w.open_table(FREE)?;
         w.open_table(NEXT)?;
@@ -409,7 +421,7 @@ impl SlabStore {
 
     /// A write transaction: durable, unless a batch is under way (see `bulk`).
     pub(crate) fn write(&self) -> Result<redb::WriteTransaction, redb::TransactionError> {
-        let mut w = self.db.begin_write()?;
+        let mut w = begin_write(&self.db)?;
         // Pages freed by non-durable commits are reused only after a durable
         // one: every BULK_DURABLE-th write is durable, or a batch of 95,000
         // forgets grew the index from 1 to 8 GB.
@@ -426,7 +438,7 @@ impl SlabStore {
         self.bulk.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let out = f();
         if self.bulk.fetch_sub(1, std::sync::atomic::Ordering::Relaxed) == 1 {
-            let w = self.db.begin_write()?;
+            let w = begin_write(&self.db)?;
             w.commit()?;
         }
         Ok(out)
