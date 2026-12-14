@@ -125,7 +125,7 @@ pub(crate) fn sort_key(v: &Value) -> Option<Vec<u8>> {
     })
 }
 
-fn index_values(v: &Value) -> Vec<Vec<u8>> {
+pub(crate) fn index_values(v: &Value) -> Vec<Vec<u8>> {
     match v {
         Value::List(items) => items.iter().filter_map(sort_key).collect(),
         other => sort_key(other).into_iter().collect(),

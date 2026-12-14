@@ -16,11 +16,11 @@
 //! after it once inverted (desc). Components are self-delimiting, so several
 //! order keys just concatenate.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use vork_core::record::{Record, RecordId, Value};
 
-use crate::db::{after, attr_prefix, ns_prefix, sort_key, ATTRS, RECORDS};
+use crate::db::{after, attr_prefix, index_values, ns_prefix, sort_key, ATTRS, RECORDS};
 use crate::{SlabStore, StoreError, Term};
 
 /// The AND of its groups; a group is the OR of its terms, all on one key.
@@ -83,6 +83,29 @@ impl Order {
             out.push(OrderKey { keys, desc });
         }
         Ok(Order(out))
+    }
+
+    /// A record's composed sort key, as [`SlabStore::build_view`] makes it
+    /// from the attribute index.
+    pub fn key_of(&self, r: &Record) -> Vec<u8> {
+        let mut out = Vec::new();
+        for ok in &self.0 {
+            let value = ok.keys.iter().find_map(|k| record_value(r, k));
+            push_component(&mut out, value.flatten().as_deref(), ok.desc);
+        }
+        out
+    }
+}
+
+/// What the index makes of `r`'s `key`: `None` if it holds no entry (the
+/// next fallback key counts), else the value that orders the record (one
+/// entry: it; several, a list: its first element, which may be unorderable).
+fn record_value(r: &Record, key: &str) -> Option<Option<Vec<u8>>> {
+    let mut vals = index_values(r.attrs.get(key)?);
+    match vals.len() {
+        0 => None,
+        1 => Some(vals.pop()),
+        _ => Some(first_value(r, key)),
     }
 }
 
@@ -319,5 +342,139 @@ impl SlabStore {
             out.entry(id).and_modify(|(_, n)| *n += 1).or_insert((v, 1));
         }
         Ok(out)
+    }
+}
+
+/// One step of a view's change: positions count in the list as it stands
+/// after every earlier op, so applying them in order gives the new list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Op {
+    Insert(usize, String, RecordId),
+    Remove(usize),
+    /// The row at this position changed but kept its place.
+    Update(usize, String, RecordId),
+}
+
+/// What a client at some version must do: apply these ops, or start over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Since<T> {
+    Ops(Vec<T>),
+    Reset,
+}
+
+/// How many ops a live view keeps for clients catching up.
+pub const OPS_KEPT: usize = 256;
+
+/// A view kept current from the change log (ADR-0041, Decision 3), with
+/// the latest ops for clients that are a few versions behind.
+#[derive(Debug, Clone)]
+pub struct Live {
+    pub set: ViewSet,
+    /// 1 when built; one more per catch-up that changed the list.
+    pub version: u64,
+    ops: VecDeque<(u64, Op)>,
+    /// The oldest version the ring still holds every later op for.
+    complete_from: u64,
+    /// Each entry's sort key, to find it by binary search.
+    keys: HashMap<(String, RecordId), Vec<u8>>,
+}
+
+impl Live {
+    pub fn new(set: ViewSet) -> Live {
+        let keys = set.entries.iter().map(|e| ((e.ns.clone(), e.id), e.key.clone())).collect();
+        Live { set, version: 1, ops: VecDeque::new(), complete_from: 1, keys }
+    }
+
+    /// Ops after `version`, or `Reset` when the ring no longer holds them all
+    /// (or `version` is not one this view had).
+    pub fn since(&self, version: u64) -> Since<Op> {
+        if version < self.complete_from || version > self.version {
+            return Since::Reset;
+        }
+        Since::Ops(self.ops.iter().filter(|(v, _)| *v > version).map(|(_, op)| op.clone()).collect())
+    }
+
+    /// Brings the view up to its libraries' change logs; whether the list
+    /// changed. A log that can't tell what changed rebuilds the view, and
+    /// every older client must start over.
+    pub fn catch_up(&mut self, store: &SlabStore) -> Result<bool, StoreError> {
+        let mut changed: Vec<(String, u64, Vec<RecordId>)> = Vec::new();
+        for ns in &self.set.libs {
+            let was = self.set.counts.get(ns).copied().unwrap_or(0);
+            let (count, ids) = store.changes_since(ns, was)?;
+            if count == was {
+                continue;
+            }
+            match ids {
+                Some(ids) => changed.push((ns.clone(), count, ids)),
+                None => return self.rebuild(store).map(|_| true),
+            }
+        }
+        let mut ops = Vec::new();
+        let mut done = Ok(());
+        'libs: for (ns, count, ids) in changed {
+            for id in ids {
+                if let Err(e) = self.apply_change(store, &ns, id, &mut ops) {
+                    // What moved so far is still told; the count stays, so
+                    // the next catch-up places these IDs again.
+                    done = Err(e);
+                    break 'libs;
+                }
+            }
+            self.set.counts.insert(ns, count);
+        }
+        let moved = !ops.is_empty();
+        if moved {
+            self.version += 1;
+            self.ops.extend(ops.into_iter().map(|op| (self.version, op)));
+            while self.ops.len() > OPS_KEPT {
+                if let Some((v, _)) = self.ops.pop_front() {
+                    self.complete_from = self.complete_from.max(v);
+                }
+            }
+        }
+        done.map(|_| moved)
+    }
+
+    fn rebuild(&mut self, store: &SlabStore) -> Result<(), StoreError> {
+        let set = store.build_view(&self.set.libs, self.set.filter.clone(), self.set.order.clone())?;
+        let version = self.version + 1;
+        *self = Live::new(set);
+        self.version = version;
+        self.complete_from = version;
+        Ok(())
+    }
+
+    /// Places one changed record anew, pushing the ops that tell it.
+    fn apply_change(&mut self, store: &SlabStore, ns: &str, id: RecordId, ops: &mut Vec<Op>) -> Result<(), StoreError> {
+        let new_key = store.get_record(ns, &id)?.filter(|r| self.set.filter.matches(r)).map(|r| self.set.order.key_of(&r));
+        let slot = (ns.to_string(), id);
+        let old = match self.keys.remove(&slot) {
+            Some(k) => {
+                let pos = self.set.insertion_point(&k, ns, &id);
+                debug_assert!(self.set.entries.get(pos).is_some_and(|e| e.ns == ns && e.id == id));
+                self.set.entries.remove(pos);
+                Some(pos)
+            }
+            None => None,
+        };
+        let Some(key) = new_key else {
+            if let Some(pos) = old {
+                ops.push(Op::Remove(pos));
+            }
+            return Ok(());
+        };
+        let pos = self.set.insertion_point(&key, ns, &id);
+        self.set.entries.insert(pos, Entry { key: key.clone(), ns: ns.to_string(), id });
+        self.keys.insert(slot, key);
+        match old {
+            Some(p) if p == pos => ops.push(Op::Update(pos, ns.to_string(), id)),
+            Some(p) => {
+                ops.push(Op::Remove(p));
+                ops.push(Op::Insert(pos, ns.to_string(), id));
+            }
+            None => ops.push(Op::Insert(pos, ns.to_string(), id)),
+        }
+        Ok(())
     }
 }

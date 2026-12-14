@@ -196,3 +196,241 @@ fn project_keeps_only_asked_keys() {
     assert!(p.blocks.is_empty());
     assert!(st.project("p", &[9; 16], &keys, true).unwrap().is_none());
 }
+
+// --- Live views: catching up from the change log (ADR-0041, Decision 3) ---
+
+use vork_core::record::RecordId;
+use vork_store::{Live, Op, Since, OPS_KEPT};
+
+/// Changes as vorkd makes them: logged (ADR-0040).
+fn put(st: &SlabStore, r: Record) {
+    st.apply_records("p", &[(r.id, Some(r))]).unwrap();
+}
+
+fn del(st: &SlabStore, id: [u8; 16]) {
+    st.apply_records("p", &[(id, None)]).unwrap();
+}
+
+fn live(st: &SlabStore, filter: &[&str], order: &[&str]) -> Live {
+    Live::new(st.build_view(&strs(&["p"]), Filter::parse(&strs(filter)).unwrap(), Order::parse(&strs(order)).unwrap()).unwrap())
+}
+
+fn rows(l: &Live) -> Vec<(String, RecordId)> {
+    l.set.entries.iter().map(|e| (e.ns.clone(), e.id)).collect()
+}
+
+fn ops(l: &Live, v: u64) -> Vec<Op> {
+    match l.since(v) {
+        Since::Ops(o) => o,
+        Since::Reset => panic!("Reset for version {v}"),
+    }
+}
+
+/// What a client does with the ops: applied in order to its old list.
+fn apply(ops: &[Op], list: &mut Vec<(String, RecordId)>) {
+    for op in ops {
+        match op {
+            Op::Insert(p, ns, id) => list.insert(*p, (ns.clone(), *id)),
+            Op::Remove(p) => {
+                list.remove(*p);
+            }
+            Op::Update(p, ns, id) => assert_eq!(list[*p], (ns.clone(), *id), "update names the row it replaces"),
+        }
+    }
+}
+
+fn three_taken(st: &SlabStore) {
+    for (id, t) in [(1, 10), (2, 20), (3, 30)] {
+        put(st, rec(id, &[("taken", Value::Int(t)), ("type", s("photo"))]));
+    }
+}
+
+#[test]
+fn order_key_of_a_record_equals_the_built_key() {
+    let (_d, st) = store();
+    let recs = [
+        rec(1, &[("a", s("x")), ("b", Value::Int(2))]),
+        rec(2, &[("a", Value::List(vec![s("z"), s("a")])), ("b", Value::Int(0))]),
+        rec(3, &[("a", Value::List(vec![s("q")]))]),
+        rec(4, &[("c", Value::Float(1.5))]),
+        rec(5, &[]),
+    ];
+    for r in &recs {
+        st.put_record("p", r).unwrap();
+    }
+    let order = Order::parse(&strs(&["a|c", "b desc"])).unwrap();
+    let v = st.build_view(&strs(&["p"]), Filter::default(), order.clone()).unwrap();
+    for r in &recs {
+        let e = v.entries.iter().find(|e| e.id == r.id).unwrap();
+        assert_eq!(order.key_of(r), e.key, "record {}", r.id[0]);
+    }
+}
+
+#[test]
+fn insert_and_remove_produce_ops() {
+    let (_d, st) = store();
+    three_taken(&st);
+    let mut l = live(&st, &[], &["taken desc"]);
+    let v0 = l.version;
+    let mut client = rows(&l);
+    assert_eq!(ids_of(&l), vec![3, 2, 1]);
+    put(&st, rec(4, &[("taken", Value::Int(40))]));
+    assert!(l.catch_up(&st).unwrap());
+    assert_eq!(ops(&l, v0), vec![Op::Insert(0, "p".into(), [4; 16])]);
+    assert_eq!(l.set.entries.len(), 4);
+    del(&st, [2; 16]);
+    assert!(l.catch_up(&st).unwrap());
+    assert_eq!(ops(&l, v0), vec![Op::Insert(0, "p".into(), [4; 16]), Op::Remove(2)]);
+    apply(&ops(&l, v0), &mut client);
+    assert_eq!(client, rows(&l));
+    assert!(!l.catch_up(&st).unwrap(), "nothing new");
+}
+
+fn ids_of(l: &Live) -> Vec<u8> {
+    l.set.entries.iter().map(|e| e.id[0]).collect()
+}
+
+#[test]
+fn update_in_place_and_move() {
+    let (_d, st) = store();
+    three_taken(&st);
+    let mut l = live(&st, &[], &["taken desc"]);
+    let v0 = l.version;
+    put(&st, rec(2, &[("taken", Value::Int(20)), ("title", s("x"))]));
+    l.catch_up(&st).unwrap();
+    assert_eq!(ops(&l, v0), vec![Op::Update(1, "p".into(), [2; 16])]);
+    let v1 = l.version;
+    put(&st, rec(3, &[("taken", Value::Int(1))]));
+    l.catch_up(&st).unwrap();
+    assert_eq!(ops(&l, v1), vec![Op::Remove(0), Op::Insert(2, "p".into(), [3; 16])]);
+    assert_eq!(ids_of(&l), vec![2, 1, 3]);
+}
+
+#[test]
+fn leaves_filter_is_removed() {
+    let (_d, st) = store();
+    three_taken(&st);
+    let mut l = live(&st, &["type=photo"], &["taken desc"]);
+    let v0 = l.version;
+    put(&st, rec(2, &[("taken", Value::Int(20)), ("type", s("video"))]));
+    l.catch_up(&st).unwrap();
+    assert_eq!(ops(&l, v0), vec![Op::Remove(1)]);
+    assert_eq!(ids_of(&l), vec![3, 1]);
+}
+
+#[test]
+fn reset_when_log_starts_afresh() {
+    let (_d, st) = store();
+    three_taken(&st);
+    let mut l = live(&st, &[], &["taken desc"]);
+    let v0 = l.version;
+    put(&st, rec(4, &[("taken", Value::Int(5))]));
+    st.log_afresh("p").unwrap();
+    assert!(l.catch_up(&st).unwrap());
+    assert!(l.version > v0);
+    assert!(matches!(l.since(v0), Since::Reset));
+    assert_eq!(ops(&l, l.version), vec![]);
+    let fresh = st.build_view(&strs(&["p"]), Filter::default(), Order::parse(&strs(&["taken desc"])).unwrap()).unwrap();
+    assert_eq!(l.set.entries, fresh.entries);
+    assert_eq!(l.set.counts, fresh.counts);
+}
+
+#[test]
+fn two_clients_catch_up_independently() {
+    let (_d, st) = store();
+    three_taken(&st);
+    let mut l = live(&st, &[], &["taken desc"]);
+    let v1 = l.version;
+    let mut a = rows(&l);
+    put(&st, rec(4, &[("taken", Value::Int(40))]));
+    l.catch_up(&st).unwrap();
+    put(&st, rec(5, &[("taken", Value::Int(15))]));
+    l.catch_up(&st).unwrap();
+    let v3 = l.version;
+    let mut b = rows(&l);
+    assert_eq!(v3, v1 + 2);
+    del(&st, [3; 16]);
+    l.catch_up(&st).unwrap();
+    assert_eq!(ops(&l, v3), vec![Op::Remove(1)]);
+    assert_eq!(ops(&l, v1).len(), 3);
+    apply(&ops(&l, v1), &mut a);
+    apply(&ops(&l, v3), &mut b);
+    assert_eq!(a, rows(&l));
+    assert_eq!(b, rows(&l));
+    assert!(matches!(l.since(l.version + 1), Since::Reset), "a version this view never had");
+}
+
+#[test]
+fn more_than_kept_ops_is_reset() {
+    let (_d, st) = store();
+    three_taken(&st);
+    let mut l = live(&st, &[], &["taken desc"]);
+    let v0 = l.version;
+    for i in 0..300u32 {
+        let mut r = rec(0, &[("taken", Value::Int(100 + i as i64))]);
+        r.id[..4].copy_from_slice(&i.to_be_bytes());
+        r.id[4] = 0xAA;
+        put(&st, r);
+    }
+    l.catch_up(&st).unwrap();
+    const { assert!(300 > OPS_KEPT) };
+    assert!(matches!(l.since(v0), Since::Reset));
+    assert_eq!(ops(&l, l.version), vec![]);
+    assert_eq!(l.set.entries.len(), 303);
+}
+
+#[test]
+fn ring_drops_oldest_catch_ups_first() {
+    let (_d, st) = store();
+    let mut l = live(&st, &[], &["n"]);
+    let mut versions = vec![l.version];
+    for i in 0..(OPS_KEPT as u32 + 10) {
+        let mut r = rec(0, &[("n", Value::Int(i as i64))]);
+        r.id[..4].copy_from_slice(&i.to_be_bytes());
+        put(&st, r);
+        l.catch_up(&st).unwrap();
+        versions.push(l.version);
+    }
+    let n = versions.len();
+    assert!(matches!(l.since(versions[0]), Since::Reset));
+    assert!(matches!(l.since(versions[9]), Since::Reset));
+    assert_eq!(ops(&l, versions[n - 1 - OPS_KEPT]).len(), OPS_KEPT);
+}
+
+/// Ops of a mixed run of changes (several per catch-up) bring a copy of the
+/// old list to the new one.
+#[test]
+fn ops_replayed_on_the_old_list_give_the_new_list() {
+    let (_d, st) = store();
+    let key = |i: u64| (i.wrapping_mul(2654435761) % 97) as i64;
+    for i in 0..40u8 {
+        let t = if i % 5 == 0 { s("video") } else { s("photo") };
+        put(&st, rec(i, &[("n", Value::Int(key(i as u64))), ("type", t)]));
+    }
+    let mut l = live(&st, &["type=photo"], &["n desc"]);
+    let v0 = l.version;
+    let mut client = rows(&l);
+    let mut seed = 12345u64;
+    let mut next = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seed >> 33
+    };
+    for round in 0..15 {
+        for _ in 0..(1 + next() % 6) {
+            let id = (next() % 50) as u8;
+            match next() % 4 {
+                0 => {
+                    del(&st, [id; 16]);
+                }
+                1 => put(&st, rec(id, &[("n", Value::Int((next() % 30) as i64)), ("type", s("video"))])),
+                2 => put(&st, rec(id, &[("n", Value::Int((next() % 30) as i64)), ("type", s("photo")), ("x", Value::Int(round))])),
+                _ => put(&st, rec(id, &[("type", s("photo"))])),
+            }
+        }
+        l.catch_up(&st).unwrap();
+    }
+    apply(&ops(&l, v0), &mut client);
+    assert_eq!(client, rows(&l));
+    let fresh = st.build_view(&strs(&["p"]), Filter::parse(&strs(&["type=photo"])).unwrap(), Order::parse(&strs(&["n desc"])).unwrap()).unwrap();
+    assert_eq!(l.set.entries, fresh.entries);
+}

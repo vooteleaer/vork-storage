@@ -51,7 +51,7 @@ pub use db::{parse_value, Term};
 pub use holdermap::{HolderMap, Rank as SourceRank, Sighting};
 pub use namespaces::WriterHead;
 pub use placement::{surplus_holder, HolderStats, HolderView, LinkQuality, StorageNode, SLOW_DEFAULT_RATE, SLOW_RTT_MS, TRIM_MARGIN};
-pub use views::{Anchor, Entry, Filter, Order, OrderKey, ViewSet, Window};
+pub use views::{Anchor, Entry, Filter, Live, Op, Order, OrderKey, Since, ViewSet, Window, OPS_KEPT};
 pub use wants::{Hint, PeerId, Want};
 
 use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition};
