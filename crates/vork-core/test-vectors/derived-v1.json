@@ -163,6 +163,11 @@
       "derived": {"file.kind": "episode", "file.series": "Show", "file.season": 1, "file.episode": 2, "find": ["s01e02", "show"], "derived": 1}
     },
     {
+      "name": "episode whose first folder is its season folder, more folders after: series from the stem",
+      "attrs": {"path": "/Season 1/Extras/Show - S01E01.mkv"},
+      "derived": {"file.kind": "episode", "file.series": "Show", "file.season": 1, "file.episode": 1, "find": ["s01e01", "show"], "derived": 1}
+    },
+    {
       "name": "movie with fewer than two folders is named by its stem",
       "attrs": {"path": "/Movies/Heat.mkv"},
       "derived": {"file.kind": "movie", "file.title": "Heat", "sort.title": "heat", "find": ["heat"], "derived": 1}

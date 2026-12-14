@@ -226,7 +226,7 @@ Apps may add their own keys, preferably prefixed (`com.example.rating`).
 
 #### Derived keys (ADR-0041, irreversible decision 17)
 
-A library's extractor (vork-extractd) writes these into every record of a library it may write, from the record's own attributes (and, for music, the cue sheet beside it). Views group, order and search by them; apps read them and do not write them. A key that can't be derived is absent, never empty; list values are sorted without duplicates. The rules are `vork_core::derived::derive`, fixed by `crates/vork-core/test-vectors/derived-v1.json`; the version is the `derived` key.
+A library's extractor (vork-extractd) writes these into every record of a library it may write, from the record's own attributes (and, for music, the cue sheet beside it). Views group, order and search by them; apps read them. On a record with a `path` only the extractor writes them; on a record without one, others may write them first (see who owns them, below). A key that can't be derived is absent, never empty; list values are sorted without duplicates. The rules are `vork_core::derived::derive`, fixed by `crates/vork-core/test-vectors/derived-v1.json`; the version is the `derived` key.
 
 | Key | Type | Meaning |
 |---|---|---|

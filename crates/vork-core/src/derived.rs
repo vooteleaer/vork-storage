@@ -80,8 +80,8 @@
 //! - **episode** if the stem has `SxxEyy`: `file.season`, `file.episode` from it;
 //!   the series is named by the folder before the last season folder (`Season 1`,
 //!   `S01`, `Specials`) if that isn't the first folder; else, with no season folder,
-//!   by the last folder. When no folder but a season folder names it (the episode
-//!   is at the library's root, or its only folder is a season folder), the series
+//!   by the last folder. When no folder names it (the episode is at the library's
+//!   root, or its last season folder is the first folder, whatever follows), the series
 //!   is the stem's text before `SxxEyy`, trimmed of ` -._`; if that is empty, the
 //!   last folder, else the stem. `file.series`, `file.year` = `title_year` of it.
 //!   `file.title` = `title_year` of the stem after `SxxEyy`, leading ` -._` trimmed.
