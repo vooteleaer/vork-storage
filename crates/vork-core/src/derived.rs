@@ -5,6 +5,12 @@
 //! test vectors (`test-vectors/derived-v1.json`). `derive` reads only the record's
 //! own attributes and the optional sheet, and gives only keys in [`DERIVED_KEYS`].
 //! A key whose value can't be derived is absent, never an empty string or list.
+//!
+//! Years: a year is a year only in 1800-2199 (`file.year` from a name's `(year)`,
+//! from `audio.year` or from `when`; outside it the key's next fallback applies).
+//! `audio.albumkey`'s year part comes only from the album name's `(year)` (in that
+//! range), never from `audio.year`, so tracks of one album with differing year tags
+//! stay one album; it is empty otherwise.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
@@ -236,13 +242,18 @@ static PATTERNS: LazyLock<Patterns> = LazyLock::new(|| Patterns {
     uuid: Regex::new(r"(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}").unwrap(),
 });
 
+/// A year only within 1800-2199.
+fn valid_year(y: i64) -> Option<i64> {
+    (1800..=2199).contains(&y).then_some(y)
+}
+
 /// `Title (2023) WEBRip-1080p` gives (`Title`, 2023): quality suffix removed,
 /// then a trailing `(year)` split off.
 fn title_year(s: &str) -> (String, Option<i64>) {
     let p = &*PATTERNS;
     let s = p.quality.replace(s, "").trim().to_string();
     match p.year.captures(&s) {
-        Some(c) => (c[1].trim().to_string(), c[2].parse().ok()),
+        Some(c) => (c[1].trim().to_string(), c[2].parse().ok().and_then(valid_year)),
         None => (s, None),
     }
 }
@@ -291,7 +302,7 @@ fn file_keys(attrs: &BTreeMap<String, Value>, sheet: Option<&Sheet>, when: Optio
             if !(p.camera_file.is_match(stem) || p.uuid.is_match(stem)) {
                 put_str(out, "file.title", stem);
             }
-            put_int(out, "file.year", when.and_then(|w| w.get(..4)).and_then(|y| y.parse().ok()));
+            put_int(out, "file.year", when.and_then(|w| w.get(..4)).and_then(|y| y.parse().ok()).and_then(valid_year));
         } else if let Some(ep) = p.episode.captures(stem) {
             put_str(out, "file.kind", "episode");
             put_int(out, "file.season", ep[1].parse().ok());
@@ -328,7 +339,7 @@ fn file_keys(attrs: &BTreeMap<String, Value>, sheet: Option<&Sheet>, when: Optio
         };
         let (title, year) = title_year(name);
         put_str(out, "file.title", title);
-        put_int(out, "file.year", year.or_else(|| attrs.get("audio.year").and_then(number)));
+        put_int(out, "file.year", year.or_else(|| attrs.get("audio.year").and_then(number).and_then(valid_year)));
         if let Some(a) = author {
             put_str(out, "file.artist", a);
         }
@@ -347,12 +358,14 @@ fn file_keys(attrs: &BTreeMap<String, Value>, sheet: Option<&Sheet>, when: Optio
             .or_else(|| attr_text("audio.album"))
             .or_else(|| dirs.last().map(|d| d.to_string()));
         let mut year = None;
+        let mut name_year = None;
         if let Some(n) = album_name {
             let (album, y) = title_year(&n);
             put_str(out, "file.album", album);
             year = y;
+            name_year = y;
         }
-        put_int(out, "file.year", year.or_else(|| attrs.get("audio.year").and_then(number)));
+        put_int(out, "file.year", year.or_else(|| attrs.get("audio.year").and_then(number).and_then(valid_year)));
         let tr = p.track.captures(stem);
         let title = attr_text("audio.title").or_else(|| tr.as_ref().map(|c| c[3].to_string()));
         put_str(out, "file.title", title.unwrap_or_else(|| stem.to_string()));
@@ -363,10 +376,7 @@ fn file_keys(attrs: &BTreeMap<String, Value>, sheet: Option<&Sheet>, when: Optio
                 Some(Value::Str(a)) => sort_form(a),
                 _ => String::new(),
             };
-            let y = match out.get("file.year") {
-                Some(Value::Int(y)) => y.to_string(),
-                _ => String::new(),
-            };
+            let y = name_year.map(|y| y.to_string()).unwrap_or_default();
             let key = format!("{}\u{1f}{}\u{1f}{}", fold(&artist), fold(&sort_form(album)), y);
             out.insert("audio.albumkey".into(), Value::Str(key));
         }

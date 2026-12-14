@@ -119,7 +119,7 @@
     {
       "name": "music from tags",
       "attrs": {"path": "/Music/Asia/Aqua (1992)/03 - Lay Down Your Arms.flac", "audio.albumartist": "Asia", "audio.album": "Aqua", "audio.year": 1992},
-      "derived": {"file.kind": "music", "file.artist": "Asia", "file.album": "Aqua", "file.year": 1992, "file.title": "Lay Down Your Arms", "file.track": 3, "audio.albumkey": "asia\u001faqua\u001f1992", "sort.title": "lay down your arms", "sort.artist": "asia", "sort.album": "aqua", "find": ["03", "aqua", "arms", "asia", "down", "lay", "your"], "derived": 1}
+      "derived": {"file.kind": "music", "file.artist": "Asia", "file.album": "Aqua", "file.year": 1992, "file.title": "Lay Down Your Arms", "file.track": 3, "audio.albumkey": "asia\u001faqua\u001f", "sort.title": "lay down your arms", "sort.artist": "asia", "sort.album": "aqua", "find": ["03", "aqua", "arms", "asia", "down", "lay", "your"], "derived": 1}
     },
     {
       "name": "music: the cue sheet beats wrong tags",
@@ -187,6 +187,36 @@
       "attrs": {"path": "/Music/Various/Finisterre XXV/Disc.flac", "audio.artist": "Someone"},
       "sheet": {"title": "Finisterre XXV", "performer": "Finisterre"},
       "derived": {"file.kind": "music", "file.artist": "Finisterre", "file.album": "Finisterre XXV", "file.title": "Disc", "audio.albumkey": "finisterre\u001ffinisterre xxv\u001f", "sort.title": "disc", "sort.artist": "finisterre", "sort.album": "finisterre xxv", "find": ["disc", "finisterre", "someone", "xxv"], "derived": 1}
+    },
+    {
+      "name": "audio.year 1 is not a year",
+      "attrs": {"path": "/Music/Solo/Tune.mp3", "audio.year": 1},
+      "derived": {"file.kind": "music", "file.album": "Solo", "file.title": "Tune", "audio.albumkey": "\u001fsolo\u001f", "sort.title": "tune", "sort.album": "solo", "find": ["solo", "tune"], "derived": 1}
+    },
+    {
+      "name": "year tag 1992: file.year, but not in the album key",
+      "attrs": {"path": "/Music/Solo/Tune.mp3", "audio.year": 1992},
+      "derived": {"file.kind": "music", "file.album": "Solo", "file.title": "Tune", "file.year": 1992, "audio.albumkey": "\u001fsolo\u001f", "sort.title": "tune", "sort.album": "solo", "find": ["solo", "tune"], "derived": 1}
+    },
+    {
+      "name": "year tag 1993 on another track of the same album: same album key",
+      "attrs": {"path": "/Music/Solo/Tune.mp3", "audio.year": 1993},
+      "derived": {"file.kind": "music", "file.album": "Solo", "file.title": "Tune", "file.year": 1993, "audio.albumkey": "\u001fsolo\u001f", "sort.title": "tune", "sort.album": "solo", "find": ["solo", "tune"], "derived": 1}
+    },
+    {
+      "name": "album named with a year: the key has it",
+      "attrs": {"path": "/Music/Aqua (1992)/Song.flac"},
+      "derived": {"file.kind": "music", "file.album": "Aqua", "file.year": 1992, "file.title": "Song", "audio.albumkey": "\u001faqua\u001f1992", "sort.title": "song", "sort.album": "aqua", "find": ["aqua", "song"], "derived": 1}
+    },
+    {
+      "name": "album year out of range: year tag for file.year, none in the key",
+      "attrs": {"path": "/Music/Old (1750)/Song.flac", "audio.year": 1999},
+      "derived": {"file.kind": "music", "file.album": "Old", "file.year": 1999, "file.title": "Song", "audio.albumkey": "\u001fold\u001f", "sort.title": "song", "sort.album": "old", "find": ["old", "song"], "derived": 1}
+    },
+    {
+      "name": "film folder year out of range: no file.year",
+      "attrs": {"path": "/Movies/Old (1750)/Old.mkv"},
+      "derived": {"file.kind": "movie", "file.title": "Old", "sort.title": "old", "find": ["old"], "derived": 1}
     },
     {
       "name": "nothing to derive",
