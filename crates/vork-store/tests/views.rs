@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use vork_core::record::{Record, Value};
-use vork_store::{Filter, Order, SlabStore};
+use vork_store::{Anchor, Filter, Order, SlabStore, ViewSet, Window};
 
 fn store() -> (tempfile::TempDir, SlabStore) {
     let dir = tempfile::tempdir().unwrap();
@@ -119,4 +119,80 @@ fn several_order_keys_and_list_values() {
     st.put_record("p", &rec(3, &[("a", Value::List(vec![s("z"), s("a")])), ("b", Value::Int(0))])).unwrap();
     st.put_record("p", &rec(4, &[("a", s("y"))])).unwrap();
     assert_eq!(ids(view(&st, &["p"], &[], &["a", "b desc"])), vec![1, 2, 4, 3]);
+}
+
+fn ten() -> (tempfile::TempDir, SlabStore) {
+    let (d, st) = store();
+    for i in 1..=10u8 {
+        st.put_record("p", &rec(i, &[("n", Value::Int(i as i64))])).unwrap();
+    }
+    (d, st)
+}
+
+fn built(st: &SlabStore) -> ViewSet {
+    st.build_view(&strs(&["p"]), Filter::default(), Order::parse(&strs(&["n"])).unwrap()).unwrap()
+}
+
+fn win(v: &ViewSet, w: Window) -> (usize, Vec<u8>) {
+    let (pos, es) = v.window(&w);
+    (pos, es.iter().map(|e| e.id[0]).collect())
+}
+
+fn anchor(id: u8) -> Anchor {
+    Anchor { ns: "p".into(), id: [id; 16], key: None }
+}
+
+#[test]
+fn window_start_and_end() {
+    let (_d, st) = ten();
+    let v = built(&st);
+    assert_eq!(win(&v, Window::Start(3, 4)), (3, vec![4, 5, 6, 7]));
+    assert_eq!(win(&v, Window::End(2)), (8, vec![9, 10]));
+    assert_eq!(win(&v, Window::End(50)), (0, (1..=10).collect()));
+}
+
+#[test]
+fn window_past_the_end_is_empty() {
+    let (_d, st) = ten();
+    let v = built(&st);
+    assert_eq!(win(&v, Window::Start(100, 5)), (10, vec![]));
+    assert_eq!(win(&v, Window::Start(8, 5)), (8, vec![9, 10]));
+}
+
+#[test]
+fn window_after_anchor() {
+    let (_d, st) = ten();
+    let v = built(&st);
+    assert_eq!(win(&v, Window::After(anchor(4), 3)), (4, vec![5, 6, 7]));
+    assert_eq!(win(&v, Window::Before(anchor(4), 2)), (1, vec![2, 3]));
+    assert_eq!(win(&v, Window::Before(anchor(1), 2)), (0, vec![]));
+    assert_eq!(win(&v, Window::After(anchor(10), 2)), (10, vec![]));
+}
+
+#[test]
+fn anchor_gone_answers_from_its_place() {
+    let (_d, st) = ten();
+    let old = built(&st);
+    let key = old.entries[3].key.clone();
+    st.delete_record("p", &[4; 16]).unwrap();
+    let v = built(&st);
+    let gone = Anchor { ns: "p".into(), id: [4; 16], key: Some(key) };
+    assert_eq!(win(&v, Window::After(gone.clone(), 2)), (3, vec![5, 6]));
+    assert_eq!(win(&v, Window::Before(gone, 2)), (1, vec![2, 3]));
+    // Without a key: from the start.
+    assert_eq!(win(&v, Window::After(anchor(4), 2)), (0, vec![1, 2]));
+}
+
+#[test]
+fn project_keeps_only_asked_keys() {
+    let (_d, st) = store();
+    let mut r = rec(1, &[("taken", Value::Int(5)), ("path", s("/a")), ("person:a", s("x")), ("person:b", s("y")), ("personal", s("z"))]);
+    r.blocks = vec![];
+    st.put_record("p", &r).unwrap();
+    let keys = strs(&["taken", "person:*"]);
+    let p = st.project("p", &[1; 16], &keys, false).unwrap().unwrap();
+    let names: Vec<&str> = p.attrs.keys().map(|k| k.as_str()).collect();
+    assert_eq!(names, vec!["person:a", "person:b", "taken"]);
+    assert!(p.blocks.is_empty());
+    assert!(st.project("p", &[9; 16], &keys, true).unwrap().is_none());
 }

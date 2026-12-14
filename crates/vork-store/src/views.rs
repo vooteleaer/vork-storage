@@ -109,6 +109,78 @@ impl ViewSet {
     pub fn position(&self, ns: &str, id: &RecordId) -> Option<usize> {
         self.entries.iter().position(|e| e.ns == ns && e.id == *id)
     }
+
+    /// Where `(key, ns, id)` sorts among the entries (binary search).
+    pub fn insertion_point(&self, key: &[u8], ns: &str, id: &RecordId) -> usize {
+        self.entries.partition_point(|e| (e.key.as_slice(), e.ns.as_str(), &e.id) < (key, ns, id))
+    }
+
+    /// The slice a window asks for, with its start position. Windows past
+    /// either end are clamped, never an error.
+    pub fn window(&self, w: &Window) -> (usize, &[Entry]) {
+        let n = self.entries.len();
+        let (start, end) = match w {
+            Window::Start(pos, len) => {
+                let s = (*pos).min(n);
+                (s, s.saturating_add(*len).min(n))
+            }
+            Window::End(len) => (n.saturating_sub(*len), n),
+            Window::After(a, len) => {
+                let s = self.anchor_after(a);
+                (s, s.saturating_add(*len).min(n))
+            }
+            Window::Before(a, len) => {
+                let e = self.anchor_before(a);
+                (e.saturating_sub(*len), e)
+            }
+        };
+        (start, &self.entries[start..end])
+    }
+
+    /// The first position after the anchor (or where it would have been).
+    fn anchor_after(&self, a: &Anchor) -> usize {
+        match self.position(&a.ns, &a.id) {
+            Some(p) => p + 1,
+            None => a.key.as_deref().map_or(0, |k| self.insertion_point(k, &a.ns, &a.id)),
+        }
+    }
+
+    /// The position of the anchor (or where it would have been): what lies
+    /// before it ends here.
+    fn anchor_before(&self, a: &Anchor) -> usize {
+        match self.position(&a.ns, &a.id) {
+            Some(p) => p,
+            None => a.key.as_deref().map_or(0, |k| self.insertion_point(k, &a.ns, &a.id)),
+        }
+    }
+}
+
+/// A row a window is counted from, exclusive. `key` is the row's composed
+/// sort key when the client knows it, so an anchor that has left the view
+/// still answers from its place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Anchor {
+    pub ns: String,
+    pub id: RecordId,
+    pub key: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Window {
+    /// `(position, len)`.
+    Start(usize, usize),
+    /// The last `len` entries.
+    End(usize),
+    After(Anchor, usize),
+    Before(Anchor, usize),
+}
+
+/// Whether an attribute name is asked for: an exact key, or `prefix*`.
+fn key_wanted(keys: &[String], name: &str) -> bool {
+    keys.iter().any(|k| match k.strip_suffix('*') {
+        Some(prefix) => name.starts_with(prefix),
+        None => k == name,
+    })
 }
 
 /// Appends one order key's component to `out`; `value` is the value's sort key.
@@ -182,6 +254,17 @@ impl SlabStore {
         }
         entries.sort_by(|a, b| (&a.key, &a.ns, a.id).cmp(&(&b.key, &b.ns, b.id)));
         Ok(ViewSet { libs: libs.to_vec(), filter, order, entries, counts })
+    }
+
+    /// A record with only the asked attributes (`prefix*` matches by prefix);
+    /// its blocks whole when `with_blocks`, else none.
+    pub fn project(&self, ns: &str, id: &RecordId, keys: &[String], with_blocks: bool) -> Result<Option<Record>, StoreError> {
+        let Some(mut r) = self.get_record(ns, id)? else { return Ok(None) };
+        r.attrs.retain(|k, _| key_wanted(keys, k));
+        if !with_blocks {
+            r.blocks.clear();
+        }
+        Ok(Some(r))
     }
 
     fn view_candidates(&self, ns: &str, filter: &Filter) -> Result<BTreeSet<RecordId>, StoreError> {
