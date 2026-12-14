@@ -1,0 +1,164 @@
+//! Group views (ADR-0041, Decision 2): a view's records grouped by a bucket
+//! of one key, with counts and a representative.
+
+use std::collections::BTreeMap;
+
+use vork_core::record::{Record, RecordId, Value};
+use vork_store::{Bucket, Filter, Group, GroupOp, GroupSet, Order, Since, SlabStore};
+
+fn store() -> (tempfile::TempDir, SlabStore) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut st = SlabStore::open(dir.path()).unwrap();
+    st.set_sync(false);
+    (dir, st)
+}
+
+fn rec(id: u8, attrs: &[(&str, Value)]) -> Record {
+    Record { id: [id; 16], attrs: attrs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect::<BTreeMap<_, _>>(), blocks: vec![] }
+}
+
+fn s(v: &str) -> Value {
+    Value::Str(v.into())
+}
+
+fn strs(v: &[&str]) -> Vec<String> {
+    v.iter().map(|x| x.to_string()).collect()
+}
+
+/// Changes as vorkd makes them: logged (ADR-0040).
+fn put(st: &SlabStore, r: Record) {
+    st.apply_records("p", &[(r.id, Some(r))]).unwrap();
+}
+
+fn del(st: &SlabStore, id: [u8; 16]) {
+    st.apply_records("p", &[(id, None)]).unwrap();
+}
+
+fn groups(st: &SlabStore, key: &[&str], bucket: &str, order: &[&str], desc: bool) -> GroupSet {
+    st.build_groups(&strs(&["p"]), Filter::default(), strs(key), Bucket::parse(bucket).unwrap(), Order::parse(&strs(order)).unwrap(), desc)
+        .unwrap()
+}
+
+fn counts(g: &GroupSet) -> Vec<(String, u64)> {
+    g.groups.iter().map(|g| (g.value.clone(), g.count)).collect()
+}
+
+fn ops(g: &GroupSet, v: u64) -> Vec<GroupOp> {
+    match g.since(v) {
+        Since::Ops(o) => o,
+        Since::Reset => panic!("Reset for version {v}"),
+    }
+}
+
+fn id(n: u8) -> (String, RecordId) {
+    ("p".into(), [n; 16])
+}
+
+#[test]
+fn months_of_ms_and_iso() {
+    let (_d, st) = store();
+    // 2024-08-15T12:00:00Z in ms.
+    put(&st, rec(1, &[("mtime", Value::Int(1_723_723_200_000))]));
+    put(&st, rec(2, &[("taken", s("2024-08-03T10:00:00+03:00")), ("mtime", Value::Int(0))]));
+    put(&st, rec(3, &[("taken", s("2023-01-01"))]));
+    put(&st, rec(4, &[("taken", s("not a date"))]));
+    put(&st, rec(5, &[("title", s("no date at all"))]));
+    let g = groups(&st, &["taken", "mtime"], "month", &["taken|mtime"], false);
+    assert_eq!(counts(&g), vec![("2023-01".into(), 1), ("2024-08".into(), 2)]);
+    let g = groups(&st, &["taken", "mtime"], "year", &["taken|mtime"], true);
+    assert_eq!(counts(&g), vec![("2024".into(), 2), ("2023".into(), 1)]);
+    let g = groups(&st, &["mtime"], "day", &["mtime"], false);
+    assert_eq!(counts(&g), vec![("1970-01-01".into(), 1), ("2024-08-15".into(), 1)]);
+}
+
+#[test]
+fn dir_groups_by_parent_folder() {
+    let (_d, st) = store();
+    put(&st, rec(1, &[("path", s("/Music/Asia/a.flac"))]));
+    put(&st, rec(2, &[("path", s("/Music/Asia/b.flac"))]));
+    put(&st, rec(3, &[("path", s("/Music/Europe/c.flac"))]));
+    put(&st, rec(4, &[("path", s("/top.flac"))]));
+    let g = groups(&st, &["path"], "dir", &["path"], false);
+    assert_eq!(counts(&g), vec![("/".into(), 1), ("/Music/Asia".into(), 2), ("/Music/Europe".into(), 1)]);
+    assert_eq!(g.groups[1].first, id(1));
+}
+
+#[test]
+fn list_values_group_under_each() {
+    let (_d, st) = store();
+    put(&st, rec(1, &[("album", Value::List(vec![s("A"), s("B")])), ("taken", Value::Int(20))]));
+    put(&st, rec(2, &[("album", Value::List(vec![s("B")])), ("taken", Value::Int(10))]));
+    let mut g = groups(&st, &["album"], "value", &["taken desc"], false);
+    assert_eq!(counts(&g), vec![("A".into(), 1), ("B".into(), 2)]);
+    assert_eq!(g.groups[1].first, id(1));
+    let v0 = g.version;
+    put(&st, rec(1, &[("album", Value::List(vec![s("A")])), ("taken", Value::Int(20))]));
+    assert!(g.catch_up(&st).unwrap());
+    assert_eq!(counts(&g), vec![("A".into(), 1), ("B".into(), 1)]);
+    assert_eq!(ops(&g, v0), vec![GroupOp::Upsert(1, Group { value: "B".into(), count: 1, first: id(2) })]);
+    assert!(!g.catch_up(&st).unwrap(), "nothing new");
+}
+
+#[test]
+fn keys_groups_by_attribute_names() {
+    assert_eq!(Bucket::parse("keys(person:)").unwrap(), Bucket::Keys("person:".into()));
+    assert_eq!(Bucket::parse("prefix(2)").unwrap(), Bucket::Prefix(2));
+    assert!(Bucket::parse("weekly").is_err());
+    let (_d, st) = store();
+    put(&st, rec(1, &[("person:x", s("1,2,3,4")), ("person:y", s(""))]));
+    put(&st, rec(2, &[("person:x", s(""))]));
+    put(&st, rec(3, &[("title", s("nobody"))]));
+    let g = groups(&st, &[], "keys(person:)", &["title"], false);
+    assert_eq!(counts(&g), vec![("person:x".into(), 2), ("person:y".into(), 1)]);
+}
+
+#[test]
+fn representative_is_first_in_order() {
+    let (_d, st) = store();
+    put(&st, rec(1, &[("taken", s("2024-08-01"))]));
+    put(&st, rec(2, &[("taken", s("2024-08-20"))]));
+    put(&st, rec(3, &[("taken", s("2024-08-10"))]));
+    put(&st, rec(4, &[("taken", s("2024-07-31"))]));
+    let mut g = groups(&st, &["taken"], "month", &["taken desc"], true);
+    assert_eq!(g.groups.iter().map(|g| (g.value.as_str(), g.first.clone())).collect::<Vec<_>>(), vec![("2024-08", id(2)), ("2024-07", id(4))]);
+    let v0 = g.version;
+    put(&st, rec(5, &[("taken", s("2024-08-25"))]));
+    assert!(g.catch_up(&st).unwrap());
+    assert_eq!(ops(&g, v0), vec![GroupOp::Upsert(0, Group { value: "2024-08".into(), count: 4, first: id(5) })]);
+}
+
+#[test]
+fn empty_group_is_removed() {
+    let (_d, st) = store();
+    put(&st, rec(1, &[("genre", s("jazz"))]));
+    put(&st, rec(2, &[("genre", s("rock"))]));
+    put(&st, rec(3, &[("genre", s("rock"))]));
+    let mut g = groups(&st, &["genre"], "value", &[], false);
+    let v0 = g.version;
+    del(&st, [1; 16]);
+    assert!(g.catch_up(&st).unwrap());
+    assert_eq!(ops(&g, v0), vec![GroupOp::Remove(0)]);
+    assert_eq!(counts(&g), vec![("rock".into(), 2)]);
+    // A new value comes back as an Upsert at its place.
+    put(&st, rec(4, &[("genre", s("blues"))]));
+    assert!(g.catch_up(&st).unwrap());
+    assert_eq!(ops(&g, v0 + 1), vec![GroupOp::Upsert(0, Group { value: "blues".into(), count: 1, first: id(4) })]);
+    assert_eq!(counts(&g), vec![("blues".into(), 1), ("rock".into(), 2)]);
+}
+
+#[test]
+fn unreadable_record_rebuilds_and_resets() {
+    let (_d, st) = store();
+    put(&st, rec(1, &[("genre", s("jazz"))]));
+    let mut g = groups(&st, &["genre"], "value", &[], false);
+    let v0 = g.version;
+    put(&st, rec(2, &[("genre", s("rock"))]));
+    put(&st, rec(5, &[("genre", s("rock"))]));
+    let read = |ns: &str, id: &RecordId| if *id == [5; 16] { Err(vork_store::StoreError::Full("unreadable")) } else { st.get_record(ns, id) };
+    assert!(g.catch_up_reading(&st, read).unwrap());
+    assert!(matches!(g.since(v0), Since::Reset));
+    assert_eq!(counts(&g), vec![("jazz".into(), 1), ("rock".into(), 2)]);
+    let v = g.version;
+    assert!(!g.catch_up_reading(&st, read).unwrap(), "nothing new");
+    assert_eq!(ops(&g, v), vec![]);
+}

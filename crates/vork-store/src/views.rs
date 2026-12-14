@@ -290,7 +290,7 @@ impl SlabStore {
         Ok(Some(r))
     }
 
-    fn view_candidates(&self, ns: &str, filter: &Filter) -> Result<BTreeSet<RecordId>, StoreError> {
+    pub(crate) fn view_candidates(&self, ns: &str, filter: &Filter) -> Result<BTreeSet<RecordId>, StoreError> {
         let mut ids: Option<BTreeSet<RecordId>> = None;
         for group in &filter.0 {
             let mut found = BTreeSet::new();
