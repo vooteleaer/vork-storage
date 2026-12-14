@@ -4580,6 +4580,41 @@ async fn ns_sync(d: Arc<Daemon>) {
     }
 }
 
+/// Runs the future `make` gives on a thread of its own, with its own runtime
+/// and a marker naming `what` while it runs; it's dropped at its next wait
+/// once `stop` says so (a stopping daemon's store work then ends).
+fn round_on_own_thread<F, M, S>(what: &'static str, make: M, stop: S) -> std::thread::JoinHandle<()>
+where
+    M: FnOnce() -> F + Send + 'static,
+    F: std::future::Future,
+    S: Fn() -> bool + Send + 'static,
+{
+    let marker = busy(what);
+    std::thread::Builder::new()
+        .name(what.into())
+        .stack_size(16 << 20)
+        .spawn(move || {
+            let _marker = marker;
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+            rt.block_on(async move {
+                let work = make();
+                tokio::pin!(work);
+                let mut check = tokio::time::interval(Duration::from_millis(200));
+                loop {
+                    tokio::select! {
+                        _ = &mut work => return,
+                        _ = check.tick() => {
+                            if stop() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            });
+        })
+        .expect("round thread")
+}
+
 /// Library `ns`'s sync rounds, until no further round was asked for.
 async fn ns_sync_one(d: Arc<Daemon>, running: NsRunning, ns: String) {
     // A panic in a round still frees the library for the next one.
@@ -4593,10 +4628,17 @@ async fn ns_sync_one(d: Arc<Daemon>, running: NsRunning, ns: String) {
     }
     let done = Done(running, ns.clone());
     loop {
-        // A round on a thread of its own: a merge's store work (minutes of
-        // disk writes on a big library) blocks this thread, not a worker the
-        // network and the API run on.
-        tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(ns_round(&d, &ns)));
+        if stopping() {
+            break;
+        }
+        // A round on a thread of its own, with its own runtime: a merge's
+        // store work (minutes of disk writes on a big library) blocks that
+        // thread, not a worker the network and the API run on; and the
+        // daemon's runtime stopping doesn't pull its timers away mid-round
+        // (it ends at its next wait once the daemon stops).
+        let (d2, ns2) = (d.clone(), ns.clone());
+        let round = round_on_own_thread("library sync", move || async move { ns_round(&d2, &ns2).await }, stopping);
+        let _ = tokio::task::spawn_blocking(move || round.join()).await;
         let again = {
             let mut r = done.0.lock().unwrap();
             match r.get_mut(&ns) {
@@ -9646,6 +9688,41 @@ mod write_session_tests {
 #[cfg(test)]
 mod change_count_tests {
     use super::*;
+
+    /// A library round outlives the daemon's runtime (its own thread and
+    /// runtime): stopping ends it at its next wait, without a timer panic,
+    /// and its marker names it while it runs.
+    #[test]
+    fn a_round_ends_when_stopping_without_a_panic() {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let main = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let (s2, started) = (stop.clone(), Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let st2 = started.clone();
+        let handle = main.block_on(async move {
+            round_on_own_thread(
+                "test round",
+                move || {
+                    let st = st2.clone();
+                    async move {
+                        st.store(true, std::sync::atomic::Ordering::SeqCst);
+                        loop {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                    }
+                },
+                move || s2.load(std::sync::atomic::Ordering::SeqCst),
+            )
+        });
+        while !started.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(still_busy().contains("test round"));
+        main.shutdown_timeout(Duration::from_millis(0));
+        std::thread::sleep(Duration::from_millis(100));
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(handle.join().is_ok(), "the round panicked");
+        assert!(!still_busy().contains("test round"));
+    }
 
     #[test]
     fn the_mirrored_count_never_goes_back() {
