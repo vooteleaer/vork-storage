@@ -434,3 +434,33 @@ fn ops_replayed_on_the_old_list_give_the_new_list() {
     let fresh = st.build_view(&strs(&["p"]), Filter::parse(&strs(&["type=photo"])).unwrap(), Order::parse(&strs(&["n desc"])).unwrap()).unwrap();
     assert_eq!(l.set.entries, fresh.entries);
 }
+
+/// A record that can't be read (every time) neither freezes the view nor
+/// fills the ring: the view is rebuilt, later libraries are caught up too,
+/// and the next catch-up has nothing to tell.
+#[test]
+fn unreadable_record_rebuilds_instead_of_freezing() {
+    let (_d, st) = store();
+    three_taken(&st);
+    st.put_record("q", &rec(9, &[("taken", Value::Int(25))])).unwrap();
+    let libs = strs(&["p", "q"]);
+    let order = Order::parse(&strs(&["taken desc"])).unwrap();
+    let mut l = Live::new(st.build_view(&libs, Filter::default(), order.clone()).unwrap());
+    let v0 = l.version;
+    put(&st, rec(1, &[("taken", Value::Int(11))]));
+    put(&st, rec(5, &[("taken", Value::Int(50))]));
+    st.apply_records("q", &[([8; 16], Some(rec(8, &[("taken", Value::Int(35))])))]).unwrap();
+    let bad: vork_core::record::RecordId = [5; 16];
+    let read = |ns: &str, id: &RecordId| {
+        if *id == bad { Err(vork_store::StoreError::Full("unreadable")) } else { st.get_record(ns, id) }
+    };
+    assert!(l.catch_up_reading(&st, read).unwrap());
+    assert!(matches!(l.since(v0), Since::Reset));
+    let fresh = st.build_view(&libs, Filter::default(), order).unwrap();
+    assert_eq!(l.set.entries, fresh.entries);
+    assert_eq!(l.set.counts, fresh.counts);
+    let v = l.version;
+    assert!(!l.catch_up_reading(&st, read).unwrap(), "nothing new");
+    assert_eq!(l.version, v);
+    assert_eq!(ops(&l, v), vec![]);
+}

@@ -398,6 +398,16 @@ impl Live {
     /// changed. A log that can't tell what changed rebuilds the view, and
     /// every older client must start over.
     pub fn catch_up(&mut self, store: &SlabStore) -> Result<bool, StoreError> {
+        self.catch_up_reading(store, |ns, id| store.get_record(ns, id))
+    }
+
+    /// [`Self::catch_up`] with changed records read by `read` (tests make it fail).
+    #[doc(hidden)]
+    pub fn catch_up_reading(
+        &mut self,
+        store: &SlabStore,
+        mut read: impl FnMut(&str, &RecordId) -> Result<Option<Record>, StoreError>,
+    ) -> Result<bool, StoreError> {
         let mut changed: Vec<(String, u64, Vec<RecordId>)> = Vec::new();
         for ns in &self.set.libs {
             let was = self.set.counts.get(ns).copied().unwrap_or(0);
@@ -410,30 +420,38 @@ impl Live {
                 None => return self.rebuild(store).map(|_| true),
             }
         }
-        let mut ops = Vec::new();
-        let mut done = Ok(());
-        'libs: for (ns, count, ids) in changed {
+        // Every changed record is read before the view is touched: a read
+        // that fails leaves nothing half applied. The view is then built
+        // anew (clients start over) rather than retried forever.
+        let mut read_all = Vec::new();
+        for (ns, count, ids) in changed {
+            let mut recs = Vec::with_capacity(ids.len());
             for id in ids {
-                if let Err(e) = self.apply_change(store, &ns, id, &mut ops) {
-                    // What moved so far is still told; the count stays, so
-                    // the next catch-up places these IDs again.
-                    done = Err(e);
-                    break 'libs;
+                match read(&ns, &id) {
+                    Ok(r) => recs.push((id, r)),
+                    Err(_) => return self.rebuild(store).map(|_| true),
                 }
+            }
+            read_all.push((ns, count, recs));
+        }
+        let mut ops = Vec::new();
+        for (ns, count, recs) in read_all {
+            for (id, r) in recs {
+                self.apply_change(r, &ns, id, &mut ops);
             }
             self.set.counts.insert(ns, count);
         }
-        let moved = !ops.is_empty();
-        if moved {
-            self.version += 1;
-            self.ops.extend(ops.into_iter().map(|op| (self.version, op)));
-            while self.ops.len() > OPS_KEPT {
-                if let Some((v, _)) = self.ops.pop_front() {
-                    self.complete_from = self.complete_from.max(v);
-                }
+        if ops.is_empty() {
+            return Ok(false);
+        }
+        self.version += 1;
+        self.ops.extend(ops.into_iter().map(|op| (self.version, op)));
+        while self.ops.len() > OPS_KEPT {
+            if let Some((v, _)) = self.ops.pop_front() {
+                self.complete_from = self.complete_from.max(v);
             }
         }
-        done.map(|_| moved)
+        Ok(true)
     }
 
     fn rebuild(&mut self, store: &SlabStore) -> Result<(), StoreError> {
@@ -446,8 +464,8 @@ impl Live {
     }
 
     /// Places one changed record anew, pushing the ops that tell it.
-    fn apply_change(&mut self, store: &SlabStore, ns: &str, id: RecordId, ops: &mut Vec<Op>) -> Result<(), StoreError> {
-        let new_key = store.get_record(ns, &id)?.filter(|r| self.set.filter.matches(r)).map(|r| self.set.order.key_of(&r));
+    fn apply_change(&mut self, rec: Option<Record>, ns: &str, id: RecordId, ops: &mut Vec<Op>) {
+        let new_key = rec.filter(|r| self.set.filter.matches(r)).map(|r| self.set.order.key_of(&r));
         let slot = (ns.to_string(), id);
         let old = match self.keys.remove(&slot) {
             Some(k) => {
@@ -462,7 +480,7 @@ impl Live {
             if let Some(pos) = old {
                 ops.push(Op::Remove(pos));
             }
-            return Ok(());
+            return;
         };
         let pos = self.set.insertion_point(&key, ns, &id);
         self.set.entries.insert(pos, Entry { key: key.clone(), ns: ns.to_string(), id });
@@ -475,6 +493,5 @@ impl Live {
             }
             None => ops.push(Op::Insert(pos, ns.to_string(), id)),
         }
-        Ok(())
     }
 }
