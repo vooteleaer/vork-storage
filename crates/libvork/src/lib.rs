@@ -242,8 +242,10 @@ pub enum Request {
     /// Opens a live view (ADR-0041): the records of `libraries` matching
     /// `terms`, ordered by `order` (attribute names, `-` prefix for
     /// descending), kept by the daemon so later `ViewRead`/`ViewWait` answer
-    /// windows of it. `keys` limits the attributes each row carries (empty:
-    /// all); `blocks` asks for the content blocks too. Answers `View` with
+    /// windows of it. `keys` names the attributes each row carries (`prefix*`
+    /// by prefix; `*`: all; empty: none, the record ID and the row's sort
+    /// key only); `blocks` asks for the content blocks too. Opens of the same
+    /// definition share one live view, each with its own id and keys. Answers `View` with
     /// the first `window`.
     ViewOpen {
         libraries: Vec<String>,

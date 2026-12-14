@@ -3029,6 +3029,16 @@ fn hello(d: &Daemon, req: Request, exe: Option<&str>) -> Result<AppScope, String
 /// Whether an app may make this request: reads in its libraries, writes
 /// there if it may write, nothing else (no grants, keys, files or placement).
 fn authorize(d: &Daemon, s: &AppScope, req: &Request) -> Result<(), String> {
+    // A session being committed (a repeat of its commit) is in `commits`.
+    let session_ns = |session: u64| {
+        d.sessions.lock().unwrap().get(&session).map(|x| x.ns.clone()).or_else(|| d.commits.lock().unwrap().get(&session).and_then(|c| c.ns.clone()))
+    };
+    authorize_in(&d.views, &session_ns, s, req)
+}
+
+/// [`authorize`] given what it looks up: the open views, and each write
+/// session's library.
+fn authorize_in(views: &views::Views, session_ns: &dyn Fn(u64) -> Option<String>, s: &AppScope, req: &Request) -> Result<(), String> {
     let deny = |what: &str| Err(format!("app {} may not {what}", s.name));
     let ns_ok = |ns: &str| s.namespaces.iter().any(|n| n == ns);
     let read = |ns: &str| if ns_ok(ns) { Ok(()) } else { deny(&format!("use library {ns}")) };
@@ -3038,10 +3048,6 @@ fn authorize(d: &Daemon, s: &AppScope, req: &Request) -> Result<(), String> {
         } else {
             read(ns)
         }
-    };
-    // A session being committed (a repeat of its commit) is in `commits`.
-    let session_ns = |session: u64| {
-        d.sessions.lock().unwrap().get(&session).map(|x| x.ns.clone()).or_else(|| d.commits.lock().unwrap().get(&session).and_then(|c| c.ns.clone()))
     };
     // Its key limit (ADR-0023): every key it sets or unsets, content, deleting
     // and new records each named.
@@ -3098,7 +3104,7 @@ fn authorize(d: &Daemon, s: &AppScope, req: &Request) -> Result<(), String> {
         | Request::ViewClose { view }
         | Request::GroupRead { view, .. }
         | Request::GroupWait { view, .. }
-        | Request::GroupClose { view } => match d.views.libraries(*view) {
+        | Request::GroupClose { view } => match views.libraries(*view) {
             Some(libs) => libs.iter().try_for_each(|ns| read(ns)),
             None => Err("no such view".into()),
         },
@@ -9737,6 +9743,56 @@ mod write_session_tests {
         want.extend([5u8; 2]);
         assert_eq!(out, want);
         let _ = std::fs::remove_file(&s.path);
+    }
+}
+
+#[cfg(test)]
+mod authorize_tests {
+    use super::*;
+
+    fn scope(namespaces: &[&str]) -> AppScope {
+        let namespaces: Vec<String> = namespaces.iter().map(|n| n.to_string()).collect();
+        let app = vork_store::App { name: "t".into(), token_hash: [0; 32], namespaces: namespaces.clone(), write: false, exe: None, device: None, keys: vec![] };
+        AppScope { name: "t".into(), namespaces, write: false, app }
+    }
+
+    fn open(libs: &[&str]) -> Request {
+        Request::ViewOpen {
+            libraries: libs.iter().map(|n| n.to_string()).collect(),
+            terms: vec![],
+            order: vec![],
+            keys: vec![],
+            blocks: false,
+            window: libvork::WindowSpec::Start { pos: 0, len: 10 },
+        }
+    }
+
+    /// Views need read rights on every library, also when named by id.
+    #[test]
+    fn views_need_read_on_their_libraries() {
+        let dir = std::env::temp_dir().join(format!("vorkd-authorize-views-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = SlabStore::open(&dir).unwrap();
+        let views = views::Views::new();
+        let none = |_: u64| None;
+        let only_a = scope(&["a"]);
+        assert!(authorize_in(&views, &none, &only_a, &open(&["a"])).is_ok());
+        assert!(authorize_in(&views, &none, &only_a, &open(&["a", "b"])).is_err());
+        // Another's view over b, reached by its id: refused for every form.
+        let Response::View { view, .. } = views.open(&store, open(&["b"]), &|_| true).unwrap() else { panic!() };
+        let w = libvork::WindowSpec::Start { pos: 0, len: 1 };
+        for req in [
+            Request::ViewRead { view, window: w.clone() },
+            Request::ViewWait { view, version: 1, window: w.clone(), timeout_ms: 0 },
+            Request::ViewClose { view },
+            Request::GroupRead { view, window: w.clone() },
+            Request::GroupClose { view },
+        ] {
+            assert!(authorize_in(&views, &none, &only_a, &req).is_err(), "{req:?}");
+        }
+        assert!(authorize_in(&views, &none, &scope(&["b"]), &Request::ViewRead { view, window: w }).is_ok());
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
