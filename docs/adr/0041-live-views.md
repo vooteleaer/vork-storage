@@ -2,7 +2,7 @@
 
 - **Status:** proposed, 2026-12-14.
 - **Date:** 2026-12-14
-- **Irreversible:** no. New local API requests and new derived attributes; no format other nodes must read. The derived attributes (`find`, `media.series`, …) are written into records, so their names and meanings should be chosen with care, but they can be added to or rewritten by a later pass.
+- **Irreversible:** partly. The view requests are local API and can change freely. The **derived keys** of Decision 5 are part of the record format ([irreversible decision 17](../02-irreversible-decisions.md), decided 2026-12-14, the user): their names, meanings and rules are fixed, versioned and tested with vectors, because every member's node reads them as written by another.
 
 ## Context
 Every app reads its libraries whole, at every start and again on every change (survey of 2026-12-14):
@@ -90,6 +90,8 @@ Keys:
 - Contacts: `phone.norm`, `email.norm`, written by the contacts app and the phone sync when they write a contact, and by extractd for contacts without them.
 
 Apps no longer parse paths for grouping. A writer's rules for these keys live once, in vork-extract.
+
+**Derived keys are part of the format** (decided 2026-12-14, the user). Their names, value types and rules (how `file.series` follows from a path, how `audio.albumkey` and `sort.*` are normalized, how `find` splits words, which `cell` levels exist) are specified in `vork-core`, not only implemented in vork-extract, with test vectors (`crates/vork-core/test-vectors/derived-v1.json`), so that any implementation derives the same keys from the same record, and a reader can rely on them. Each record carries the rules' version it was derived with (`derived = 1`); readers group by the keys whatever the version, and a writer's extractd re-derives records with an older version. A change to a rule is a new version, never an edit of v1.
 
 **The first pass writes every record once.** Existing libraries gain the keys through extractd's version marker (as the `-v2` re-read of videos on 2026-12-11), in batches, on the always-on node that runs extractd for the library (TrueNAS, cafa), not on phones or laptops. Every member syncs those changes once and every node's change log starts afresh once; that cost is accepted.
 
