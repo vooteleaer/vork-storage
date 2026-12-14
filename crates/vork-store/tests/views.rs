@@ -464,3 +464,68 @@ fn unreadable_record_rebuilds_instead_of_freezing() {
     assert_eq!(l.version, v);
     assert_eq!(ops(&l, v), vec![]);
 }
+
+/// A change that leaves a row's sort key alone (a thumbnail, classify's
+/// `media.*`) is an `Update` at its place, and shifts no other entry; one
+/// that moves a row a little shifts only the rows it passes (ADR-0041: cost
+/// bounded by the changed records, not the library's size).
+#[test]
+fn in_place_update_shifts_no_entries() {
+    let (_d, st) = store();
+    for i in 0..50u8 {
+        put(&st, rec(i, &[("taken", Value::Int(i as i64 * 10))]));
+    }
+    let mut l = live(&st, &[], &["taken desc"]);
+    let before = l.set.entries.clone();
+    let v0 = l.version;
+    // Record 49 is first (taken 490): a new attribute, the same key.
+    put(&st, rec(49, &[("taken", Value::Int(490)), ("thumb", s("x"))]));
+    assert!(l.catch_up(&st).unwrap());
+    assert_eq!(ops(&l, v0), vec![Op::Update(0, "p".into(), [49; 16])]);
+    assert_eq!(l.set.entries, before);
+    assert_eq!(l.shifted, 0, "no entry shifted for an in-place update");
+    // A new key that still sorts between the same neighbours: in place too.
+    let v1 = l.version;
+    put(&st, rec(49, &[("taken", Value::Int(495))]));
+    l.catch_up(&st).unwrap();
+    assert_eq!(ops(&l, v1), vec![Op::Update(0, "p".into(), [49; 16])]);
+    assert_eq!(l.shifted, 0);
+    // Moving past two rows shifts those two, not the 49 after it.
+    let v2 = l.version;
+    put(&st, rec(49, &[("taken", Value::Int(465))]));
+    l.catch_up(&st).unwrap();
+    assert_eq!(ops(&l, v2), vec![Op::Remove(0), Op::Insert(2, "p".into(), [49; 16])]);
+    assert_eq!(&ids_of(&l)[..4], &[48, 47, 49, 46]);
+    assert_eq!(l.shifted, 2);
+    let fresh = st.build_view(&strs(&["p"]), Filter::default(), Order::parse(&strs(&["taken desc"])).unwrap()).unwrap();
+    assert_eq!(l.set.entries, fresh.entries);
+}
+
+/// A catch-up with more changed records than the ring keeps would reset
+/// every older client anyway: the view is rebuilt, without reading each
+/// changed record (a library's first sync logs tens of thousands).
+#[test]
+fn more_changes_than_kept_rebuild_without_reading_each() {
+    let (_d, st) = store();
+    three_taken(&st);
+    let mut l = live(&st, &[], &["taken desc"]);
+    let v0 = l.version;
+    for i in 0..(OPS_KEPT as u32 + 1) {
+        let mut r = rec(0, &[("taken", Value::Int(100 + i as i64))]);
+        r.id[..4].copy_from_slice(&i.to_be_bytes());
+        r.id[4] = 0xAA;
+        put(&st, r);
+    }
+    let mut reads = 0;
+    assert!(l.catch_up_reading(&st, |ns, id| {
+        reads += 1;
+        st.get_record(ns, id)
+    })
+    .unwrap());
+    assert_eq!(reads, 0, "no record read one by one");
+    assert!(matches!(l.since(v0), Since::Reset));
+    assert_eq!(ops(&l, l.version), vec![]);
+    let fresh = st.build_view(&strs(&["p"]), Filter::default(), Order::parse(&strs(&["taken desc"])).unwrap()).unwrap();
+    assert_eq!(l.set.entries, fresh.entries);
+    assert_eq!(l.set.counts, fresh.counts);
+}

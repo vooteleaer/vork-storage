@@ -377,12 +377,16 @@ pub struct Live {
     complete_from: u64,
     /// Each entry's sort key, to find it by binary search.
     keys: HashMap<(String, RecordId), Vec<u8>>,
+    /// How many entries catch-ups have shifted in `entries` (what a change
+    /// costs; tests read it).
+    #[doc(hidden)]
+    pub shifted: u64,
 }
 
 impl Live {
     pub fn new(set: ViewSet) -> Live {
         let keys = set.entries.iter().map(|e| ((e.ns.clone(), e.id), e.key.clone())).collect();
-        Live { set, version: 1, ops: VecDeque::new(), complete_from: 1, keys }
+        Live { set, version: 1, ops: VecDeque::new(), complete_from: 1, keys, shifted: 0 }
     }
 
     /// Ops after `version`, or `Reset` when the ring no longer holds them all
@@ -419,6 +423,12 @@ impl Live {
                 Some(ids) => changed.push((ns.clone(), count, ids)),
                 None => return self.rebuild(store).map(|_| true),
             }
+        }
+        // More changes than the ring keeps reset every older client anyway
+        // (a library's first sync logs tens of thousands): built anew, in
+        // one pass, rather than placed one by one.
+        if changed.iter().map(|(_, _, ids)| ids.len()).sum::<usize>() > OPS_KEPT {
+            return self.rebuild(store).map(|_| true);
         }
         // Every changed record is read before the view is touched: a read
         // that fails leaves nothing half applied. The view is then built
@@ -463,35 +473,53 @@ impl Live {
         Ok(())
     }
 
-    /// Places one changed record anew, pushing the ops that tell it.
+    /// Places one changed record anew, pushing the ops that tell it. A row
+    /// that keeps its place is updated where it is, and one that moves
+    /// shifts only the rows between its old and new place: the cost follows
+    /// the change, not the view's size.
     fn apply_change(&mut self, rec: Option<Record>, ns: &str, id: RecordId, ops: &mut Vec<Op>) {
         let new_key = rec.filter(|r| self.set.filter.matches(r)).map(|r| self.set.order.key_of(&r));
         let slot = (ns.to_string(), id);
-        let old = match self.keys.remove(&slot) {
-            Some(k) => {
-                let pos = self.set.insertion_point(&k, ns, &id);
-                debug_assert!(self.set.entries.get(pos).is_some_and(|e| e.ns == ns && e.id == id));
-                self.set.entries.remove(pos);
-                Some(pos)
-            }
-            None => None,
-        };
-        let Some(key) = new_key else {
-            if let Some(pos) = old {
-                ops.push(Op::Remove(pos));
-            }
-            return;
-        };
-        let pos = self.set.insertion_point(&key, ns, &id);
-        self.set.entries.insert(pos, Entry { key: key.clone(), ns: ns.to_string(), id });
-        self.keys.insert(slot, key);
-        match old {
-            Some(p) if p == pos => ops.push(Op::Update(pos, ns.to_string(), id)),
-            Some(p) => {
+        let old = self.keys.get(&slot).map(|k| {
+            let pos = self.set.insertion_point(k, ns, &id);
+            debug_assert!(self.set.entries.get(pos).is_some_and(|e| e.ns == ns && e.id == id));
+            pos
+        });
+        match (old, new_key) {
+            (None, None) => {}
+            (Some(p), None) => {
+                self.keys.remove(&slot);
+                self.set.entries.remove(p);
+                self.shifted += (self.set.entries.len() - p) as u64;
                 ops.push(Op::Remove(p));
+            }
+            (None, Some(key)) => {
+                let pos = self.set.insertion_point(&key, ns, &id);
+                self.shifted += (self.set.entries.len() - pos) as u64;
+                self.set.entries.insert(pos, Entry { key: key.clone(), ns: ns.to_string(), id });
+                self.keys.insert(slot, key);
                 ops.push(Op::Insert(pos, ns.to_string(), id));
             }
-            None => ops.push(Op::Insert(pos, ns.to_string(), id)),
+            (Some(p), Some(key)) => {
+                // Where it goes once taken out: the insertion point among
+                // the others (the list still holds it at `p`).
+                let at = self.set.insertion_point(&key, ns, &id);
+                let q = if at > p { at - 1 } else { at };
+                if q > p {
+                    self.set.entries[p..=q].rotate_left(1);
+                } else if q < p {
+                    self.set.entries[q..=p].rotate_right(1);
+                }
+                self.shifted += p.abs_diff(q) as u64;
+                self.set.entries[q].key.clone_from(&key);
+                self.keys.insert(slot, key);
+                if q == p {
+                    ops.push(Op::Update(p, ns.to_string(), id));
+                } else {
+                    ops.push(Op::Remove(p));
+                    ops.push(Op::Insert(q, ns.to_string(), id));
+                }
+            }
         }
     }
 }

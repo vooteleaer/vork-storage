@@ -227,6 +227,10 @@ pub struct GroupSet {
     listed: HashMap<String, Vec<u8>>,
     /// Each grouped record's order key and groups with their sort keys.
     placed: HashMap<(String, RecordId), Placed>,
+    /// How many group memberships catch-ups have taken out or put in (what
+    /// a change costs; tests read it).
+    #[doc(hidden)]
+    pub moved: u64,
 }
 
 impl SlabStore {
@@ -257,6 +261,7 @@ impl SlabStore {
             sorts: HashMap::new(),
             listed: HashMap::new(),
             placed: HashMap::new(),
+            moved: 0,
         };
         for ns in libs {
             // Before reading anything: a change that lands meanwhile is then
@@ -311,6 +316,11 @@ impl GroupSet {
                 Some(ids) => changed.push((ns.clone(), count, ids)),
                 None => return self.rebuild(store).map(|_| true),
             }
+        }
+        // More changes than the ring keeps reset every older client anyway:
+        // built anew, in one pass, rather than placed one by one.
+        if changed.iter().map(|(_, _, ids)| ids.len()).sum::<usize>() > OPS_KEPT {
+            return self.rebuild(store).map(|_| true);
         }
         // Every changed record is read before the groups are touched: a read
         // that fails leaves nothing half applied, and the set is built anew.
@@ -390,8 +400,27 @@ impl GroupSet {
     /// filtered out), noting every group it left or joined in `touched`, and
     /// in `refresh` the groups it was the representative of (its own keys
     /// may have changed even where the group's numbers didn't).
+    /// A record whose order key and groups are unchanged stays where it is:
+    /// only the groups it represents are refreshed.
     fn place(&mut self, rec: Option<Record>, ns: &str, id: RecordId, touched: &mut BTreeSet<String>, refresh: &mut BTreeSet<String>) {
         let slot = (ns.to_string(), id);
+        let now: Option<Placed> = rec
+            .filter(|r| self.filter.matches(r))
+            .map(|r| (self.order.key_of(&r), self.bucket.of(&self.key, &r)))
+            .filter(|(_, values)| !values.is_empty());
+        if let Some(now) = &now
+            && let Some(was) = self.placed.get(&slot)
+            && was == now
+        {
+            let member = (now.0.clone(), slot.0.clone(), id);
+            for v in now.1.keys() {
+                if self.members.get(v).and_then(|m| m.first()) == Some(&member) {
+                    refresh.insert(v.clone());
+                    touched.insert(v.clone());
+                }
+            }
+            return;
+        }
         if let Some((key, values)) = self.placed.remove(&slot) {
             let member = (key, slot.0.clone(), id);
             for (v, sort) in values {
@@ -400,6 +429,7 @@ impl GroupSet {
                         refresh.insert(v.clone());
                     }
                     m.remove(&member);
+                    self.moved += 1;
                     if m.is_empty() {
                         self.members.remove(&v);
                     }
@@ -418,14 +448,10 @@ impl GroupSet {
                 touched.insert(v);
             }
         }
-        let Some(r) = rec.filter(|r| self.filter.matches(r)) else { return };
-        let values = self.bucket.of(&self.key, &r);
-        if values.is_empty() {
-            return;
-        }
-        let key = self.order.key_of(&r);
+        let Some((key, values)) = now else { return };
         for (v, sort) in &values {
             self.members.entry(v.clone()).or_default().insert((key.clone(), slot.0.clone(), id));
+            self.moved += 1;
             *self.sorts.entry(v.clone()).or_default().entry(sort.clone()).or_default() += 1;
             touched.insert(v.clone());
         }
@@ -437,10 +463,16 @@ impl GroupSet {
     /// representative changed in place).
     fn update_group(&mut self, value: &str, force: bool, ops: &mut Vec<GroupOp>) {
         let now = self.group(value).zip(self.sort_of(value));
-        let old = self.listed.get(value).cloned().map(|s| {
-            let pos = self.search(&s, value).expect("a listed group is in `groups`");
-            (pos, s)
+        // A listed group sits in `groups` at its sort key; should that ever
+        // not hold, it is found by value, or taken as not listed (never a
+        // panic: a panic would break the view for every handle on it).
+        let old = self.listed.get(value).cloned().and_then(|s| {
+            let pos = self.search(&s, value).ok().or_else(|| self.groups.iter().position(|g| g.value == value));
+            Some((pos?, s))
         });
+        if old.is_none() {
+            self.listed.remove(value);
+        }
         match (old, now) {
             (None, None) => {}
             (Some((pos, _)), None) => {

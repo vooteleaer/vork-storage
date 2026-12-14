@@ -202,3 +202,53 @@ fn unreadable_record_rebuilds_and_resets() {
     assert!(!g.catch_up_reading(&st, read).unwrap(), "nothing new");
     assert_eq!(ops(&g, v), vec![]);
 }
+
+/// A change that keeps a record's groups and order key (a thumbnail,
+/// classify's `media.*`) moves no membership: nothing to tell for a member,
+/// a refetch (`Upsert` in place) for a representative.
+#[test]
+fn in_place_update_moves_no_member() {
+    let (_d, st) = store();
+    put(&st, rec(1, &[("album", s("x")), ("track", Value::Int(1))]));
+    put(&st, rec(2, &[("album", s("x")), ("track", Value::Int(2))]));
+    put(&st, rec(3, &[("album", s("y")), ("track", Value::Int(1))]));
+    let mut g = groups(&st, &["album"], "value", &["track"], false);
+    let before = g.groups.clone();
+    let moved = g.moved;
+    let v0 = g.version;
+    put(&st, rec(2, &[("album", s("x")), ("track", Value::Int(2)), ("thumb", s("t"))]));
+    assert!(!g.catch_up(&st).unwrap());
+    assert_eq!(g.version, v0);
+    assert_eq!(g.moved, moved, "a member that stays put isn't taken out and put back");
+    put(&st, rec(1, &[("album", s("x")), ("track", Value::Int(1)), ("thumb", s("t"))]));
+    assert!(g.catch_up(&st).unwrap());
+    assert_eq!(ops(&g, v0), vec![GroupOp::Upsert(0, Group { value: "x".into(), count: 2, first: id(1) })]);
+    assert_eq!(g.moved, moved);
+    assert_eq!(g.groups, before);
+}
+
+/// More changed records than the ring keeps: the groups are built anew
+/// without reading each one (clients reset anyway).
+#[test]
+fn more_changes_than_kept_rebuild_without_reading_each() {
+    let (_d, st) = store();
+    put(&st, rec(1, &[("genre", s("jazz"))]));
+    let mut g = groups(&st, &["genre"], "value", &[], false);
+    let v0 = g.version;
+    for i in 0..(vork_store::OPS_KEPT as u32 + 1) {
+        let mut r = rec(0, &[("genre", s(if i % 2 == 0 { "rock" } else { "jazz" }))]);
+        r.id[..4].copy_from_slice(&i.to_be_bytes());
+        r.id[4] = 0xAA;
+        put(&st, r);
+    }
+    let mut reads = 0;
+    assert!(g.catch_up_reading(&st, |ns, id| {
+        reads += 1;
+        st.get_record(ns, id)
+    })
+    .unwrap());
+    assert_eq!(reads, 0, "no record read one by one");
+    assert!(matches!(g.since(v0), Since::Reset));
+    assert_eq!(ops(&g, g.version), vec![]);
+    assert_eq!(counts(&g), vec![("jazz".into(), 129), ("rock".into(), 129)]);
+}
