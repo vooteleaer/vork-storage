@@ -260,14 +260,6 @@ fn put_int(out: &mut BTreeMap<String, Value>, key: &str, v: Option<i64>) {
     }
 }
 
-/// A whole number from an attribute; a text like `3/12` counts as 3.
-fn count(attrs: &BTreeMap<String, Value>, key: &str) -> Option<i64> {
-    match attrs.get(key)? {
-        Value::Str(s) => s.split('/').next()?.trim().parse().ok(),
-        v => number(v),
-    }
-}
-
 /// Whether a video is the owner's own: by its attributes or by how it is named
 /// and where it lies (`media.kind` is not read).
 fn personal(attrs: &BTreeMap<String, Value>, dirs: &[&str], stem: &str) -> bool {
@@ -285,8 +277,12 @@ fn file_keys(attrs: &BTreeMap<String, Value>, sheet: Option<&Sheet>, when: Optio
     let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
     let file = parts.last().copied().unwrap_or("");
     let dirs = &parts[..parts.len() - 1];
-    let Some(dot) = file.rfind('.') else { return };
-    let (stem, ext) = (&file[..dot], file[dot + 1..].to_lowercase());
+    let stem = file_stem(file);
+    if stem.len() == file.len() {
+        return;
+    }
+    let ext = file[stem.len() + 1..].to_lowercase();
+    let books = dirs.first().is_some_and(|d| d.to_lowercase() == "books");
     let attr_text = |k: &str| attrs.get(k).and_then(text).map(String::from);
 
     if VIDEO.contains(&ext.as_str()) {
@@ -316,10 +312,9 @@ fn file_keys(attrs: &BTreeMap<String, Value>, sheet: Option<&Sheet>, when: Optio
             put_str(out, "file.title", title);
             put_int(out, "file.year", year);
         }
-    } else if ext == "m4b" || (AUDIO.contains(&ext.as_str()) && dirs.first().is_some_and(|d| d.to_lowercase() == "books")) {
+    } else if ext == "m4b" || (AUDIO.contains(&ext.as_str()) && books) {
         put_str(out, "file.kind", "audiobook");
-        let skip = usize::from(dirs.first().is_some_and(|d| d.to_lowercase() == "books"));
-        let inner = &dirs[skip..];
+        let inner = &dirs[usize::from(books)..];
         let (name, folder_author) = match inner.len() {
             0 => (stem, None),
             1 if ext == "m4b" => (stem, Some(inner[0])),
@@ -333,7 +328,7 @@ fn file_keys(attrs: &BTreeMap<String, Value>, sheet: Option<&Sheet>, when: Optio
         };
         let (title, year) = title_year(name);
         put_str(out, "file.title", title);
-        put_int(out, "file.year", year.or_else(|| count(attrs, "audio.year")));
+        put_int(out, "file.year", year.or_else(|| attrs.get("audio.year").and_then(number)));
         if let Some(a) = author {
             put_str(out, "file.artist", a);
         }
@@ -357,12 +352,12 @@ fn file_keys(attrs: &BTreeMap<String, Value>, sheet: Option<&Sheet>, when: Optio
             put_str(out, "file.album", album);
             year = y;
         }
-        put_int(out, "file.year", year.or_else(|| count(attrs, "audio.year")));
+        put_int(out, "file.year", year.or_else(|| attrs.get("audio.year").and_then(number)));
         let tr = p.track.captures(stem);
         let title = attr_text("audio.title").or_else(|| tr.as_ref().map(|c| c[3].to_string()));
         put_str(out, "file.title", title.unwrap_or_else(|| stem.to_string()));
-        put_int(out, "file.track", count(attrs, "audio.track").or_else(|| tr.as_ref().and_then(|c| c[2].parse().ok())));
-        put_int(out, "file.disc", count(attrs, "audio.disc").or_else(|| tr.as_ref().and_then(|c| c.get(1)).and_then(|m| m.as_str().parse().ok())));
+        put_int(out, "file.track", attrs.get("audio.track").and_then(number).or_else(|| tr.as_ref().and_then(|c| c[2].parse().ok())));
+        put_int(out, "file.disc", attrs.get("audio.disc").and_then(number).or_else(|| tr.as_ref().and_then(|c| c.get(1)).and_then(|m| m.as_str().parse().ok())));
         if let Some(Value::Str(album)) = out.get("file.album") {
             let artist = match out.get("file.artist") {
                 Some(Value::Str(a)) => sort_form(a),

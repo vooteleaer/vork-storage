@@ -143,6 +143,52 @@
       "derived": {"file.kind": "audiobook", "file.title": "The Hobbit", "file.year": 1937, "file.artist": "Tolkien", "sort.title": "hobbit", "sort.artist": "tolkien", "find": ["1937", "hobbit", "the", "tolkien"], "derived": 1}
     },
     {
+      "name": "integer track tag",
+      "attrs": {"path": "/Music/Solo/Tune.mp3", "audio.track": 3},
+      "derived": {"file.kind": "music", "file.album": "Solo", "file.title": "Tune", "file.track": 3, "audio.albumkey": "\u001fsolo\u001f", "sort.title": "tune", "sort.album": "solo", "find": ["solo", "tune"], "derived": 1}
+    },
+    {
+      "name": "track tag as 3/12 is not a number: absent, the name has none",
+      "attrs": {"path": "/Music/Solo/Tune.mp3", "audio.track": "3/12"},
+      "derived": {"file.kind": "music", "file.album": "Solo", "file.title": "Tune", "audio.albumkey": "\u001fsolo\u001f", "sort.title": "tune", "sort.album": "solo", "find": ["solo", "tune"], "derived": 1}
+    },
+    {
+      "name": "track tag as 3/12 falls back to the name's track",
+      "attrs": {"path": "/Music/Solo/07 Tune.mp3", "audio.track": "3/12"},
+      "derived": {"file.kind": "music", "file.album": "Solo", "file.title": "Tune", "file.track": 7, "audio.albumkey": "\u001fsolo\u001f", "sort.title": "tune", "sort.album": "solo", "find": ["07", "solo", "tune"], "derived": 1}
+    },
+    {
+      "name": "episode with the season folder first: series from the fallback (that folder)",
+      "attrs": {"path": "/Season 1/Show - S01E02.mkv"},
+      "derived": {"file.kind": "episode", "file.series": "Season 1", "file.season": 1, "file.episode": 2, "find": ["s01e02", "season", "show"], "derived": 1}
+    },
+    {
+      "name": "movie with fewer than two folders is named by its stem",
+      "attrs": {"path": "/Movies/Heat.mkv"},
+      "derived": {"file.kind": "movie", "file.title": "Heat", "sort.title": "heat", "find": ["heat"], "derived": 1}
+    },
+    {
+      "name": "audiobook with one folder, not m4b: title from the folder, no author",
+      "attrs": {"path": "/Books/The Hobbit/part 01.mp3"},
+      "derived": {"file.kind": "audiobook", "file.title": "The Hobbit", "sort.title": "hobbit", "find": ["01", "hobbit", "part", "the"], "derived": 1}
+    },
+    {
+      "name": "audiobook with one folder takes the author from audio.artist",
+      "attrs": {"path": "/Books/The Hobbit/part 01.mp3", "audio.artist": "Tolkien"},
+      "derived": {"file.kind": "audiobook", "file.title": "The Hobbit", "file.artist": "Tolkien", "sort.title": "hobbit", "sort.artist": "tolkien", "find": ["01", "hobbit", "part", "the", "tolkien"], "derived": 1}
+    },
+    {
+      "name": "music in fewer than three folders without artist tags has no artist",
+      "attrs": {"path": "/Music/Album/Song.flac"},
+      "derived": {"file.kind": "music", "file.album": "Album", "file.title": "Song", "audio.albumkey": "\u001falbum\u001f", "sort.title": "song", "sort.album": "album", "find": ["album", "song"], "derived": 1}
+    },
+    {
+      "name": "the sheet's performer wins over the folder name and tags",
+      "attrs": {"path": "/Music/Various/Finisterre XXV/Disc.flac", "audio.artist": "Someone"},
+      "sheet": {"title": "Finisterre XXV", "performer": "Finisterre"},
+      "derived": {"file.kind": "music", "file.artist": "Finisterre", "file.album": "Finisterre XXV", "file.title": "Disc", "audio.albumkey": "finisterre\u001ffinisterre xxv\u001f", "sort.title": "disc", "sort.artist": "finisterre", "sort.album": "finisterre xxv", "find": ["disc", "finisterre", "someone", "xxv"], "derived": 1}
+    },
+    {
       "name": "nothing to derive",
       "attrs": {"size": 10},
       "derived": {}
