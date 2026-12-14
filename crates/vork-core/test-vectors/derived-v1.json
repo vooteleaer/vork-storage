@@ -1,0 +1,90 @@
+{
+  "about": "Derived keys v1 (ADR-0041 decisions 4 and 5): general keys only (when, find, sort.title, sort.name, cell.*, phone.norm, email.norm, derived). Hand-written from the rules in the plan; the cell values were computed with a separate Python one-liner of the Web Mercator formula. attrs/derived: string, integer, or array of strings; geo is [lat, lon] numbers.",
+  "cases": [
+    {
+      "name": "taken string and file name",
+      "attrs": {"taken": "2023-12-01T12:34:56", "path": "/2023/12/IMG_1.jpg"},
+      "derived": {"when": "2023-12-01T12:34:56", "find": ["img"], "derived": 1}
+    },
+    {
+      "name": "EXIF colons are not a date, mtime in milliseconds",
+      "attrs": {"taken": "2023:12:01 12:34", "mtime": 1700000000000},
+      "derived": {"when": "2023-11-14T22:13:20", "derived": 1}
+    },
+    {
+      "name": "mtime in seconds",
+      "attrs": {"mtime": 1700000000},
+      "derived": {"when": "2023-11-14T22:13:20", "derived": 1}
+    },
+    {
+      "name": "taken with space, no seconds, zone dropped",
+      "attrs": {"taken": "2021-07-04 09:05+02:00"},
+      "derived": {"when": "2021-07-04T09:05:00", "derived": 1}
+    },
+    {
+      "name": "taken with fraction dropped",
+      "attrs": {"taken": "2021-07-04T09:05:06.789Z"},
+      "derived": {"when": "2021-07-04T09:05:06", "derived": 1}
+    },
+    {
+      "name": "mtime zero is 1970",
+      "attrs": {"mtime": 0},
+      "derived": {"when": "1970-01-01T00:00:00", "derived": 1}
+    },
+    {
+      "name": "year out of range gives no when",
+      "attrs": {"mtime": 99999999999},
+      "derived": {}
+    },
+    {
+      "name": "name with article and foreign letter",
+      "attrs": {"name": "The Õnne Kohvik", "path": "/x/The Õnne Kohvik.txt"},
+      "derived": {"sort.name": "õnne kohvik", "find": ["kohvik", "onne", "the", "õnne"], "derived": 1}
+    },
+    {
+      "name": "contact",
+      "attrs": {"given": "Mīchel", "family": "Rebane", "phone": "+372 5551 2345", "phone:work": ["8 5551 2345", "12"], "email": " Mi@X.ee "},
+      "derived": {"sort.name": "mīchel rebane", "phone.norm": ["55512345"], "email.norm": ["mi@x.ee"], "find": ["michel", "mīchel", "rebane"], "derived": 1}
+    },
+    {
+      "name": "email without at sign is dropped",
+      "attrs": {"email": "nobody", "email:home": "A@b.c"},
+      "derived": {"email.norm": ["a@b.c"], "derived": 1}
+    },
+    {
+      "name": "tile cells",
+      "attrs": {"geo": [59.437, 24.7536]},
+      "derived": {"cell.4": "4/9/4", "cell.8": "8/145/75", "cell.12": "12/2329/1202", "cell.16": "16/37274/19234", "derived": 1}
+    },
+    {
+      "name": "tile cells from integers",
+      "attrs": {"geo": [0, 0]},
+      "derived": {"cell.4": "4/8/8", "cell.8": "8/128/128", "cell.12": "12/2048/2048", "cell.16": "16/32768/32768", "derived": 1}
+    },
+    {
+      "name": "latitude out of range",
+      "attrs": {"geo": [95.0, 10.0]},
+      "derived": {}
+    },
+    {
+      "name": "title priority and sort form",
+      "attrs": {"media.title": "The Matrix", "title": "x"},
+      "derived": {"sort.title": "matrix", "find": ["matrix", "the"], "derived": 1}
+    },
+    {
+      "name": "article alone stays, one-letter words dropped",
+      "attrs": {"title": "The"},
+      "derived": {"sort.title": "the", "find": ["the"], "derived": 1}
+    },
+    {
+      "name": "a and punctuation",
+      "attrs": {"title": "A  Day, A Night!"},
+      "derived": {"sort.title": "day, a night!", "find": ["day", "night"], "derived": 1}
+    },
+    {
+      "name": "nothing to derive",
+      "attrs": {"size": 10},
+      "derived": {}
+    }
+  ]
+}

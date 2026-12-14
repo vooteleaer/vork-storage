@@ -10,6 +10,7 @@ pub mod checkpoint;
 pub mod chunk;
 pub mod chunker;
 pub mod cid;
+pub mod derived;
 pub mod index;
 pub mod invite;
 pub mod keywrap;
