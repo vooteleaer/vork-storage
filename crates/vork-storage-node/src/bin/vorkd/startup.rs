@@ -39,6 +39,19 @@ pub fn replay_on_load(lazy: bool, from_start: bool, needs_history: bool, replaye
     lazy && !from_start && !needs_history && !replayed
 }
 
+/// Whether a peer's checkpoint and this node's disagree (ADR-0042,
+/// "Repair"): at the same frontier, every node makes the same checkpoint,
+/// so a different one (its state root, or its control part) means one of
+/// them is wrong. At different frontiers they can't be compared.
+pub fn checkpoints_disagree(own: &vork_core::checkpoint::Checkpoint, theirs: &vork_core::checkpoint::Checkpoint) -> bool {
+    let frontier = |c: &vork_core::checkpoint::Checkpoint| {
+        let mut f = c.frontier.clone();
+        f.sort_by_key(|f| f.writer);
+        f
+    };
+    frontier(own) == frontier(theirs) && (own.state != theirs.state || own.control != theirs.control || own.high != theirs.high)
+}
+
 /// One at a time per library: a second caller for the same library waits
 /// for the first to finish (it then finds the work done), callers for other
 /// libraries don't wait. The storage app asked for each library's summary
@@ -372,5 +385,26 @@ mod tests {
         assert!(!lazy_checkpoints(false, false, 276, false));
         assert!(!lazy_checkpoints(false, true, 0, false));
         assert!(!lazy_checkpoints(false, true, 276, true));
+    }
+
+    fn checkpoint(frontier_seq: u64, root: u8) -> vork_core::checkpoint::Checkpoint {
+        use vork_core::{checkpoint::Frontier, Cid, Seed};
+        vork_core::checkpoint::Checkpoint {
+            control: Vec::new(),
+            frontier: vec![Frontier { writer: [1; 32], seq: frontier_seq, time_ms: 10, commit: Cid::of(&frontier_seq.to_be_bytes()) }],
+            high: None,
+            state: Some((Cid::of(&[root]), Seed([root; 32]))),
+        }
+    }
+
+    #[test]
+    fn checkpoints_at_one_frontier_with_different_roots_disagree() {
+        assert!(checkpoints_disagree(&checkpoint(5, 1), &checkpoint(5, 2)));
+    }
+
+    #[test]
+    fn checkpoints_with_the_same_root_or_at_different_frontiers_agree() {
+        assert!(!checkpoints_disagree(&checkpoint(5, 1), &checkpoint(5, 1)));
+        assert!(!checkpoints_disagree(&checkpoint(5, 1), &checkpoint(6, 2)));
     }
 }

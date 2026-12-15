@@ -528,7 +528,7 @@ fn upgrade_builds_from_a_checkpoint_and_commits() {
     }
     assert_eq!(st.records("lib").unwrap(), checkpoint.records(), "the shadow is not visible");
     let accepted = BTreeMap::from([(WRITER, (3, T0 + 1))]);
-    let swap = vork_store::Swap { applied: applied_points(&all), accepted: accepted.clone(), from_start: true, replayed: false, keep_view: false, needs_history: false };
+    let swap = vork_store::Swap { applied: applied_points(&all), accepted: accepted.clone(), from_start: true, replayed: false, keep_view: false, needs_history: false, refresh_held: false };
     st.swap_in_as("lib", generation, &control, swap).unwrap();
     let meta = st.merge_meta("lib").unwrap().unwrap();
     assert_eq!((meta.generation, meta.building), (generation, None));
@@ -648,6 +648,136 @@ fn a_shadow_batch_stops_at_its_deadline() {
     st.swap_in_as("lib", g, &control, vork_store::Swap { applied: applied_points(&commits), ..Default::default() }).unwrap();
     while st.reconcile_view("lib", 1000).unwrap() > 0 {}
     assert_eq!(st.records("lib").unwrap(), built(&commits));
+}
+
+/// Chunks in memory, for a checkpoint's tree.
+#[derive(Default)]
+struct Mem(BTreeMap<Cid, Vec<u8>>);
+
+impl vork_core::manifest::Store for Mem {
+    type Error = std::convert::Infallible;
+    fn put(&mut self, cid: Cid, ct: Vec<u8>) -> Result<(), Self::Error> {
+        self.0.insert(cid, ct);
+        Ok(())
+    }
+    fn get(&self, cid: &Cid) -> Result<Option<Vec<u8>>, Self::Error> {
+        Ok(self.0.get(cid).cloned())
+    }
+}
+
+/// ADR-0042 §6: a checkpoint streamed from `STATE` (after `prune_state`
+/// with the frontier's reach) is the one `Checkpoint::save` makes from the
+/// whole `State` for the same history, byte for byte, tree and all.
+#[test]
+fn checkpoint_from_state_matches_the_old_one() {
+    use vork_core::checkpoint::{state_secret, Checkpoint, Frontier};
+    let dir = tempfile::tempdir().unwrap();
+    let st = store(dir.path());
+    let commits = history(14, 1_500, 200, 5, T0);
+    let mut control = new_control();
+    apply_all(&st, "lib", &mut control, &commits);
+    let frontier: Vec<Frontier> =
+        applied_points(&commits).into_iter().map(|(writer, (seq, time_ms, commit))| Frontier { writer, seq, time_ms, commit }).collect();
+    let reach: Vec<(WriterKey, u64, u64)> = frontier.iter().map(|f| (f.writer, f.seq, f.time_ms)).collect();
+    let secret = state_secret(&[9; 32]);
+
+    let now = commits.iter().map(|(_, c, _)| c.time_ms).max().unwrap() + 1;
+    let mut old_chunks = Mem::default();
+    let old = Checkpoint::save(&mut old_chunks, &secret, &State::build(&CREATOR, &chains(&commits), now), frontier.clone()).unwrap();
+
+    let pruned = st.prune_state("lib", &reach).unwrap();
+    assert!(pruned > 0, "the history leaves tombstones to prune");
+    let mut chunks = Mem::default();
+    let stored = Control::decode(&CREATOR, &st.merge_meta("lib").unwrap().unwrap().control).unwrap();
+    let made = st.stream_state("lib", |entries| Checkpoint::save_streamed(&mut chunks, &secret, &stored, frontier, entries)).unwrap().unwrap();
+    assert!(old.state.is_some());
+    assert!(made.encode() == old.encode(), "the checkpoint differs from the whole state's");
+    assert!(chunks.0 == old_chunks.0, "the trees differ");
+}
+
+/// A stream stops at an entry that won't decode, and says which.
+#[test]
+fn a_damaged_entry_stops_the_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = store(dir.path());
+    let commits = history(15, 100, 20, 3, T0);
+    let mut control = new_control();
+    apply_all(&st, "lib", &mut control, &commits);
+    let victim = st.records("lib").unwrap()[2].id;
+    st.damage_state_entry("lib", &victim).unwrap();
+    let mut seen = 0;
+    let out = st.stream_state("lib", |entries| entries.for_each(|_| seen += 1));
+    assert!(matches!(out, Err(vork_store::StoreError::Damaged { id, .. }) if id == victim), "{out:?}");
+    assert!(seen < st.records("lib").unwrap().len());
+}
+
+/// ADR-0042 §13: a leaf fetched late (older than a commit applied since)
+/// joins field by field: the commit's fields stay, the leaf's others come.
+#[test]
+fn late_leaves_join_without_losing_newer_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = store(dir.path());
+    let c = WriterCommit { seq: 1, time_ms: T0 + 200, ops: vec![Op::Set(id(1), "a".into(), Value::Int(1))] };
+    let mut control = new_control();
+    apply_all(&st, "lib", &mut control, &[(CREATOR, Arc::new(c), Cid::of(b"1"))]);
+    let old = (T0 + 100, CREATOR, 9, 0);
+    let leaf = StampedRecord {
+        fields: BTreeMap::from([("a".to_string(), (old, Some(Value::Int(0)))), ("b".to_string(), (old, Some(Value::Int(2))))]),
+        live: Some(old),
+        ..Default::default()
+    };
+    st.join_state("lib", [(id(1), leaf)].into_iter()).unwrap();
+    let r = st.get_record("lib", &id(1)).unwrap().unwrap();
+    assert_eq!(r.attrs["a"], Value::Int(1), "the commit's field stays");
+    assert_eq!(r.attrs["b"], Value::Int(2), "the leaf's other field comes");
+    assert_eq!(st.state_record("lib", &id(1)).unwrap().unwrap().fields["a"].0 .0, T0 + 200);
+}
+
+/// A lazily held library's state set to a newer checkpoint's point: its
+/// control part and applied points, in one transaction, nothing else.
+#[test]
+fn a_merge_point_is_set_with_nothing_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = store(dir.path());
+    let commits = history(16, 50, 10, 3, T0);
+    let mut control = new_control();
+    apply_all(&st, "lib", &mut control, &commits[..20]);
+    let (records, generation) = (st.records("lib").unwrap(), st.merge_meta("lib").unwrap().unwrap().generation);
+    let all: Vec<(WriterKey, &WriterCommit)> = commits.iter().map(|(w, c, _)| (*w, &**c)).collect();
+    let newer = Control::new(&CREATOR, vork_core::merge::split_commits(&all).0, None);
+    let accepted = BTreeMap::from([(WRITER, (1, T0))]);
+    st.set_merge_point("lib", &newer, applied_points(&commits), accepted.clone()).unwrap();
+    let meta = st.merge_meta("lib").unwrap().unwrap();
+    assert_eq!(meta.control, newer.encode());
+    assert_eq!(meta.applied, applied_points(&commits));
+    assert_eq!(meta.accepted, accepted);
+    assert_eq!(meta.generation, generation);
+    assert_eq!(st.records("lib").unwrap(), records);
+}
+
+/// A lazily held library's swap from a checkpoint's leaves held here
+/// (`refresh_held`): the records whose state is held are brought in line,
+/// the others' view (leaves not held) is kept.
+#[test]
+fn a_lazy_swap_brings_held_records_in_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = store(dir.path());
+    let c = WriterCommit { seq: 1, time_ms: T0, ops: vec![Op::Set(id(1), "a".into(), Value::Int(1)), Op::Set(id(2), "a".into(), Value::Int(2))] };
+    let mut control = new_control();
+    apply_all(&st, "lib", &mut control, &[(CREATOR, Arc::new(c), Cid::of(b"1"))]);
+    let count = st.change_count("lib").unwrap();
+    let newer = (T0 + 50, CREATOR, 2, 0);
+    let leaf = StampedRecord { fields: BTreeMap::from([("a".to_string(), (newer, Some(Value::Int(10))))]), live: Some(newer), ..Default::default() };
+    let generation = st.begin_shadow("lib").unwrap();
+    st.join_into_shadow("lib", generation, [(id(1), leaf), (id(3), StampedRecord { live: Some(newer), ..Default::default() })].into_iter()).unwrap();
+    let swap = vork_store::Swap { keep_view: true, refresh_held: true, ..Default::default() };
+    st.swap_in_as("lib", generation, &control, swap).unwrap();
+    while st.reconcile_view("lib", 1).unwrap() > 0 {}
+    assert_eq!(st.get_record("lib", &id(1)).unwrap().unwrap().attrs["a"], Value::Int(10), "a held record is in line");
+    assert!(st.get_record("lib", &id(3)).unwrap().is_some(), "a held record new to the view comes");
+    assert_eq!(st.get_record("lib", &id(2)).unwrap().unwrap().attrs["a"], Value::Int(2), "one not held keeps its view");
+    let (_, logged) = st.changes_since("lib", count).unwrap();
+    assert_eq!(logged, Some(vec![id(1), id(3)]));
 }
 
 #[test]

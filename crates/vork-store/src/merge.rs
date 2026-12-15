@@ -88,6 +88,10 @@ pub struct Swap {
     /// [`SlabStore::swap_in_keeping_view`]; a partial state kept while the
     /// history comes).
     pub keep_view: bool,
+    /// With `keep_view`: the records whose state is in the new generation
+    /// (a lazily held library's leaves held here, each exact) are still
+    /// brought in line; only the others' view is left as it is.
+    pub refresh_held: bool,
     /// The library still lacks the history before its checkpoint (see
     /// [`MergeMeta::needs_history`]): false, the rebuild that waited for it.
     pub needs_history: bool,
@@ -127,6 +131,9 @@ enum Walk {
     Idle,
     /// Under way, from this record on (`None`: from the first).
     From(Option<RecordId>),
+    /// Under way like `From`, over the records whose state is held only
+    /// (a lazily held library: the others' view stays).
+    Held(Option<RecordId>),
 }
 
 const META_VERSION: u8 = 4;
@@ -134,7 +141,7 @@ const META_VERSION: u8 = 4;
 impl Meta {
     /// ```text
     /// 2 | creator? (flag, 32) | generation u32 | building? (flag, u32) | needs_history u8
-    ///   | from_start u8 (from version 2) | replayed u8 (from version 3) | ignored_data u64 | building_ignored u64 | walk (0 idle | 1 from start | 2, id 16)
+    ///   | from_start u8 (from version 2) | replayed u8 (from version 3) | ignored_data u64 | building_ignored u64 | walk (0 idle | 1 from start | 2, id 16 | 3 held from start | 4, id 16)
     ///   | applied: count u32, { writer 32, seq u64, time u64, cid 33 }…
     ///   | accepted (from version 4): count u32, { writer 32, seq u64, time u64 }… | control (rest)
     /// ```
@@ -161,6 +168,11 @@ impl Meta {
             Walk::From(None) => out.push(1),
             Walk::From(Some(id)) => {
                 out.push(2);
+                out.extend_from_slice(&id);
+            }
+            Walk::Held(None) => out.push(3),
+            Walk::Held(Some(id)) => {
+                out.push(4);
                 out.extend_from_slice(&id);
             }
         }
@@ -213,6 +225,8 @@ impl Meta {
             0 => Walk::Idle,
             1 => Walk::From(None),
             2 => Walk::From(Some(take(16)?.try_into().ok()?)),
+            3 => Walk::Held(None),
+            4 => Walk::Held(Some(take(16)?.try_into().ok()?)),
             _ => return None,
         };
         let n = u32::from_be_bytes(take(4)?.try_into().ok()?);
@@ -600,7 +614,11 @@ impl SlabStore {
     /// the history before its checkpoint. A crash
     /// leaves either the old state with its meta or the new with its own.
     pub fn swap_in_as(&self, ns: &str, generation: u32, control: &Control, swap: Swap) -> Result<(), StoreError> {
-        let walk = if swap.keep_view { Walk::Idle } else { Walk::From(None) };
+        let walk = match (swap.keep_view, swap.refresh_held) {
+            (false, _) => Walk::From(None),
+            (true, false) => Walk::Idle,
+            (true, true) => Walk::Held(None),
+        };
         let applied = swap.applied.clone();
         self.swap(ns, generation, control, applied, walk, Some(swap))
     }
@@ -663,7 +681,12 @@ impl SlabStore {
             }
             done += stale.len();
         }
-        let Walk::From(from) = meta.walk else {
+        let (from, held_only) = match meta.walk {
+            Walk::From(from) => (from, false),
+            Walk::Held(from) => (from, true),
+            Walk::Idle => (None, false),
+        };
+        if meta.walk == Walk::Idle {
             if done > 0 {
                 w.commit()?;
             }
@@ -713,9 +736,14 @@ impl SlabStore {
                     (Some(a), None) | (None, Some(a)) => a,
                 };
                 if done + compared >= max || (compared > 0 && Instant::now() >= deadline) {
-                    break Walk::From(Some(id));
+                    break if held_only { Walk::Held(Some(id)) } else { Walk::From(Some(id)) };
                 }
                 compared += 1;
+                if held_only && s_id != Some(id) {
+                    // Its state isn't held here: its view stays.
+                    r_it.next().expect("peeked")?;
+                    continue;
+                }
                 let want = if s_id == Some(id) {
                     let (_, v) = s_it.next().expect("peeked")?;
                     let r = StampedRecord::decode(v.value()).map_err(|_| StoreError::Damaged { ns: ns.to_string(), id })?;
@@ -811,6 +839,70 @@ impl SlabStore {
                 break;
             }
         }
+        Ok(())
+    }
+
+    /// Gives `f` library `ns`'s current state as an iterator, tombstones
+    /// included, in id order, read an entry at a time from one read
+    /// transaction (a checkpoint streams it into its tree, ADR-0042 §6). An
+    /// entry that won't decode ends the iterator, and the call answers
+    /// [`StoreError::Damaged`] for it, whatever `f` made.
+    pub fn stream_state<T>(&self, ns: &str, f: impl FnOnce(&mut dyn Iterator<Item = (RecordId, StampedRecord)>) -> T) -> Result<T, StoreError> {
+        let r = self.db.begin_read()?;
+        let generation = read_meta(&r.open_table(NS_MERGE)?, ns)?.map_or(0, |m| m.public.generation);
+        let gp = generation_prefix(ns, generation);
+        let table = r.open_table(STATE)?;
+        let mut failed: Option<StoreError> = None;
+        let mut range = table.range(gp.as_slice()..after(&gp).as_slice())?;
+        let mut entries = std::iter::from_fn(|| {
+            if failed.is_some() {
+                return None;
+            }
+            let e = match range.next()? {
+                Ok(e) => e,
+                Err(e) => {
+                    failed = Some(e.into());
+                    return None;
+                }
+            };
+            let (k, v) = e;
+            let Ok(id) = RecordId::try_from(&k.value()[gp.len()..]) else {
+                failed = Some(invalid(format!("library {ns} has a malformed state key")));
+                return None;
+            };
+            match StampedRecord::decode(v.value()) {
+                Ok(rec) => Some((id, rec)),
+                Err(_) => {
+                    failed = Some(StoreError::Damaged { ns: ns.to_string(), id });
+                    None
+                }
+            }
+        });
+        let out = f(&mut entries);
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(out),
+        }
+    }
+
+    /// Sets library `ns`'s control part, applied points and last accepted
+    /// times (a lazily held library joined to a newer checkpoint's records,
+    /// ADR-0042 §13), in one transaction; its state and view are left.
+    pub fn set_merge_point(
+        &self,
+        ns: &str,
+        control: &Control,
+        applied: BTreeMap<WriterKey, (u64, u64, Cid)>,
+        accepted: BTreeMap<WriterKey, (u64, u64)>,
+    ) -> Result<(), StoreError> {
+        let w = self.write()?;
+        let mut meta = meta_in(&w, ns)?.unwrap_or_default();
+        meta.public.control = control.encode();
+        meta.public.applied = applied;
+        meta.public.accepted = accepted;
+        meta.creator = Some(*control.creator());
+        write_meta(&w, ns, &meta)?;
+        w.commit()?;
         Ok(())
     }
 

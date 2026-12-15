@@ -1167,6 +1167,9 @@ struct Daemon {
     publishing: tokio::sync::Mutex<()>,
     /// The checkpoint each library's published blind index describes.
     indexed: Mutex<HashMap<String, Cid>>,
+    /// Peers' checkpoints that disagreed with this node's own, by library,
+    /// peer and frontier (ADR-0042, "Repair").
+    checkpoint_checks: Mutex<HashMap<PeerCheckKey, PeerCheck>>,
     /// Links this node has identified itself on.
     identified: Mutex<std::collections::HashSet<LinkId>>,
     /// Derives per-lease signing keys (prototype: one library per store).
@@ -2360,6 +2363,7 @@ fn new_daemon(store: Arc<SlabStore>, net: Net, dest_hash: vork_storage_net::node
         identity_hash: <sha2::Sha256 as sha2::Digest>::digest(lease::identity_public(identity_bytes))[..16].try_into().unwrap(),
         identified: Mutex::new(std::collections::HashSet::new()),
         indexed: Mutex::new(HashMap::new()),
+        checkpoint_checks: Mutex::new(HashMap::new()),
         publishing: tokio::sync::Mutex::new(()),
         namespace_key: namespace_key(&store),
         lease_term: args.lease_term,
@@ -4864,12 +4868,12 @@ async fn hold_records_if_small(d: &Daemon, ns: &str) -> Result<(), String> {
     }
     d.store.set_ns_lazy(ns, false).map_err(|e| e.to_string())?;
     let link = match d.store.ns_peers(ns).map_err(|e| e.to_string())?.first() {
-        Some(p) => d.link_to(p).await.ok(),
+        Some(p) => d.link_to(p).await.ok().map(|l| (*p, l)),
         None => None,
     };
     // Every node of the state is here: the checkpoint loads without a peer.
     let installed = match link {
-        Some(link) => install_checkpoint(d, ns, link, &file).await,
+        Some((peer, link)) => install_checkpoint(d, ns, &peer, link, &file).await,
         None => Err("no peer".into()),
     };
     if let Err(e) = installed {
@@ -5044,7 +5048,7 @@ async fn sync_ns(d: &Daemon, ns: &str) -> Result<(), String> {
                 searched.insert(w);
             }
             if let Some(cp) = got.checkpoint {
-                if let Err(e) = install_checkpoint(d, ns, link, &cp).await {
+                if let Err(e) = install_checkpoint(d, ns, &peer, link, &cp).await {
                     eprintln!("library {ns}: checkpoint {cp} from <{}>: {e}", hex(&peer));
                     searched.remove(&w);
                     continue;
@@ -5070,7 +5074,7 @@ async fn sync_ns(d: &Daemon, ns: &str) -> Result<(), String> {
             changed = true;
         }
         if lazy && !seeking && !advanced {
-            match advance_lazy(d, ns, link).await {
+            match advance_lazy(d, ns, &peer, link).await {
                 Ok(Some(file)) => {
                     println!("library {ns}: moved to a newer checkpoint, {file} (held lazily: none of its own)");
                     advanced = true;
@@ -5382,9 +5386,11 @@ fn local_ops(d: &Daemon, root: &FileRef) -> Option<OpsFile> {
     manifest::read_all(&*d.store, root).ok().filter(|b| OpsFile::is_ops(b)).and_then(|b| OpsFile::decode(&b).ok())
 }
 
-/// Takes a fetched checkpoint as this node's starting point: fetches its
-/// state tree, checks that it loads, keeps it and resumes from it.
-async fn install_checkpoint(d: &Daemon, ns: &str, link: LinkId, file: &FileRef) -> Result<(), String> {
+/// Takes a fetched checkpoint (from `peer`, over `link`) as this node's
+/// starting point: fetches its state tree, checks that it loads, keeps it
+/// and resumes from it. Not one that disagrees with this node's own at the
+/// same frontier (ADR-0042, "Repair": the library is rebuilt instead).
+async fn install_checkpoint(d: &Daemon, ns: &str, peer: &PeerId, link: LinkId, file: &FileRef) -> Result<(), String> {
     // Called outside a sync too: its progress goes with it.
     let _progress = ProgressDone(d, ns);
     if d.store.ns_info(ns).map_err(|e| e.to_string())?.is_none() {
@@ -5393,6 +5399,9 @@ async fn install_checkpoint(d: &Daemon, ns: &str, link: LinkId, file: &FileRef) 
     let cp = manifest::read_all(&*d.store, file)
         .map_err(|e| e.to_string())
         .and_then(|b| Checkpoint::decode(&b).map_err(|e| e.to_string()))?;
+    if peer_checkpoint_differs(d, ns, peer, &cp) {
+        return Err("it differs from this node's own at the same frontier".into());
+    }
     let lazy = d.store.ns_lazy(ns).map_err(|e| e.to_string())?;
     if let Some(root) = cp.state.filter(|_| !lazy) {
         // The tree's parts come a level at a time: the total grows to the
@@ -5415,14 +5424,7 @@ async fn install_checkpoint(d: &Daemon, ns: &str, link: LinkId, file: &FileRef) 
         }
     }
     progress(d, ns, "Reading its records", 0, None);
-    {
-        // Its state becomes the library's (it's checked to load on the way).
-        let mut turn = d.merging.enter(ns);
-        let arc = ns_entry(d, ns);
-        if !reset_from_checkpoint(d, ns, &arc, &mut turn, &cp, false)? {
-            return Err("checkpoint doesn't load".into());
-        }
-    }
+    take_checkpoint(d, ns, &cp)?;
     let chunks = if lazy { manifest_chunks(&d.store, file)? } else { file_chunks(&d.store, file)? };
     for (c, _) in &chunks {
         if let Some(t) = d.store.tier(c).map_err(|e| e.to_string())? {
@@ -5432,6 +5434,154 @@ async fn install_checkpoint(d: &Daemon, ns: &str, link: LinkId, file: &FileRef) 
     d.store.register_serving(&chunks).map_err(|e| e.to_string())?;
     d.store.set_ns_checkpoint(ns, file).map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// Makes checkpoint `cp` (its tree, or a lazily held library's leaves of
+/// it, here) library `ns`'s state. A whole library's is built aside and
+/// swapped in (ADR-0042 §11). A lazily held library joins the records of
+/// the leaves held here into its state, field by field by stamp, their view
+/// with them (§13); one whose state may hold what the checkpoint's control
+/// undoes (it waits for a newer checkpoint, or the two control parts aren't
+/// each newer than the other's data) starts from those leaves alone, their
+/// records' view brought in line and the rest kept.
+fn take_checkpoint(d: &Daemon, ns: &str, cp: &Checkpoint) -> Result<(), String> {
+    let mut turn = d.merging.enter(ns);
+    let arc = ns_entry(d, ns);
+    let lazy = d.store.ns_lazy(ns).map_err(|e| e.to_string())?;
+    if lazy && arc.lock().unwrap().control.is_none() && d.store.merge_meta(ns).map_err(|e| e.to_string())?.is_some() {
+        load_merge(d, ns, &arc, &mut turn)?;
+    }
+    let joinable = {
+        let e = arc.lock().unwrap();
+        let me = std::thread::current().id();
+        lazy && !e.awaiting_checkpoint && e.building.is_none_or(|t| t == me) && e.control.as_ref().is_some_and(|c| control_joins(c, cp))
+    };
+    if !joinable {
+        // Its state becomes the library's (it's checked to load on the way).
+        if !reset_from_checkpoint(d, ns, &arc, &mut turn, cp, false)? {
+            return Err("checkpoint doesn't load".into());
+        }
+        return Ok(());
+    }
+    let mut joined: Result<u64, String> = Ok(0);
+    let mut buf: Vec<(RecordId, vork_core::ops::StampedRecord)> = Vec::new();
+    let read = cp.for_each_present(&*d.store, |id, r| {
+        buf.push((id, r));
+        if buf.len() >= JOIN_BATCH && joined.is_ok() {
+            joined = d.store.join_state(ns, buf.drain(..)).map_err(|e| e.to_string());
+            turn.yield_to_waiters();
+        }
+    });
+    if let Err(e) = read {
+        return Err(format!("checkpoint doesn't load: {e}"));
+    }
+    joined?;
+    let count = d.store.join_state(ns, buf.into_iter()).map_err(|e| e.to_string())?;
+    // Its control part and frontier join this state's: each writer is
+    // applied up to the further of the two.
+    let (control, applied, accepted) = {
+        let e = arc.lock().unwrap();
+        let ours = e.control.as_ref().expect("loaded");
+        let mut ops: Vec<(vork_core::ops::Stamp, Op)> = ours.control().to_vec();
+        let known: std::collections::HashSet<vork_core::ops::Stamp> = ops.iter().map(|(s, _)| *s).collect();
+        ops.extend(cp.control.iter().filter(|(s, _)| !known.contains(s)).cloned());
+        let control = Control::new(ours.creator(), ops, ours.high().max(cp.high));
+        let mut applied: std::collections::BTreeMap<[u8; 32], (u64, u64, Cid)> = e.applied.iter().map(|(w, a)| (*w, *a)).collect();
+        let mut accepted: std::collections::BTreeMap<[u8; 32], (u64, u64)> = e.accepted.iter().map(|(w, a)| (*w, *a)).collect();
+        for f in &cp.frontier {
+            if applied.get(&f.writer).is_none_or(|a| a.0 < f.seq) {
+                applied.insert(f.writer, (f.seq, f.time_ms, f.commit));
+                accepted.remove(&f.writer);
+            }
+        }
+        (control, applied, accepted)
+    };
+    d.store.set_merge_point(ns, &control, applied.clone(), accepted.clone()).map_err(|e| e.to_string())?;
+    {
+        let mut e = arc.lock().unwrap();
+        let at = |w: &[u8; 32]| cp.frontier.iter().find(|f| f.writer == *w).map_or(0, |f| f.seq);
+        e.since_checkpoint = applied.iter().map(|(w, a)| a.0.saturating_sub(at(w)) as usize).sum();
+        e.ops_since_checkpoint = 0;
+        e.control = Some(control);
+        e.applied = applied.into_iter().collect();
+        e.accepted = accepted.into_iter().collect();
+        e.scanned.clear();
+        e.named = None;
+        e.checkpoint_unusable = false;
+    }
+    ns_changed_records(d, ns, count);
+    // What came after its frontier applies now, through the view.
+    let up = catch_up(d, ns, &arc, &mut turn, false)?;
+    if up.rebuild || up.damaged {
+        await_checkpoint(d, ns, &arc);
+    } else if up.deferred {
+        arc.lock().unwrap().rebuild_due = true;
+    }
+    Ok(())
+}
+
+/// Whether a lazily held library's state, made under control part `ours`,
+/// and checkpoint `cp`'s join to what one state made under both would be:
+/// each side's control operations the other lacks are no older than the
+/// other's data (else one of them would have judged data differently).
+fn control_joins(ours: &Control, cp: &Checkpoint) -> bool {
+    let theirs: std::collections::HashSet<vork_core::ops::Stamp> = cp.control.iter().map(|(s, _)| *s).collect();
+    let mine: std::collections::HashSet<vork_core::ops::Stamp> = ours.control().iter().map(|(s, _)| *s).collect();
+    cp.control.iter().all(|(s, _)| mine.contains(s) || ours.high().is_none_or(|h| h <= *s))
+        && ours.control().iter().all(|(s, _)| theirs.contains(s) || cp.high.is_none_or(|h| h <= *s))
+}
+
+/// A peer's checkpoint checked: library, peer, frontier (encoded).
+type PeerCheckKey = (String, PeerId, Vec<u8>);
+
+/// What became of a peer's checkpoint that disagreed with this node's own.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PeerCheck {
+    /// A rebuild from the chains was asked for, the library then at this
+    /// generation.
+    Rebuilding(u32),
+    /// It still differed after the rebuild: left as it is.
+    Left,
+}
+
+/// Whether peer `peer`'s checkpoint `theirs` disagrees with this node's
+/// own (ADR-0042, "Repair"): the same frontier and another root. Then one
+/// of them is wrong: the library is rebuilt from its chains, once (through
+/// the rebuilds asked for, so one under way doesn't lose it), and its next
+/// checkpoint made at once; if that still differs, it says so and leaves it
+/// for that peer and frontier (kept in memory: a restart checks once more).
+fn peer_checkpoint_differs(d: &Daemon, ns: &str, peer: &PeerId, theirs: &Checkpoint) -> bool {
+    let Ok(Some(Ok(own))) = local_checkpoint(d, ns) else { return false };
+    if !startup::checkpoints_disagree(&own, theirs) {
+        return false;
+    }
+    let mut at: Vec<&Frontier> = theirs.frontier.iter().collect();
+    at.sort_by_key(|f| f.writer);
+    let frontier: Vec<u8> = at.iter().flat_map(|f| [&f.writer[..], &f.seq.to_be_bytes(), &f.time_ms.to_be_bytes(), f.commit.as_bytes()].concat()).collect();
+    let key = (ns.to_string(), *peer, frontier);
+    let generation = d.store.merge_meta(ns).ok().flatten().map_or(0, |m| m.generation);
+    let mut checks = d.checkpoint_checks.lock().unwrap();
+    match checks.get(&key).copied() {
+        None => {
+            println!("{ns}: checkpoint differs from <{}>, rebuilding", hex(peer));
+            checks.insert(key, PeerCheck::Rebuilding(generation));
+            drop(checks);
+            let arc = ns_entry(d, ns);
+            let mut e = arc.lock().unwrap();
+            e.asked = e.asked.max(Some(Asked::FromChains));
+            // Its own next checkpoint at once, to compare again.
+            e.since_checkpoint = e.since_checkpoint.max(CHECKPOINT_EVERY);
+            drop(e);
+            d.ns_wake.notify_one();
+        }
+        Some(PeerCheck::Rebuilding(g)) if g != generation => {
+            println!("{ns}: still differs from <{}> after a rebuild", hex(peer));
+            checks.insert(key, PeerCheck::Left);
+        }
+        // Not rebuilt yet, or left.
+        Some(_) => {}
+    }
+    true
 }
 
 /// The checkpoints writers named in their commits after the local
@@ -5460,7 +5610,7 @@ fn named_checkpoints(d: &Daemon, ns: &str) -> Result<Vec<([u8; 32], u64, FileRef
 /// phone's eesti-kohad: 560 commits, 1.6 million operations). Taken once
 /// `CHECKPOINT_EVERY` commits have come since, never one behind the current
 /// for any writer. The creator's is preferred, then the latest named.
-async fn advance_lazy(d: &Daemon, ns: &str, link: LinkId) -> Result<Option<FileRef>, String> {
+async fn advance_lazy(d: &Daemon, ns: &str, peer: &PeerId, link: LinkId) -> Result<Option<FileRef>, String> {
     // None: joined before any was named, the state built from every commit,
     // so whole: `materialize` makes this node's own first one instead.
     let Some(current) = d.store.ns_checkpoint(ns).map_err(|e| e.to_string())? else { return Ok(None) };
@@ -5499,12 +5649,17 @@ async fn advance_lazy(d: &Daemon, ns: &str, link: LinkId) -> Result<Option<FileR
         fetch_file(&d.transport, &[link], &file, FetchOpts::default(), &mut CacheTier(&d.store)).await.map_err(|e| e.to_string())?;
     }
     let new = decode(&file)?;
+    // One at the current one's frontier that differs from it: one of them
+    // is wrong (ADR-0042, "Repair").
+    if peer_checkpoint_differs(d, ns, peer, &new) {
+        return Ok(None);
+    }
     let ahead = new.frontier.iter().any(|f| f.seq > at(&old_frontier, &f.writer));
     let behind = old_frontier.iter().any(|f| at(&new.frontier, &f.writer) < f.seq);
     if !ahead || behind {
         return Ok(None);
     }
-    install_checkpoint(d, ns, link, &file).await?;
+    install_checkpoint(d, ns, peer, link, &file).await?;
     // The old one's file is no longer needed here (its state tree's nodes
     // are cache, or shared with the new tree).
     let keep: std::collections::HashSet<Cid> = manifest_chunks(&d.store, &file)?.into_iter().map(|(c, _)| c).collect();
@@ -5775,8 +5930,8 @@ const LAZY_SEARCH_WAIT: Duration = Duration::from_secs(8);
 
 /// Fetches the state tree paths to `ids` from the checkpoint held here, from
 /// the library's peers (and `extra`): a lazy member's records on demand.
-/// Each leaf fetched is complete, so its records merge exactly; the state is
-/// reloaded from the checkpoint with them. Returns the nodes fetched.
+/// Each leaf fetched is complete, so its records merge exactly: they join
+/// the state, and only they (ADR-0042 §13). Returns the nodes fetched.
 ///
 /// `pin`: the paths of records changed since the checkpoint must stay (their
 /// merge needs them), so they're pinned, also where already held. Records
@@ -5791,9 +5946,15 @@ async fn fetch_paths(d: &Daemon, ns: &str, ids: &[RecordId], extra: &[PeerId], p
     let mut peers = d.store.ns_peers(ns).map_err(|e| e.to_string())?;
     peers.extend_from_slice(extra);
     let mut pending: Vec<RecordId> = Vec::new();
+    // The first node missing on each path: the subtrees below them are what
+    // becomes held here (they don't overlap: a path down one meets no other).
+    let mut tops: Vec<prolly::Root> = Vec::new();
     for id in ids {
-        if prolly::missing_on_path(&*d.store, &root, id).map_err(|e| e.to_string())?.is_some() {
+        if let Some(top) = prolly::missing_on_path(&*d.store, &root, id).map_err(|e| e.to_string())? {
             pending.push(*id);
+            if !tops.contains(&top) {
+                tops.push(top);
+            }
         }
     }
     let mut fetched = 0;
@@ -5848,20 +6009,24 @@ async fn fetch_paths(d: &Daemon, ns: &str, ids: &[RecordId], extra: &[PeerId], p
     }
     if fetched > 0 {
         // The records of the new leaves join the state, field by field by
-        // stamp, with what commits since set (ADR-0042 §13).
-        // ADR-0042 Task 6: every leaf held is joined again (a no-op for the
-        // ones joined before); Task 6 joins only the new ones.
+        // stamp, with what commits since set (ADR-0042 §13): those below
+        // the nodes that were missing, not every leaf held.
         materialize(d, ns)?; // (the library has its merge state first)
-        let _turn = d.merging.enter(ns);
+        let mut turn = d.merging.enter(ns);
         let mut buf: Vec<(RecordId, vork_core::ops::StampedRecord)> = Vec::new();
-        let mut joined: Result<(), String> = Ok(());
-        let mut each = |id, r| {
-            buf.push((id, r));
-            if buf.len() >= JOIN_BATCH && joined.is_ok() {
-                joined = d.store.join_state(ns, buf.drain(..)).map(|_| ()).map_err(|e| e.to_string());
-            }
-        };
-        cp.for_each_present(&*d.store, &mut each).map_err(|e| e.to_string())?;
+        let mut joined: Result<u64, String> = Ok(d.store.change_count(ns).map_err(|e| e.to_string())?);
+        for top in &tops {
+            prolly::for_each_present(&*d.store, top, |id: RecordId, bytes| {
+                let r = vork_core::ops::StampedRecord::decode(&bytes).map_err(|_| prolly::TreeError::Corrupt("stamped record"))?;
+                buf.push((id, r));
+                if buf.len() >= JOIN_BATCH && joined.is_ok() {
+                    joined = d.store.join_state(ns, buf.drain(..)).map_err(|e| e.to_string());
+                    turn.yield_to_waiters();
+                }
+                Ok(())
+            })
+            .map_err(|e| e.to_string())?;
+        }
         joined?;
         let count = d.store.join_state(ns, buf.into_iter()).map_err(|e| e.to_string())?;
         ns_changed_records(d, ns, count);
@@ -5919,7 +6084,7 @@ async fn hold_whole(d: &Daemon, ns: &str) -> Result<(), String> {
                 continue;
             }
         };
-        match install_checkpoint(d, ns, link, &file).await {
+        match install_checkpoint(d, ns, &peer, link, &file).await {
             Ok(()) => {
                 println!("library {ns}: held whole now (state from <{}>)", hex(&peer));
                 d.ns_wake.notify_one();
@@ -5988,7 +6153,7 @@ async fn restore_own(d: &Daemon, ns: &str) -> Result<(), String> {
             }
         };
         if let Some(cp) = got.checkpoint {
-            install_checkpoint(d, ns, link, &cp).await?;
+            install_checkpoint(d, ns, &h, link, &cp).await?;
             // Named by this node already: not named again.
             d.store.set_ns_checkpoint_published(ns, &cp.root).map_err(|e| e.to_string())?;
             println!("library {ns}: own chain back from <{}> ({} commit(s)), starting from its checkpoint {cp}", hex(&h), got.commits);
@@ -8106,6 +8271,9 @@ fn build(d: &Daemon, ns: &str, arc: &Mutex<NsCache>, turn: &mut startup::Turn<'_
         from_start: base.is_none() && walk.from_start,
         replayed: base.is_none(),
         keep_view: walk.partial || (lazy && base.is_some()),
+        // A lazily held library's leaves held here are each exact: their
+        // records' view follows them (the rest of the view stays).
+        refresh_held: lazy && base.is_some() && !walk.partial,
         needs_history: walk.partial,
     };
     d.store.swap_in_as(ns, generation, &control, swap).map_err(|e| e.to_string())?;
@@ -8730,27 +8898,30 @@ fn reconcile(d: &Daemon, ns: &str, step: &str, turn: &mut startup::Turn<'_>) -> 
     Ok(())
 }
 
-/// Library `ns`'s state as a whole `State`, read from the store: for a
-/// checkpoint. Built, used and dropped.
-///
-/// ADR-0042 Task 6: a bridge; Task 6 streams `STATE` into the checkpoint.
-fn state_now(d: &Daemon, ns: &str, control: &Control) -> Result<State, vork_store::StoreError> {
-    let mut entries = Vec::new();
-    d.store.for_each_state(ns, |id, r| {
-        entries.push((id, r));
-        true
-    })?;
-    Ok(State::restore(control.creator(), control.control().to_vec(), control.high(), entries))
+/// Library `ns`'s state on disk as a checkpoint (ADR-0042 §6): its
+/// entries (pruned already, as the frontier lets) streamed in id order into
+/// the Prolly tree under the state secret, never all in memory; `control`
+/// is the library's control part, `frontier` each writer's applied point.
+/// The outer error is the state's (an entry that won't decode: repair), the
+/// inner one the tree's.
+fn checkpoint_from_state(d: &Daemon, ns: &str, control: &Control, frontier: Vec<Frontier>) -> Result<Result<Checkpoint, String>, vork_store::StoreError> {
+    let addr = match current_addr(d, ns) {
+        Ok(a) => a,
+        Err(e) => return Ok(Err(e)),
+    };
+    let secret = state_secret(&addr.read_key);
+    let mut pinned = vork_store::TrackedPinned::new(&d.store);
+    let made = d.store.stream_state(ns, |entries| Checkpoint::save_streamed(&mut pinned, &secret, control, frontier, entries).map_err(|e| e.to_string()))?;
+    Ok(made.and_then(|cp| pinned.flush().map(|_| cp).map_err(|e| e.to_string())))
 }
 
-/// Stores the library's state as a checkpoint (ADR-0018): its records as a
-/// Prolly tree under the state secret, and the checkpoint file. The previous
+/// Stores checkpoint `cp` (its tree in the store already) as the library's
+/// (ADR-0018): the checkpoint file, served with its tree. The previous
 /// checkpoint's chunks that the new one doesn't share become evictable.
-fn save_checkpoint(d: &Daemon, ns: &str, state: &State, frontier: Vec<Frontier>) -> Result<FileRef, String> {
+fn store_checkpoint(d: &Daemon, ns: &str, cp: &Checkpoint) -> Result<FileRef, String> {
     let addr = current_addr(d, ns)?;
     let secret = state_secret(&addr.read_key);
     let mut pinned = vork_store::TrackedPinned::new(&d.store);
-    let cp = Checkpoint::save(&mut pinned, &secret, state, frontier).map_err(|e| e.to_string())?;
     let (file, blobs) = manifest::write_tracked(&mut pinned, &secret, &cp.encode(), manifest::WriteOpts::default())
         .map_err(|e| e.to_string())?;
     pinned.flush().map_err(|e| e.to_string())?; // the tree's nodes are read back just below
@@ -8901,14 +9072,12 @@ fn merge(d: &Daemon, ns: &str, own_only: bool) -> Result<vork_core::ops::Merged,
             if gone > 0 {
                 println!("library {ns}: pruned {gone} tombstone(s)");
             }
-            state_now(d, ns, &control)
+            checkpoint_from_state(d, ns, &control, frontier)
         });
         match made {
-            Ok(state) => match save_checkpoint(d, ns, &state, frontier) {
+            Ok(cp) => match cp.and_then(|cp| store_checkpoint(d, ns, &cp)) {
                 Ok(file) => {
                     println!("library {ns}: checkpoint {file}");
-                    drop(state);
-                    trim_memory();
                     arc.lock().unwrap().checkpoint_unusable = false;
                 }
                 Err(e) => println!("library {ns}: checkpoint failed: {e}"),
@@ -11419,6 +11588,109 @@ mod merge_tests {
         foreign
     }
 
+    /// The checkpoint the in-memory path (`State::build`, frontier at each
+    /// chain's last commit and its time) makes of `ns`'s chains held here,
+    /// with `extra` added to that writer's last commit (a wrong one); its
+    /// tree goes into the store, the library's checkpoint stays as it is.
+    fn checkpoint_of_chains(d: &Daemon, ns: &str, extra: Option<([u8; 32], Op)>) -> Checkpoint {
+        let addr = current_addr(d, ns).unwrap();
+        let (_, _, walked) = chains(d, ns, true).unwrap();
+        let frontier: Vec<Frontier> = walked
+            .iter()
+            .map(|(w, c)| {
+                let (seq, cid, wc) = c.last().unwrap();
+                Frontier { writer: *w, seq: *seq, time_ms: wc.time_ms, commit: *cid }
+            })
+            .collect();
+        let mut plain: std::collections::BTreeMap<[u8; 32], Vec<WriterCommit>> =
+            walked.iter().map(|(w, c)| (*w, c.iter().map(|(_, _, wc)| (**wc).clone()).collect())).collect();
+        if let Some((w, op)) = extra {
+            plain.get_mut(&w).unwrap().last_mut().unwrap().ops.push(op);
+        }
+        let state = State::build(&addr.writer, &plain, now_ms());
+        let mut pinned = vork_store::TrackedPinned::new(&d.store);
+        let cp = Checkpoint::save(&mut pinned, &state_secret(&addr.read_key), &state, frontier).unwrap();
+        pinned.flush().unwrap();
+        cp
+    }
+
+    /// ADR-0042 §13: a newer checkpoint taken by a lazily held library joins
+    /// the records of its leaves held here into the state, and the view
+    /// shows them (it kept what it had before, stale).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lazy_library_takes_a_newer_checkpoint_into_its_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = test_daemon(dir.path()).await;
+        let seed = [0x42; 32];
+        let foreign = checkpointed(&d, seed, 5, 10).await;
+        d.store.set_ns_lazy("lib", true).unwrap();
+        let generation = d.store.merge_meta("lib").unwrap().unwrap().generation;
+        fetched(&d, "lib", seed, vec![vec![Op::Set(foreign_id(10), "v".into(), Value::Str("newer".into()))]], 0).await;
+        let newer = checkpoint_of_chains(&d, "lib", None);
+        take_checkpoint(&d, "lib", &newer).unwrap();
+        let v = d.store.get_record("lib", &foreign_id(10)).unwrap().unwrap().attrs.get("v").cloned();
+        assert_eq!(v, Some(Value::Str("newer".into())), "the view shows the newer checkpoint's record");
+        let meta = d.store.merge_meta("lib").unwrap().unwrap();
+        assert_eq!(meta.applied[&foreign].0, 6, "applied up to the newer checkpoint");
+        assert_eq!(meta.generation, generation, "joined into the state, not rebuilt");
+        assert_eq!(d.store.state_record("lib", &foreign_id(10)).unwrap().unwrap().visible(foreign_id(10)).unwrap().attrs["v"], Value::Str("newer".into()));
+        assert!(d.store.get_record("lib", &foreign_id(20)).unwrap().is_some(), "the rest stays");
+    }
+
+    /// A lazily held library waiting for a newer checkpoint (its state may
+    /// hold what a late revoke undoes) starts from the new one's leaves
+    /// alone, and the view of those records follows it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lazy_library_waiting_takes_a_newer_checkpoint_into_its_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = test_daemon(dir.path()).await;
+        let seed = [0x42; 32];
+        let foreign = checkpointed(&d, seed, 5, 10).await;
+        d.store.set_ns_lazy("lib", true).unwrap();
+        ns_entry(&d, "lib").lock().unwrap().awaiting_checkpoint = true;
+        let generation = d.store.merge_meta("lib").unwrap().unwrap().generation;
+        fetched(&d, "lib", seed, vec![vec![Op::Set(foreign_id(10), "v".into(), Value::Str("newer".into()))]], 0).await;
+        let newer = checkpoint_of_chains(&d, "lib", None);
+        take_checkpoint(&d, "lib", &newer).unwrap();
+        let v = d.store.get_record("lib", &foreign_id(10)).unwrap().unwrap().attrs.get("v").cloned();
+        assert_eq!(v, Some(Value::Str("newer".into())), "the view shows the newer checkpoint's record");
+        let meta = d.store.merge_meta("lib").unwrap().unwrap();
+        assert_ne!(meta.generation, generation, "started from the checkpoint");
+        assert_eq!(meta.applied[&foreign].0, 6);
+        assert!(!ns_entry(&d, "lib").lock().unwrap().awaiting_checkpoint, "the wait is over");
+    }
+
+    /// ADR-0042, "Repair": a peer's checkpoint at this node's frontier with
+    /// another root rebuilds the library from its chains, once; still
+    /// differing after it, it is left (for that peer and frontier).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_peer_checkpoint_that_differs_rebuilds_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = test_daemon(dir.path()).await;
+        let seed = [0x42; 32];
+        let foreign = checkpointed(&d, seed, 5, 10).await;
+        let peer: PeerId = [0x77; 16];
+        let theirs = checkpoint_of_chains(&d, "lib", Some((foreign, Op::Set(foreign_id(999), "v".into(), Value::Str("bogus".into())))));
+        let agreeing = checkpoint_of_chains(&d, "lib", None);
+        assert!(!peer_checkpoint_differs(&d, "lib", &peer, &agreeing), "the same checkpoint agrees");
+        let rebuilds = counts::get(&counts::REBUILDS);
+        assert!(peer_checkpoint_differs(&d, "lib", &peer, &theirs));
+        let generation = d.store.merge_meta("lib").unwrap().unwrap().generation;
+        materialize(&d, "lib").unwrap();
+        assert_eq!(counts::get(&counts::REBUILDS), rebuilds + 1, "rebuilt from the chains");
+        let meta = d.store.merge_meta("lib").unwrap().unwrap();
+        assert!(meta.generation != generation && meta.replayed, "a new state from the chains");
+        let own = local_checkpoint(&d, "lib").unwrap().unwrap().unwrap();
+        assert_eq!(own.frontier, theirs.frontier, "a new checkpoint of its own at that frontier");
+        // Still differs: not rebuilt again, for that peer and frontier.
+        assert!(peer_checkpoint_differs(&d, "lib", &peer, &theirs));
+        materialize(&d, "lib").unwrap();
+        assert!(peer_checkpoint_differs(&d, "lib", &peer, &theirs));
+        materialize(&d, "lib").unwrap();
+        assert_eq!(counts::get(&counts::REBUILDS), rebuilds + 1, "rebuilt once only");
+        assert!(d.store.get_record("lib", &foreign_id(999)).unwrap().is_none(), "the peer's checkpoint wasn't taken");
+    }
+
     /// ADR-0042 §12: a lazily held library never replays its chains to a
     /// whole state. A misdated commit leaves it as it is, waiting for a
     /// grant holder's newer checkpoint (`advance_lazy`).
@@ -11454,20 +11726,8 @@ mod merge_tests {
         // A checkpoint that loads but doesn't match the history: one record
         // more than the commits make.
         let bogus = foreign_id(999);
-        let addr = current_addr(&d, "lib").unwrap();
-        let (_, _, walked) = chains(&d, "lib", true).unwrap();
-        let frontier: Vec<Frontier> = walked
-            .iter()
-            .map(|(w, c)| {
-                let (seq, cid, wc) = c.last().unwrap();
-                Frontier { writer: *w, seq: *seq, time_ms: wc.time_ms, commit: *cid }
-            })
-            .collect();
-        let mut plain: std::collections::BTreeMap<[u8; 32], Vec<WriterCommit>> =
-            walked.iter().map(|(w, c)| (*w, c.iter().map(|(_, _, wc)| (**wc).clone()).collect())).collect();
-        plain.get_mut(&foreign).unwrap().last_mut().unwrap().ops.push(Op::Set(bogus, "v".into(), Value::Str("bogus".into())));
-        let state = State::build(&addr.writer, &plain, now_ms());
-        save_checkpoint(&d, "lib", &state, frontier).unwrap();
+        let cp = checkpoint_of_chains(&d, "lib", Some((foreign, Op::Set(bogus, "v".into(), Value::Str("bogus".into())))));
+        store_checkpoint(&d, "lib", &cp).unwrap();
         let arc = ns_entry(&d, "lib");
         let (loaded, go) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
         let building = {
