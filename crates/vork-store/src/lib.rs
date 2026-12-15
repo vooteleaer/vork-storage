@@ -199,6 +199,9 @@ pub enum StoreError {
     Corrupt(Cid),
     /// The disk budget doesn't allow this write.
     Full(&'static str),
+    /// Library `ns`'s merge state entry for record `id` won't decode: the
+    /// library needs repair, a rebuild from its chains (ADR-0042).
+    Damaged { ns: String, id: vork_core::record::RecordId },
 }
 
 impl fmt::Display for StoreError {
@@ -209,6 +212,11 @@ impl fmt::Display for StoreError {
             StoreError::NotAClassSize(n) => write!(f, "{n} bytes is not a chunk size class"),
             StoreError::Corrupt(c) => write!(f, "chunk {c} does not match its CID"),
             StoreError::Full(why) => write!(f, "disk budget reached: {why}"),
+            StoreError::Damaged { ns, id } => {
+                write!(f, "library {ns}'s merge state for record ")?;
+                id.iter().try_for_each(|b| write!(f, "{b:02x}"))?;
+                write!(f, " is damaged")
+            }
         }
     }
 }

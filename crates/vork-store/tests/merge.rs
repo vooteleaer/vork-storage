@@ -243,6 +243,48 @@ fn a_shadow_is_invisible_until_swapped() {
     assert_eq!(n, state_entries);
 }
 
+fn state_ids(st: &SlabStore, ns: &str) -> BTreeSet<RecordId> {
+    let mut ids = BTreeSet::new();
+    st.for_each_state(ns, |id, _| ids.insert(id) || true).unwrap();
+    ids
+}
+
+#[test]
+fn reconcile_is_bounded_and_does_not_rescan() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = store(dir.path());
+    let old = history(8, 600, 300, 4, T0);
+    let mut control = new_control();
+    apply_all(&st, "lib", &mut control, &old);
+    let old_state = state_ids(&st, "lib");
+    let old_records = st.records("lib").unwrap();
+
+    // The rebuild leaves out the last few commits: few records differ.
+    let new = &old[..590];
+    let generation = st.begin_shadow("lib").unwrap();
+    let all: Vec<(WriterKey, &WriterCommit)> = new.iter().map(|(w, c, _)| (*w, &**c)).collect();
+    let mut shadow_control = Control::new(&CREATOR, vork_core::merge::split_commits(&all).0, None);
+    st.apply_shadow_batch("lib", generation, &mut shadow_control, new).unwrap();
+    st.swap_in("lib", generation, &shadow_control, applied_points(new)).unwrap();
+    let new_state = state_ids(&st, "lib");
+    let compared: BTreeSet<RecordId> = new_state.iter().copied().chain(old_records.iter().map(|r| r.id)).collect();
+
+    // Each call drops or compares at most `max` entries, and the walk
+    // covers each entry once: old ones dropped, every id compared once.
+    let mut total = 0;
+    loop {
+        let n = st.reconcile_view("lib", 7).unwrap();
+        assert!(n <= 7, "a call did {n}");
+        if n == 0 {
+            break;
+        }
+        total += n;
+    }
+    assert_eq!(total, old_state.len() + compared.len(), "no entry is visited twice");
+    assert_eq!(st.reconcile_view("lib", 7).unwrap(), 0, "done stays done");
+    assert_eq!(st.records("lib").unwrap(), built(new));
+}
+
 #[test]
 fn a_stray_shadow_is_dropped_at_open() {
     let dir = tempfile::tempdir().unwrap();

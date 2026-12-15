@@ -345,7 +345,7 @@ impl SlabStore {
         if changes.is_empty() {
             return self.change_count(ns);
         }
-        if changes.iter().any(|(_, r)| r.as_ref().is_some_and(|r| r.attrs.keys().any(|k| k.contains(' ')))) {
+        if changes.iter().any(|(_, r)| r.as_ref().is_some_and(|r| r.attrs.keys().any(|k| k.contains('\0')))) {
             return Err(StoreError::Full("attribute keys may not contain NUL"));
         }
         let w = self.write()?;

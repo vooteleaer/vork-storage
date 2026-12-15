@@ -84,8 +84,18 @@ struct Meta {
     creator: Option<WriterKey>,
     /// `ignored_data` of the generation being built.
     building_ignored: u64,
-    /// Reconciling the view stopped after this record; `None`: start over.
-    view_from: Option<RecordId>,
+    /// Where reconciling the view stands.
+    walk: Walk,
+}
+
+/// Reconciling a library's view with its state (after a swap).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+enum Walk {
+    /// In line: nothing to compare.
+    #[default]
+    Idle,
+    /// Under way, from this record on (`None`: from the first).
+    From(Option<RecordId>),
 }
 
 const META_VERSION: u8 = 1;
@@ -93,7 +103,7 @@ const META_VERSION: u8 = 1;
 impl Meta {
     /// ```text
     /// 1 | creator? (flag, 32) | generation u32 | building? (flag, u32) | needs_history u8
-    ///   | ignored_data u64 | building_ignored u64 | view_from? (flag, 16)
+    ///   | ignored_data u64 | building_ignored u64 | walk (0 idle | 1 from start | 2, id 16)
     ///   | applied: count u32, { writer 32, seq u64, time u64, cid 33 }… | control (rest)
     /// ```
     fn encode(&self) -> Vec<u8> {
@@ -112,7 +122,14 @@ impl Meta {
         out.push(m.needs_history as u8);
         out.extend_from_slice(&m.ignored_data.to_be_bytes());
         out.extend_from_slice(&self.building_ignored.to_be_bytes());
-        opt(&mut out, self.view_from.as_ref().map(|v| &v[..]));
+        match self.walk {
+            Walk::Idle => out.push(0),
+            Walk::From(None) => out.push(1),
+            Walk::From(Some(id)) => {
+                out.push(2);
+                out.extend_from_slice(&id);
+            }
+        }
         out.extend_from_slice(&(m.applied.len() as u32).to_be_bytes());
         for (w, (seq, time, cid)) in &m.applied {
             out.extend_from_slice(w);
@@ -145,9 +162,12 @@ impl Meta {
         meta.public.needs_history = take(1)?[0] == 1;
         meta.public.ignored_data = u64::from_be_bytes(take(8)?.try_into().ok()?);
         meta.building_ignored = u64::from_be_bytes(take(8)?.try_into().ok()?);
-        if take(1)?[0] == 1 {
-            meta.view_from = Some(take(16)?.try_into().ok()?);
-        }
+        meta.walk = match take(1)?[0] {
+            0 => Walk::Idle,
+            1 => Walk::From(None),
+            2 => Walk::From(Some(take(16)?.try_into().ok()?)),
+            _ => return None,
+        };
         let n = u32::from_be_bytes(take(4)?.try_into().ok()?);
         for _ in 0..n {
             let w: WriterKey = take(32)?.try_into().ok()?;
@@ -356,6 +376,11 @@ impl SlabStore {
     /// its `STATE` entry, its view (`RECORDS`, `ATTRS`), and the change log
     /// for those whose view changed; then the writers' applied points and
     /// the control part. `control` is updated only if the batch commits.
+    ///
+    /// Stopped early by [`BATCH_TIME`], the stored control part already
+    /// holds the control operations of the commits not yet applied (control
+    /// goes first): the caller sends those commits next, and checkpoints
+    /// only once they are in.
     pub fn apply_batch(
         &self,
         ns: &str,
@@ -448,7 +473,7 @@ impl SlabStore {
             let mut state = w.open_table(STATE)?;
             let done = match apply_data(&state, ns, generation, &mut c, commits, None)? {
                 Ok(d) => d,
-                Err(id) => return Err(invalid(format!("library {ns}'s rebuild has a damaged entry {id:02x?}"))),
+                Err(id) => return Err(StoreError::Damaged { ns: ns.to_string(), id }),
             };
             for (id, (r, touched)) in &done.touched {
                 if *touched {
@@ -493,19 +518,23 @@ impl SlabStore {
         meta.public.applied = applied;
         meta.public.ignored_data = std::mem::take(&mut meta.building_ignored);
         meta.creator = Some(*control.creator());
-        meta.view_from = None;
+        meta.walk = Walk::From(None);
         write_meta(&w, ns, &meta)?;
         w.commit()?;
         Ok(())
     }
 
-    /// Brings library `ns`'s view in line with its state: drops entries of
-    /// old generations, then compares the state with `RECORDS` by id and
-    /// writes the records that differ, logging them. At most `max` of both
-    /// per call (one transaction); returns how many. 0: in line. A library
-    /// with no merge meta is left alone.
+    /// Brings library `ns`'s view in line with its state after
+    /// [`Self::swap_in`]: drops entries of old generations, then walks the
+    /// state and `RECORDS` side by side by id, writing (and logging) the
+    /// records that differ. One transaction per call, which drops or
+    /// compares at most `max` entries and stops past [`BATCH_TIME`]; the
+    /// walk goes on from there at the next call, and each entry is visited
+    /// once. Returns how many entries it dropped or compared: 0 when done.
+    /// A library with no merge meta, or no walk under way, is left alone.
     pub fn reconcile_view(&self, ns: &str, max: usize) -> Result<usize, StoreError> {
         let max = max.max(1);
+        let deadline = Instant::now() + BATCH_TIME;
         let w = self.write()?;
         let Some(mut meta) = meta_in(&w, ns)? else { return Ok(0) };
         let generation = meta.public.generation;
@@ -523,13 +552,18 @@ impl SlabStore {
             }
             done += stale.len();
         }
+        let Walk::From(from) = meta.walk else {
+            if done > 0 {
+                w.commit()?;
+            }
+            return Ok(done);
+        };
         if done >= max {
             w.commit()?;
             return Ok(done);
         }
         // Then the view, from the first record the last call didn't compare.
-        let from = meta.view_from;
-        let (diffs, next) = {
+        let (diffs, walk) = {
             let state = w.open_table(STATE)?;
             let records = w.open_table(RECORDS)?;
             let gp = generation_prefix(ns, generation);
@@ -540,12 +574,14 @@ impl SlabStore {
             };
             let mut s_it = state.range(s_lo.as_slice()..after(&gp).as_slice())?.peekable();
             let mut r_it = records.range(r_lo.as_slice()..after(&rp).as_slice())?.peekable();
-            let id_of = |k: &[u8], p: usize| -> Option<RecordId> { k.get(p..).and_then(|b| b.try_into().ok()) };
+            let id_of = |k: &[u8], p: usize| -> Result<RecordId, StoreError> {
+                k.get(p..).and_then(|b| b.try_into().ok()).ok_or_else(|| invalid(format!("library {ns} has a malformed key in its state or view")))
+            };
             let mut diffs: Vec<(RecordId, Option<Record>)> = Vec::new();
-            let mut next = None;
-            loop {
+            let mut compared = 0;
+            let walk = loop {
                 let s_id = match s_it.peek() {
-                    Some(Ok((k, _))) => id_of(k.value(), gp.len()),
+                    Some(Ok((k, _))) => Some(id_of(k.value(), gp.len())?),
                     Some(Err(_)) => {
                         let Some(Err(e)) = s_it.next() else { unreachable!() };
                         return Err(e.into());
@@ -553,7 +589,7 @@ impl SlabStore {
                     None => None,
                 };
                 let r_id = match r_it.peek() {
-                    Some(Ok((k, _))) => id_of(k.value(), rp.len()),
+                    Some(Ok((k, _))) => Some(id_of(k.value(), rp.len())?),
                     Some(Err(_)) => {
                         let Some(Err(e)) = r_it.next() else { unreachable!() };
                         return Err(e.into());
@@ -561,23 +597,23 @@ impl SlabStore {
                     None => None,
                 };
                 let id = match (s_id, r_id) {
-                    (None, None) => break,
+                    (None, None) => break Walk::Idle,
                     (Some(a), Some(b)) => a.min(b),
                     (Some(a), None) | (None, Some(a)) => a,
                 };
-                if diffs.len() >= max - done {
-                    next = Some(id);
-                    break;
+                if done + compared >= max || (compared > 0 && Instant::now() >= deadline) {
+                    break Walk::From(Some(id));
                 }
+                compared += 1;
                 let want = if s_id == Some(id) {
-                    let (_, v) = s_it.next().unwrap()?;
-                    let r = StampedRecord::decode(v.value()).map_err(|_| invalid(format!("library {ns}'s state entry {id:02x?} won't decode")))?;
+                    let (_, v) = s_it.next().expect("peeked")?;
+                    let r = StampedRecord::decode(v.value()).map_err(|_| StoreError::Damaged { ns: ns.to_string(), id })?;
                     view_of(&r, id)
                 } else {
                     None
                 };
                 let have = if r_id == Some(id) {
-                    let (_, v) = r_it.next().unwrap()?;
+                    let (_, v) = r_it.next().expect("peeked")?;
                     Some(v.value().to_vec())
                 } else {
                     None
@@ -585,8 +621,9 @@ impl SlabStore {
                 if have != want.as_ref().map(Record::encode) {
                     diffs.push((id, want));
                 }
-            }
-            (diffs, next)
+            };
+            done += compared;
+            (diffs, walk)
         };
         let changed: Vec<RecordId> = {
             let mut records = w.open_table(RECORDS)?;
@@ -599,15 +636,11 @@ impl SlabStore {
             }
             out
         };
-        done += changed.len();
-        if done == 0 && from.is_none() && next.is_none() {
-            return Ok(0); // in line; nothing to commit
-        }
         if !changed.is_empty() {
             db::note_namespace(&w, ns)?;
             log(&w, ns, &changed)?;
         }
-        meta.view_from = next;
+        meta.walk = walk;
         write_meta(&w, ns, &meta)?;
         w.commit()?;
         Ok(done)
@@ -654,7 +687,7 @@ impl SlabStore {
         for e in r.open_table(STATE)?.range(gp.as_slice()..after(&gp).as_slice())? {
             let (k, v) = e?;
             let id: RecordId = k.value()[gp.len()..].try_into().map_err(|_| invalid(format!("library {ns} has a malformed state key")))?;
-            let rec = StampedRecord::decode(v.value()).map_err(|_| invalid(format!("library {ns}'s state entry {id:02x?} won't decode")))?;
+            let rec = StampedRecord::decode(v.value()).map_err(|_| StoreError::Damaged { ns: ns.to_string(), id })?;
             if !f(id, rec) {
                 break;
             }
@@ -704,7 +737,7 @@ fn join_one(state: &mut Table<&'static [u8], &'static [u8]>, ns: &str, generatio
     if *other == StampedRecord::default() {
         return Ok(None); // holds nothing
     }
-    let mut r = load(state, ns, generation, id)?.map_err(|id| invalid(format!("library {ns}'s state entry {id:02x?} won't decode")))?;
+    let mut r = load(state, ns, generation, id)?.map_err(|id| StoreError::Damaged { ns: ns.to_string(), id })?;
     let before = r.clone();
     r.join(other);
     if r == before {
@@ -712,4 +745,56 @@ fn join_one(state: &mut Table<&'static [u8], &'static [u8]>, ns: &str, generatio
     }
     state.insert(state_key(ns, generation, id).as_slice(), r.encode().as_slice())?;
     Ok(Some(r))
+}
+
+#[cfg(test)]
+mod tests {
+    use vork_core::record::Value;
+
+    use super::*;
+
+    const CREATOR: WriterKey = [1; 32];
+    const T0: u64 = 1_700_000_000_000;
+
+    fn set(seq: u64, id: u8) -> (WriterKey, Arc<WriterCommit>, Cid) {
+        let c = WriterCommit { seq, time_ms: T0 + seq, ops: vec![Op::Set([id; 16], "a".into(), Value::Int(seq as i64))] };
+        (CREATOR, Arc::new(c), Cid::of(&seq.to_be_bytes()))
+    }
+
+    /// Junk in record `id`'s entry of `generation`, past the engine.
+    fn junk(st: &SlabStore, ns: &str, generation: u32, id: &RecordId) {
+        let w = st.db.begin_write().unwrap();
+        w.open_table(STATE).unwrap().insert(state_key(ns, generation, id).as_slice(), b"\xffjunk".as_slice()).unwrap();
+        w.commit().unwrap();
+    }
+
+    fn is_damaged<T: std::fmt::Debug>(r: Result<T, StoreError>, want: &RecordId) -> bool {
+        matches!(r, Err(StoreError::Damaged { ref ns, id }) if ns == "lib" && id == *want)
+    }
+
+    #[test]
+    fn a_damaged_entry_is_a_typed_error_everywhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = SlabStore::open(dir.path()).unwrap();
+        let victim = [2; 16];
+        let mut control = Control::new(&CREATOR, Vec::new(), None);
+        st.apply_batch("lib", &CREATOR, &mut control, &[set(1, 1), set(2, 2)]).unwrap();
+        junk(&st, "lib", 0, &victim);
+        let newer = || {
+            let s = (T0 + 100, CREATOR, 99, 0);
+            StampedRecord { fields: BTreeMap::from([("a".to_string(), (s, Some(Value::Int(5))))]), live: Some(s), ..Default::default() }
+        };
+        assert!(is_damaged(st.for_each_state("lib", |_, _| true), &victim));
+        assert!(is_damaged(st.join_state("lib", std::iter::once((victim, newer()))), &victim));
+
+        // The same in a shadow, and in the view's walk after it's swapped in.
+        let g = st.begin_shadow("lib").unwrap();
+        let mut shadow = Control::new(&CREATOR, Vec::new(), None);
+        st.apply_shadow_batch("lib", g, &mut shadow, &[set(1, 1), set(2, 2)]).unwrap();
+        junk(&st, "lib", g, &victim);
+        assert!(is_damaged(st.apply_shadow_batch("lib", g, &mut shadow, &[set(3, 2)]), &victim));
+        assert!(is_damaged(st.join_into_shadow("lib", g, std::iter::once((victim, newer()))), &victim));
+        st.swap_in("lib", g, &shadow, BTreeMap::new()).unwrap();
+        assert!(is_damaged(st.reconcile_view("lib", 100), &victim));
+    }
 }
