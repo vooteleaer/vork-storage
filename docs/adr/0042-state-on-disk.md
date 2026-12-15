@@ -101,8 +101,11 @@ These came up in a builder's read of this document.
       - The records in those leaves are brought in line with them.
       - A record whose ID falls between a held leaf's first and last ID but which the leaf lacks leaves the view.
 
-      What stays as it was is the view of records outside every held leaf's span. That includes a record deleted and pruned whose ID falls between two leaves. It goes once a commit touches it or its leaf is fetched; until then it may show a record the checkpoint no longer has.
-    - A join lets the library's turn go between batches. If a merge meanwhile swaps another state in (a repair) or the library starts waiting for a newer checkpoint, the join stops and the library starts from the checkpoint instead.
+      What stays as it was is the view of records outside every held leaf's span. That includes a record deleted and pruned whose ID falls between two leaves. It goes once a commit touches it, or once its leaf is fetched: a fetched leaf's span is dropped the same way. Until then the view may show a record the checkpoint no longer has.
+    - Records leave a held leaf's span only after a catch-up that applied every commit held: no rebuild asked for, none held back, not waiting for a newer checkpoint or the history. Until then a commit not yet applied may be what explains a record (§12), so the spans are kept and dropped after the next clean merge.
+    - A join lets the library's turn go between batches. If, meanwhile, a merge swaps another state in (a repair), a rebuild starts, or the library starts waiting for a newer checkpoint, the join stops and the library starts from the checkpoint instead.
+      - If a rebuild is still under way, that start is refused and a rebuild is asked for after it. For a lazily held library that leads to waiting for a newer checkpoint, so the checkpoint is fetched and taken again.
+      - Once the join has set its merge point, the new checkpoint is the library's, so a later repair starts from it.
     - A fetched leaf joins only the records below the nodes that were missing on its path, not every leaf held again.
 14. **`STATE` and `NS_MERGE` are in the same redb database as the view and the change log,** so one transaction covers them. A batch is also bounded in time: it commits after ~250 ms of work, whatever its size, so chunk writes during sync and the user's own writes wait at most that long.
     - **An own write merges only its own commits** (one batch). It takes in every fetched commit's control operations first, so a grant, revoke or rekey just fetched counts for it. What a sync fetched is the sync's merge to apply. A sync's catch-up lets the library's turn go before each batch, so an own write that comes meanwhile waits for one batch.
