@@ -959,23 +959,58 @@ impl SlabStore {
     /// given how far each writer's chain has been applied (`reach`: writer,
     /// seq, time; see `State::prunable`). How many went. They are invisible,
     /// so the view doesn't change.
+    ///
+    /// The state is read and decoded in a read transaction: the store's only
+    /// writer isn't held for it, and nothing prunable takes no write at all.
+    /// What is prunable then goes in bounded write transactions (at most
+    /// [`BATCH_OPS`] entries, about [`BATCH_TIME`], each), every entry
+    /// checked again in its transaction against the meta then (review I1).
     pub fn prune_state(&self, ns: &str, reach: &[(WriterKey, u64, u64)]) -> Result<usize, StoreError> {
-        let w = self.write()?;
-        let Some(meta) = meta_in(&w, ns)? else { return Ok(0) };
-        let Some(creator) = meta.creator else { return Ok(0) };
-        let control = Control::decode(&creator, &meta.public.control).map_err(|e| invalid(format!("library {ns}'s control part: {e}")))?;
-        let windows = control.write_windows(reach);
-        let gp = generation_prefix(ns, meta.public.generation);
-        let mut pruned = 0;
-        w.open_table(STATE)?.retain_in(gp.as_slice()..after(&gp).as_slice(), |_, v| match StampedRecord::decode(v) {
-            Ok(r) if r.prunable(&windows) => {
-                pruned += 1;
-                false
+        let windows_of = |meta: &Meta| -> Result<Option<vork_core::merge::WriteWindows>, StoreError> {
+            let Some(creator) = meta.creator else { return Ok(None) };
+            let control = Control::decode(&creator, &meta.public.control).map_err(|e| invalid(format!("library {ns}'s control part: {e}")))?;
+            Ok(Some(control.write_windows(reach)))
+        };
+        let (generation, keys) = {
+            let r = self.db.begin_read()?;
+            let Some(meta) = read_meta(&r.open_table(NS_MERGE)?, ns)? else { return Ok(0) };
+            let Some(windows) = windows_of(&meta)? else { return Ok(0) };
+            let gp = generation_prefix(ns, meta.public.generation);
+            let table = r.open_table(STATE)?;
+            let mut keys: Vec<Vec<u8>> = Vec::new();
+            for e in table.range(gp.as_slice()..after(&gp).as_slice())? {
+                let (k, v) = e?;
+                if StampedRecord::decode(v.value()).is_ok_and(|r| r.prunable(&windows)) {
+                    keys.push(k.value().to_vec());
+                }
             }
-            _ => true,
-        })?;
-        if pruned > 0 {
+            (meta.public.generation, keys)
+        };
+        let mut pruned = 0;
+        let mut rest = keys.as_slice();
+        while !rest.is_empty() {
+            let deadline = Instant::now() + BATCH_TIME;
+            let w = self.write()?;
+            // Another state swapped in meanwhile: what was found is not its.
+            let Some(meta) = meta_in(&w, ns)?.filter(|m| m.public.generation == generation) else { break };
+            let Some(windows) = windows_of(&meta)? else { break };
+            let mut done = 0;
+            {
+                let mut state = w.open_table(STATE)?;
+                for k in rest.iter().take(BATCH_OPS) {
+                    let prunable = state.get(k.as_slice())?.is_some_and(|v| StampedRecord::decode(v.value()).is_ok_and(|r| r.prunable(&windows)));
+                    if prunable {
+                        state.remove(k.as_slice())?;
+                        pruned += 1;
+                    }
+                    done += 1;
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                }
+            }
             w.commit()?;
+            rest = &rest[done..];
         }
         Ok(pruned)
     }

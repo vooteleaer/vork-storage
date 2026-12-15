@@ -247,6 +247,8 @@ pub struct SlabStore {
     bulk: std::sync::atomic::AtomicUsize,
     /// Writes during batches, to make every BULK_DURABLE-th one durable.
     bulk_writes: std::sync::atomic::AtomicUsize,
+    /// Write transactions begun (see [`Self::write_transactions`]).
+    writes: std::sync::atomic::AtomicU64,
     budget: RwLock<Budget>,
     /// Recent accesses not yet written to the ACCESS table.
     touched: Mutex<HashMap<Cid, u64>>,
@@ -393,6 +395,7 @@ impl SlabStore {
             sync: true,
             bulk: std::sync::atomic::AtomicUsize::new(0),
             bulk_writes: std::sync::atomic::AtomicUsize::new(0),
+            writes: std::sync::atomic::AtomicU64::new(0),
             budget: RwLock::new(Budget::default()),
             touched: Mutex::new(HashMap::new()),
             disk: Mutex::new(None),
@@ -433,6 +436,7 @@ impl SlabStore {
     /// A write transaction: durable, unless a batch is under way (see `bulk`).
     pub(crate) fn write(&self) -> Result<redb::WriteTransaction, redb::TransactionError> {
         let mut w = begin_write(&self.db)?;
+        self.writes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Pages freed by non-durable commits are reused only after a durable
         // one: every BULK_DURABLE-th write is durable, or a batch of 95,000
         // forgets grew the index from 1 to 8 GB.
@@ -440,6 +444,14 @@ impl SlabStore {
             w.set_durability(redb::Durability::None);
         }
         Ok(w)
+    }
+
+    /// How many write transactions this store has begun for its callers
+    /// (redb has one writer at a time: tests check that long work holds it
+    /// in bounded steps, or not at all).
+    #[doc(hidden)]
+    pub fn write_transactions(&self) -> u64 {
+        self.writes.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Runs `f`, a batch of many small writes (forgetting thousands of files),

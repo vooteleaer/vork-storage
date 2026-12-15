@@ -11,7 +11,7 @@ use vork_core::{
     record::{Record, RecordId, Value},
     Cid, FileRef, Seed,
 };
-use vork_store::{BatchOutcome, SlabStore, BATCH_COMMITS};
+use vork_store::{BatchOutcome, SlabStore, BATCH_COMMITS, BATCH_OPS};
 
 const CREATOR: WriterKey = [1; 32];
 const WRITER: WriterKey = [2; 32];
@@ -400,6 +400,44 @@ fn prune_drops_tombstones_no_writer_can_reach() {
     .unwrap();
     assert_eq!(ids, vec![id(2)]);
     assert_eq!(st.records("lib").unwrap().len(), 1);
+}
+
+/// Review I1: a prune that finds nothing to prune doesn't hold the store's
+/// only writer (it did, decoding the whole state, at every checkpoint).
+#[test]
+fn a_prune_with_nothing_to_prune_takes_no_write_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = store(dir.path());
+    let ops = (0..1_000).map(|n| Op::Set(id(n), "a".into(), Value::Int(n as i64))).collect();
+    let c1 = WriterCommit { seq: 1, time_ms: T0, ops };
+    let mut control = new_control();
+    apply_all(&st, "lib", &mut control, &[(CREATOR, Arc::new(c1), Cid::of(b"1"))]);
+    let before = st.write_transactions();
+    assert_eq!(st.prune_state("lib", &[(CREATOR, 1, T0)]).unwrap(), 0);
+    assert_eq!(st.write_transactions(), before, "no write transaction");
+}
+
+/// Review I1: a prune of many tombstones deletes them in bounded write
+/// transactions (`BATCH_OPS` entries at most each), with the same result.
+#[test]
+fn a_prune_deletes_in_bounded_transactions() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = store(dir.path());
+    let gone = 2 * BATCH_OPS as u64 + 5;
+    let kept = 10;
+    let c1 = WriterCommit { seq: 1, time_ms: T0, ops: (0..gone + kept).map(|n| Op::Set(id(n), "a".into(), Value::Int(n as i64))).collect() };
+    let c2 = WriterCommit { seq: 2, time_ms: T0 + 10, ops: (0..gone).map(|n| Op::Delete(id(n))).collect() };
+    let mut control = new_control();
+    let commits = vec![(CREATOR, Arc::new(c1), Cid::of(b"1")), (CREATOR, Arc::new(c2), Cid::of(b"2"))];
+    apply_all(&st, "lib", &mut control, &commits);
+    let before = st.write_transactions();
+    assert_eq!(st.prune_state("lib", &[(CREATOR, 2, T0 + 10)]).unwrap(), gone as usize);
+    let writes = st.write_transactions() - before;
+    assert!(writes >= gone.div_ceil(BATCH_OPS as u64), "{gone} entries pruned in {writes} write transaction(s)");
+    let ids = state_ids(&st, "lib");
+    assert_eq!(ids, (gone..gone + kept).map(id).collect::<BTreeSet<_>>());
+    assert_eq!(st.records("lib").unwrap().len(), kept as usize);
+    assert_eq!(st.prune_state("lib", &[(CREATOR, 2, T0 + 10)]).unwrap(), 0, "nothing left to prune");
 }
 
 /// A lazily held library's view keeps records whose state isn't held here;
