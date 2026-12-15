@@ -6944,19 +6944,14 @@ async fn write_ops(d: &Daemon, ns: &str, mut ops: Vec<Op>) -> Result<u64, String
     // would stamp its first writes before its own grant, and every reader
     // would ignore them.
     // An own write merges only its own commits (ADR-0042 §14): what a sync
-    // fetched is the sync's to merge. Its rights are checked against the
-    // control part held (a catch-up adds every new commit's control before
-    // its first batch); merged first only when they don't allow the write,
-    // in case its grant has just arrived.
+    // fetched is the sync's to merge. Every new commit's control is merged
+    // first all the same: a grant, revoke or new read key just fetched
+    // counts for this write as before.
     let not_before = if new {
         0
     } else {
-        let held = ns_entry_get(d, ns).and_then(|e| e.lock().unwrap().control.as_ref().map(Control::merged_meta));
+        let merged = merge(d, ns, true)?;
         let own = own_writer(d, ns)?;
-        let merged = match held {
-            Some(m) if m.writers.get(&own).is_some_and(|r| r.contains(&Right::Write)) => m,
-            _ => merge(d, ns, true)?,
-        };
         // Writes before this node's grant has arrived would never count (they'd
         // be stamped before it): refuse them clearly instead of losing them.
         let writes_data = ops.iter().any(|op| matches!(op, Op::Set(..) | Op::Unset(..) | Op::Blocks(..) | Op::Delete(_)));
@@ -6969,7 +6964,12 @@ async fn write_ops(d: &Daemon, ns: &str, mut ops: Vec<Op>) -> Result<u64, String
                 &hex(&own)[..12]
             ));
         }
-        applied_after(d, ns)
+        // After its grant too, and any control held (a grant fetched and
+        // not merged yet, from a node whose clock is ahead).
+        let control_after = ns_entry_get(d, ns)
+            .and_then(|e| e.lock().unwrap().control.as_ref().and_then(|c| c.control().last().map(|(s, _)| s.0 + 1)))
+            .unwrap_or(0);
+        applied_after(d, ns).max(control_after)
     };
     // Only a change to keep tags or rules, or a deletion, can change what's
     // kept: own new content is kept anyway (deciding it read every record on
@@ -7350,6 +7350,11 @@ struct NsCache {
     /// How far each writer's chain is applied (sequence number, commit time,
     /// commit), as in the merge meta.
     applied: HashMap<[u8; 32], (u64, u64, Cid)>,
+    /// How far other writers' chains were read past their applied point
+    /// for their control operations alone (an own write's merge), which
+    /// `control` holds (sequence number, commit): read once, not on every
+    /// write. Cleared whenever `control` is replaced.
+    scanned: HashMap<[u8; 32], (u64, Cid)>,
     /// Commits applied since the last checkpoint.
     since_checkpoint: usize,
     /// Their operations: an import is a few commits of many.
@@ -7567,6 +7572,7 @@ fn load_merge(d: &Daemon, ns: &str, arc: &Mutex<NsCache>) -> Result<(), String> 
     {
         let mut e = arc.lock().unwrap();
         e.control = Some(control);
+        e.scanned.clear();
         e.applied = meta.applied.into_iter().collect();
         e.from_start = meta.from_start;
         // A swap a crash interrupted is brought in line.
@@ -7646,6 +7652,7 @@ fn reset_from_checkpoint(d: &Daemon, ns: &str, arc: &Mutex<NsCache>, cp: &Checkp
     {
         let mut e = arc.lock().unwrap();
         e.control = Some(control);
+        e.scanned.clear();
         e.applied = applied.into_iter().collect();
         e.since_checkpoint = 0;
         e.ops_since_checkpoint = 0;
@@ -7732,6 +7739,7 @@ fn rebuild(d: &Daemon, ns: &str, arc: &Mutex<NsCache>) -> Result<(), String> {
     {
         let mut e = arc.lock().unwrap();
         e.control = Some(control);
+        e.scanned.clear();
         e.applied = applied.into_iter().collect();
         e.since_checkpoint += chains.values().map(Vec::len).sum::<usize>();
         e.ops_since_checkpoint += chains.values().flatten().map(|(_, _, c)| c.ops.len()).sum::<usize>();
@@ -7812,19 +7820,33 @@ struct CaughtUp {
 /// applied can't make any of them late.
 fn catch_up(d: &Daemon, ns: &str, arc: &Mutex<NsCache>, turn: &mut startup::Turn<'_>, own_only: bool) -> Result<CaughtUp, String> {
     let (addr, own, heads) = chain_heads(d, ns)?;
-    let (applied, control) = {
+    let (applied, scanned, control) = {
         let e = arc.lock().unwrap();
-        (e.applied.clone(), e.control.clone().expect("loaded"))
+        (e.applied.clone(), e.scanned.clone(), e.control.clone().expect("loaded"))
     };
     let now = now_ms();
     let mut out = CaughtUp::default();
     let mut pending: Vec<Pending> = Vec::new();
     let mut new_control: Vec<(vork_core::ops::Stamp, Op)> = Vec::new();
+    let mut scan_to = Vec::new();
     let mut named = Vec::new();
     let mut held = 0;
     for (w, last) in heads {
-        let (done, last_time, at) = applied.get(&w).copied().unwrap_or((0, 0, Cid::of(b"")));
-        let stop = applied.contains_key(&w).then_some(at);
+        // Another writer's commits, for an own write: only their control,
+        // read past what was read for it before. The one exception to an
+        // own write waiting for one batch (ADR-0042 §14): the first write
+        // after a sync fetched many commits reads each of them once, in its
+        // turn (5,000 small commits: see `control_scan_waits`); later
+        // writes read only what came since.
+        let control_only = own_only && w != own;
+        let (mut done, last_time, at) = applied.get(&w).copied().unwrap_or((0, 0, Cid::of(b"")));
+        let mut stop = applied.contains_key(&w).then_some(at);
+        if control_only && let Some((seq, cid)) = scanned.get(&w).filter(|(seq, _)| *seq > done) {
+            (done, stop) = (*seq, Some(*cid));
+        }
+        if control_only && last.is_some_and(|(c, _)| Some(c) == stop) {
+            continue;
+        }
         let mut walked: Vec<Pending> = Vec::new();
         let mut control_here = Vec::new();
         let complete = walk_back(d, &addr, last, stop, |c, cid, file| {
@@ -7840,7 +7862,7 @@ fn catch_up(d: &Daemon, ns: &str, arc: &Mutex<NsCache>, turn: &mut startup::Turn
                 }
             }
             let n = file.ops.len();
-            let keep = n == 0 || held + n <= BATCH_OPS;
+            let keep = !control_only && (n == 0 || held + n <= BATCH_OPS);
             if keep {
                 held += n;
             }
@@ -7866,14 +7888,18 @@ fn catch_up(d: &Daemon, ns: &str, arc: &Mutex<NsCache>, turn: &mut startup::Turn
             out.rebuild = true;
         }
         new_control.extend(control_here);
-        if !own_only || w == own {
+        if control_only {
+            if let Some(p) = walked.last() {
+                scan_to.push((w, p.seq, p.cid));
+            }
+        } else {
             pending.extend(walked);
         }
     }
     if let Some(n) = arc.lock().unwrap().named.as_mut() {
         n.extend(named);
     }
-    if out.rebuild || pending.is_empty() {
+    if out.rebuild {
         return Ok(out);
     }
     // Control first, for all of them, as before: then batches can't meet a
@@ -7888,14 +7914,24 @@ fn catch_up(d: &Daemon, ns: &str, arc: &Mutex<NsCache>, turn: &mut startup::Turn
         out.rebuild = true;
         return Ok(out);
     }
-    if !new_control.is_empty() {
-        // In the cache before the first batch: a caller that takes the turn
-        // between batches merges with it.
-        let mut control = control;
-        for (s, op) in new_control {
-            control.add(s, op);
+    {
+        // In the cache before the first batch (and with no batch at all):
+        // a caller that takes the turn between batches, or an own write
+        // checking its rights, merges with it.
+        let mut e = arc.lock().unwrap();
+        if !new_control.is_empty() {
+            let mut control = control;
+            for (s, op) in new_control {
+                control.add(s, op);
+            }
+            e.control = Some(control);
         }
-        arc.lock().unwrap().control = Some(control);
+        for (w, seq, cid) in scan_to {
+            e.scanned.insert(w, (seq, cid));
+        }
+    }
+    if pending.is_empty() {
+        return Ok(out);
     }
     let total = pending.len() as u64;
     let mut done = 0;
@@ -10374,6 +10410,138 @@ mod merge_tests {
         let writer = ChannelKey::from_secrets(seed, addr.read_key).writer();
         d.store.set_writer_head(&addr.ns_id(), &vork_store::WriterHead { writer, head: c.head.clone(), commit: c.last.unwrap() }).unwrap();
         d.store.remove_own_channel(name).unwrap();
+    }
+
+    /// Publishes commits of the writer of `seed` into `ns`'s chains (going
+    /// on from its head here) without merging them, as a sync's fetch
+    /// leaves them, each stamped no earlier than `not_before`.
+    async fn fetched(d: &Daemon, ns: &str, seed: [u8; 32], commits: Vec<Vec<Op>>, not_before: u64) {
+        let addr = current_addr(d, ns).unwrap();
+        let name = "fetched-test";
+        let key = ChannelKey::from_secrets(seed, addr.read_key);
+        d.store.create_channel(name, seed, addr.read_key).unwrap();
+        if key.writer() != addr.writer {
+            d.store.set_member_channel(name, &addr.ns_id()).unwrap();
+        }
+        if let Some(h) = d.store.writer_heads(&addr.ns_id()).unwrap().into_iter().find(|h| h.writer == key.writer()) {
+            let mut c = d.store.own_channel(name).unwrap().unwrap();
+            c.seq = Head::decode(&h.head).unwrap().seq;
+            c.last = Some(h.commit);
+            c.head = h.head.clone();
+            d.store.update_own_channel(&c).unwrap();
+        }
+        for ops in commits {
+            publish_channel(d, name, OpsFile { ops }.encode(), false, not_before).await.unwrap();
+        }
+        let c = d.store.own_channel(name).unwrap().unwrap();
+        d.store.set_writer_head(&addr.ns_id(), &vork_store::WriterHead { writer: key.writer(), head: c.head.clone(), commit: c.last.unwrap() }).unwrap();
+        d.store.remove_own_channel(name).unwrap();
+    }
+
+    const CREATOR_SEED: [u8; 32] = [0x31; 32];
+    const MEMBER_IDENTITY: [u8; 64] = [0x64; 64];
+
+    /// Library `ns` made by another node (its first commit granting this
+    /// node `write`), joined here as a member and merged: this node's writer.
+    async fn member_library(d: &Daemon, ns: &str, read_key: [u8; 32]) -> [u8; 32] {
+        let creator = ChannelKey::from_secrets(CREATOR_SEED, read_key).writer();
+        let seed: [u8; 32] = MEMBER_IDENTITY[32..].try_into().unwrap();
+        let own = ChannelKey::from_secrets(seed, read_key).writer();
+        d.store.set_ns_info(ns, &creator, &read_key).unwrap();
+        d.store.set_ns_identity(ns, &MEMBER_IDENTITY).unwrap();
+        d.store.create_channel(&ns_channel(ns), seed, read_key).unwrap();
+        d.store.set_member_channel(&ns_channel(ns), &ChannelAddr { writer: creator, read_key }.ns_id()).unwrap();
+        fetched(d, ns, CREATOR_SEED, vec![vec![Op::Set([0xc0; 16], "title".into(), Value::Str("theirs".into()))]], 0).await;
+        materialize(d, ns).unwrap();
+        own
+    }
+
+    /// A grant fetched by a sync and not merged yet lets the own write go
+    /// out (it was refused: "its grant hasn't reached it").
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_grant_just_fetched_lets_the_write_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = test_daemon(dir.path()).await;
+        let own = member_library(&d, "lib", [0x11; 32]).await;
+        fetched(&d, "lib", CREATOR_SEED, vec![vec![Op::Grant(own, vec![Right::Write])]], 0).await;
+        write_ops(&d, "lib", vec![Op::Set([0xe1; 16], "title".into(), Value::Str("mine".into()))]).await.unwrap();
+        materialize(&d, "lib").unwrap();
+        assert!(d.store.get_record("lib", &[0xe1; 16]).unwrap().is_some());
+    }
+
+    /// ADR-0017's clock: a grant from a node whose clock is ahead of this
+    /// one's, fetched and not merged yet: the own write is stamped after it
+    /// (else every node ignores it, stamped before its writer's grant).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_own_write_is_stamped_after_a_grant_just_fetched() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = test_daemon(dir.path()).await;
+        let own = member_library(&d, "lib", [0x11; 32]).await;
+        let ahead = now_ms() + 10 * 60_000;
+        fetched(&d, "lib", CREATOR_SEED, vec![vec![Op::Grant(own, vec![Right::Write])]], ahead).await;
+        write_ops(&d, "lib", vec![Op::Set([0xe1; 16], "title".into(), Value::Str("mine".into()))]).await.unwrap();
+        materialize(&d, "lib").unwrap();
+        assert!(d.store.get_record("lib", &[0xe1; 16]).unwrap().is_some(), "the own write counts");
+        let own_time = d.store.merge_meta("lib").unwrap().unwrap().applied[&own].1;
+        assert!(own_time > ahead, "stamped {own_time}, the grant {ahead}");
+    }
+
+    /// A rekey fetched and not merged yet: the own write goes out under the
+    /// new read key, not the old one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_own_write_takes_a_rekey_just_fetched() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = test_daemon(dir.path()).await;
+        let old_key = [0x11; 32];
+        let own = member_library(&d, "lib", old_key).await;
+        fetched(&d, "lib", CREATOR_SEED, vec![vec![Op::Grant(own, vec![Right::Write])]], 0).await;
+        materialize(&d, "lib").unwrap();
+        let new_key = [0x22; 32];
+        let wrapped = keywrap::wrap(&keywrap::public(&MEMBER_IDENTITY), &new_key, [5; 32], [6; 16]);
+        fetched(&d, "lib", CREATOR_SEED, vec![vec![Op::Rekey(1, vec![(own, wrapped)])]], 0).await;
+        let seq = write_ops(&d, "lib", vec![Op::Set([0xe1; 16], "title".into(), Value::Str("mine".into()))]).await.unwrap();
+        let ns_id = ChannelAddr { writer: ChannelKey::from_secrets(CREATOR_SEED, old_key).writer(), read_key: old_key }.ns_id();
+        let head = d.store.key_head(&ns_id, &own, &vork_core::channel::key_id(&new_key)).unwrap().map(|h| Head::decode(&h).unwrap().seq);
+        assert_eq!(head, Some(seq), "the write's head is under the new key");
+    }
+
+    /// A revoke of this node fetched and not merged yet: the own write is
+    /// refused, as before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_own_write_is_refused_after_a_revoke_just_fetched() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = test_daemon(dir.path()).await;
+        let own = member_library(&d, "lib", [0x11; 32]).await;
+        fetched(&d, "lib", CREATOR_SEED, vec![vec![Op::Grant(own, vec![Right::Write])]], 0).await;
+        materialize(&d, "lib").unwrap();
+        fetched(&d, "lib", CREATOR_SEED, vec![vec![Op::Revoke(own)]], 0).await;
+        let r = write_ops(&d, "lib", vec![Op::Set([0xe1; 16], "title".into(), Value::Str("mine".into()))]).await;
+        assert!(r.is_err(), "{r:?}");
+    }
+
+    /// How long own writes wait with many small commits of another writer
+    /// fetched and not merged: the first reads each for its control, the
+    /// next only what came since (ADR-0042 §14's one exception, measured:
+    /// `cargo test --release -p vork-storage-node --bin vorkd
+    /// control_scan_waits -- --ignored --nocapture`; VORK_SCAN_COMMITS
+    /// commits, 5,000 by default).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "a measurement, minutes to set up"]
+    async fn control_scan_waits() {
+        let n: u64 = std::env::var("VORK_SCAN_COMMITS").ok().and_then(|v| v.parse().ok()).unwrap_or(5_000);
+        let dir = tempfile::tempdir().unwrap();
+        let d = test_daemon(dir.path()).await;
+        write_ops(&d, "lib", vec![Op::Set([0xe0; 16], "title".into(), Value::Str("first".into()))]).await.unwrap();
+        let seed = [0x42; 32];
+        let foreign = ChannelKey::from_secrets(seed, current_addr(&d, "lib").unwrap().read_key).writer();
+        write_ops(&d, "lib", vec![Op::Grant(foreign, vec![Right::Write])]).await.unwrap();
+        let commits = (1..=n).map(|i| vec![Op::Set(foreign_id(i), "v".into(), Value::Str("x".repeat(100)))]).collect();
+        fetched(&d, "lib", seed, commits, applied_after(&d, "lib")).await;
+        for (i, rec) in [[0xe1; 16], [0xe2; 16], [0xe3; 16]].into_iter().enumerate() {
+            let began = Instant::now();
+            write_ops(&d, "lib", vec![Op::Set(rec, "title".into(), Value::Str("mine".into()))]).await.unwrap();
+            println!("own write {} with {n} foreign commits unmerged: {:?}", i + 1, began.elapsed());
+        }
     }
 
     fn foreign_id(n: u64) -> RecordId {
