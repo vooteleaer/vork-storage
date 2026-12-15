@@ -66,6 +66,7 @@ With them the phone runs at 0.5–1.5 GB. But a parked library that changes is l
    - swaps the new `STATE` in when it is whole, then brings the view in line (see 11).
 6. **Checkpoints are made from `STATE`,** read in id order and streamed into the Prolly tree builder. Joining from a checkpoint streams its leaves into `STATE`. A lazily held library holds only the entries of the leaves it fetched, as now. It never checkpoints from them.
 7. **Pruning tombstones** walks the library's `STATE` at checkpoint time, as `State::prunable` does on the whole state now.
+   - Each writer's reach is its applied point's seq with its `last_time` (its last accepted commit's time, from `MergeMeta.accepted`), not the frontier commit's own time (ADR-0018 addendum 2026-12-15).
 8. **Upgrading:** the first start of the new vorkd builds `STATE` for each library once, before serving it.
    - It starts from the local checkpoint, streamed, plus the commits since. With no usable checkpoint, it starts from the chains.
    - Batches as in 3.

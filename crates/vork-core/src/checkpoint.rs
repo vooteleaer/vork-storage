@@ -175,6 +175,9 @@ impl Checkpoint {
         if chains.keys().any(|w| !self.frontier.iter().any(|f| f.writer == *w)) {
             return Ok(Some("the history given has writers it doesn't name"));
         }
+        // Built from the chains, it knows each writer's last accepted commit
+        // (`ops::accepted`) up to its frontier: pruning bounds the writer's
+        // next operation by that commit's time, not the frontier's.
         let mut replayed = State::build(creator, chains, now_ms);
         replayed.prune(&replayed.prunable(&Self::reach(&self.frontier)));
         Ok(if replayed.control() != claimed.control() {
@@ -480,6 +483,37 @@ mod tests {
         let mut short = chains.clone();
         short.get_mut(&ALICE).unwrap().pop();
         assert!(honest.check(&store, &ALICE, &short, 1_000).unwrap().is_some());
+    }
+
+    /// Bob's frontier commit is misdated ahead: the checkpoint keeps the
+    /// tombstone he could still precede (his next commit is checked against
+    /// his last accepted one), and it checks against the chains.
+    #[test]
+    fn a_misdated_frontier_commit_keeps_its_tombstones_in_checkpoints() {
+        let r: RecordId = [7; 16];
+        let now = 1_000;
+        let c = |seq, time_ms, ops| WriterCommit { seq, time_ms, ops };
+        let mut chains = Chains::new();
+        chains.insert(
+            ALICE,
+            vec![
+                c(1, 100, vec![Op::Grant(BOB, vec![Right::Write]), Op::Set(r, "a".into(), Value::Int(1))]),
+                c(2, 200, vec![Op::Delete(r)]),
+                c(3, 300, vec![Op::Set([8; 16], "a".into(), Value::Int(1))]),
+            ],
+        );
+        chains.insert(BOB, vec![c(1, 150, vec![]), c(2, now + 2 * crate::ops::MAX_CLOCK_AHEAD_MS, vec![])]);
+        let frontier: Vec<Frontier> = chains
+            .iter()
+            .map(|(w, c)| Frontier { writer: *w, seq: c.len() as u64, time_ms: c.last().unwrap().time_ms, commit: Cid::of(w) })
+            .collect();
+        let secret = state_secret(&[4; 32]);
+        let mut store = Mem::default();
+        let cp = Checkpoint::save(&mut store, &secret, &State::build(&ALICE, &chains, now), frontier.clone()).unwrap();
+        assert_eq!(cp.frontier, frontier, "the frontier keeps each last commit's own time");
+        let kept = cp.load(&store, &ALICE).unwrap().stamped();
+        assert!(kept.iter().any(|(id, s)| *id == r && s.deleted.is_some()), "the tombstone is kept");
+        assert_eq!(cp.check(&store, &ALICE, &chains, now).unwrap(), None);
     }
 
     #[test]

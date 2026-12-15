@@ -575,6 +575,13 @@ pub struct State {
     /// Records touched since [`State::take_dirty`] was last called: a view
     /// built from the state updates only these instead of comparing everything.
     dirty: std::collections::BTreeSet<RecordId>,
+    /// Each writer's last accepted commit (seq, time), when the state was
+    /// built from whole chains ([`State::build`]) and kept up by
+    /// [`State::apply_commits`] since: [`State::prunable`] bounds a writer's
+    /// next operation by it, not by a misdated frontier commit's time. None
+    /// for a state from elsewhere (a checkpoint), which knows only its
+    /// frontier. In memory only, never encoded.
+    accepted: Option<BTreeMap<WriterKey, (u64, u64)>>,
 }
 
 impl State {
@@ -643,6 +650,13 @@ impl State {
         for (s, op) in &data {
             self.apply(*s, op);
         }
+        if let Some(accepted) = &mut self.accepted {
+            for (w, c) in commits {
+                if accepted.get(w).is_none_or(|(seq, _)| *seq < c.seq) {
+                    accepted.insert(*w, (c.seq, c.time_ms));
+                }
+            }
+        }
         true
     }
 
@@ -655,6 +669,11 @@ impl State {
         for (s, op) in &data {
             st.apply(*s, op);
         }
+        let mut accepted = BTreeMap::new();
+        for (w, c) in &commits {
+            accepted.insert(*w, (c.seq, c.time_ms));
+        }
+        st.accepted = Some(accepted);
         st
     }
 
@@ -870,8 +889,14 @@ impl State {
     /// operation stamped before their deletion (ADR-0018, pruning tombstones).
     ///
     /// `frontier`: how far each writer's chain has been applied, as
-    /// (writer, seq, time). A chain's times never go back (ADR-0017), so a
-    /// writer's next operation is stamped above `(time, writer, seq, max)`.
+    /// (writer, seq, time). A writer's next commit is checked against its
+    /// last accepted one (ADR-0017), so its next operation is stamped above
+    /// `(time, writer, seq, max)` with `time` that commit's: where the state
+    /// knows it ([`State::build`]), it's used instead of the frontier's (a
+    /// frontier commit misdated ahead would otherwise let every tombstone
+    /// go, and the writer's next commit could precede them; ADR-0018
+    /// addendum 2026-12-15). A writer with no accepted commit up to its
+    /// frontier counts as having written nothing.
     /// A tombstone `d` is needed while some writer could still send one at or
     /// below `d` with write rights: for each of its grant intervals `(g, r]`,
     /// an operation is possible in `(max(g, next), min(r, d)]`. Writers absent
@@ -879,8 +904,20 @@ impl State {
     /// grants is ignored (it only ends rights earlier), so the rule errs on
     /// the side of keeping.
     pub fn prunable(&self, frontier: &[(WriterKey, u64, u64)]) -> Vec<RecordId> {
-        let windows = self.control.write_windows(frontier);
+        let windows = self.control.write_windows(&self.accepted_reach(frontier));
         self.records.iter().filter(|(_, r)| r.prunable(&windows)).map(|(id, _)| *id).collect()
+    }
+
+    /// `frontier` with each writer's time its last accepted commit's, where
+    /// the state knows it. A writer whose last accepted commit isn't known
+    /// at or before its frontier (none, or the state is past the frontier)
+    /// is left out: it counts as having written nothing, which keeps more.
+    fn accepted_reach(&self, frontier: &[(WriterKey, u64, u64)]) -> Vec<(WriterKey, u64, u64)> {
+        let Some(accepted) = &self.accepted else { return frontier.to_vec() };
+        frontier
+            .iter()
+            .filter_map(|(w, seq, _)| accepted.get(w).filter(|(at, _)| at <= seq).map(|(_, t)| (*w, *seq, *t)))
+            .collect()
     }
 
     /// Drops these records' CRDT state entirely (see [`State::prunable`]).
@@ -1005,6 +1042,33 @@ mod tests {
         // A later op revives it as before (its stamp is above the delete).
         st.apply((400, BOB, 2, 0), &Op::Set(R, "title".into(), s("back")));
         assert_eq!(st.record(&R).unwrap().attrs.get("title"), Some(&s("back")));
+    }
+
+    /// Bob's last commit is misdated ahead (dropped by `accepted`): his next
+    /// commit is checked against his last accepted one, so it may be stamped
+    /// before Alice's later delete, and the tombstone has to stay.
+    #[test]
+    fn a_misdated_frontier_commit_keeps_tombstones() {
+        const NOW: u64 = 1_000;
+        let alice = vec![
+            c(100, vec![Op::Grant(BOB, vec![Right::Write]), Op::Set(R, "a".into(), Value::Int(1))]),
+            c(200, vec![Op::Delete(R)]),
+            c(300, vec![Op::Set(R2, "a".into(), Value::Int(1))]),
+        ];
+        let bob = vec![c(150, vec![Op::Set(R2, "b".into(), Value::Int(1))]), c(NOW + 2 * MAX_CLOCK_AHEAD_MS, vec![Op::Set(R2, "b".into(), Value::Int(2))])];
+        let ch = chains(vec![(ALICE, alice.clone()), (BOB, bob.clone())]);
+        let mut st = State::build(&ALICE, &ch, NOW);
+        let prunable = st.prunable(&reach(&ch));
+        assert!(!prunable.contains(&R), "Bob can still write before the delete");
+        st.prune(&prunable);
+        // Bob's next commit, dated after his last accepted one and before the delete.
+        let mut later = bob.clone();
+        later.push(c(180, vec![Op::Set(R, "a".into(), Value::Int(2))]));
+        let full = chains(vec![(ALICE, alice), (BOB, later)]);
+        let replay = State::build(&ALICE, &full, NOW);
+        assert!(replay.record(&R).is_none(), "the delete is later than Bob's set");
+        assert!(st.apply_commit(&BOB, full[&BOB].last().unwrap()));
+        assert_eq!(st.records(), replay.records(), "the pruned state agrees with the replay");
     }
 
     #[test]

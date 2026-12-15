@@ -9315,14 +9315,20 @@ fn merge(d: &Daemon, ns: &str, own_only: bool) -> Result<vork_core::ops::Merged,
             e.ops_since_checkpoint = 0;
             let frontier: Vec<Frontier> =
                 e.applied.iter().map(|(w, (seq, time_ms, commit))| Frontier { writer: *w, seq: *seq, time_ms: *time_ms, commit: *commit }).collect();
-            Some(frontier)
+            // Pruning bounds each writer's next operation by its last
+            // accepted commit's time (`last_time`), not by a misdated
+            // frontier commit's (ADR-0018 addendum 2026-12-15), as
+            // `Checkpoint::check` does from the chains. A writer with no
+            // accepted commit has 0 there: no operation of its precedes it,
+            // so that prunes as leaving it out does.
+            let reach: Vec<([u8; 32], u64, u64)> = e.applied.iter().map(|(w, a)| (*w, a.0, last_time(a, e.accepted.get(w)))).collect();
+            Some((frontier, reach))
         } else {
             None
         }
     };
-    if let Some(frontier) = checkpoint {
+    if let Some((frontier, reach)) = checkpoint {
         // The same tombstones the checkpoint leaves out go from the state too.
-        let reach: Vec<([u8; 32], u64, u64)> = frontier.iter().map(|f| (f.writer, f.seq, f.time_ms)).collect();
         let control = arc.lock().unwrap().control.clone().expect("loaded");
         let made = d.store.prune_state(ns, &reach).and_then(|gone| {
             if gone > 0 {
@@ -11751,6 +11757,41 @@ mod merge_tests {
         assert!(made == old.encode(), "the checkpoint differs from the in-memory path's");
         let (ok, said) = verify_checkpoint(&d, "lib").unwrap();
         assert!(ok, "{said}");
+    }
+
+    /// A writer whose last commit is misdated ahead can still send one
+    /// stamped before a later delete (its next commit is checked against its
+    /// last accepted one): a checkpoint keeps that tombstone in the state,
+    /// and the writer's next commit setting the record leaves it deleted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_misdated_commit_keeps_tombstones_its_writer_could_precede() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = test_daemon(dir.path()).await;
+        let (seed_b, seed_c) = ([0x42; 32], [0x43; 32]);
+        granted_writer(&d, seed_b).await;
+        let c = ChannelKey::from_secrets(seed_c, current_addr(&d, "lib").unwrap().read_key).writer();
+        write_ops(&d, "lib", vec![Op::Grant(c, vec![Right::Write])]).await.unwrap();
+        let r = foreign_id(1);
+        let set = |v: &str| vec![Op::Set(r, "v".into(), Value::Str(v.into()))];
+        // B sets the record now; C deletes it an hour ahead (accepted).
+        fetched(&d, "lib", seed_b, vec![set("one")], 0).await;
+        fetched(&d, "lib", seed_c, vec![vec![Op::Delete(r)]], now_ms() + 3_600_000).await;
+        materialize(&d, "lib").unwrap();
+        assert!(d.store.get_record("lib", &r).unwrap().is_none());
+        // B's next is misdated (dropped); an own write goes past the delete.
+        fetched(&d, "lib", seed_b, vec![vec![Op::Set(foreign_id(2), "v".into(), Value::Str("ahead".into()))]], now_ms() + 2 * MAX_CLOCK_AHEAD_MS).await;
+        materialize(&d, "lib").unwrap();
+        write_ops(&d, "lib", vec![Op::Set([0xe1; 16], "title".into(), Value::Str("mine".into()))]).await.unwrap();
+        ns_entry(&d, "lib").lock().unwrap().since_checkpoint = CHECKPOINT_EVERY;
+        materialize(&d, "lib").unwrap();
+        assert!(d.store.ns_checkpoint("lib").unwrap().is_some(), "a checkpoint");
+        assert!(d.store.state_record("lib", &r).unwrap().is_some_and(|s| s.deleted.is_some()), "the tombstone is still in the state");
+        let (ok, said) = verify_checkpoint(&d, "lib").unwrap();
+        assert!(ok, "{said}");
+        // B's next commit, dated now: after its last accepted one, before the delete.
+        fetched(&d, "lib", seed_b, vec![set("back")], 0).await;
+        materialize(&d, "lib").unwrap();
+        assert!(d.store.get_record("lib", &r).unwrap().is_none(), "the record stays deleted");
     }
 
     /// A control operation fetched with a stamp older than data applied (a
