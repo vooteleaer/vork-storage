@@ -5366,6 +5366,15 @@ mod test_hooks {
     thread_local! {
         /// Called in a lazy join after it lets the turn go.
         pub static AFTER_JOIN_YIELD: RefCell<Option<Box<dyn FnMut()>>> = RefCell::new(None);
+        /// Called just before a checkpoint becomes the library's.
+        pub static BEFORE_CHECKPOINT_SET: RefCell<Option<Box<dyn FnMut()>>> = RefCell::new(None);
+    }
+    pub fn before_checkpoint_set() {
+        let hook = BEFORE_CHECKPOINT_SET.with(|h| h.borrow_mut().take());
+        if let Some(mut f) = hook {
+            f();
+            BEFORE_CHECKPOINT_SET.with(|h| *h.borrow_mut() = Some(f));
+        }
     }
     pub fn after_join_yield() {
         let hook = AFTER_JOIN_YIELD.with(|h| h.borrow_mut().take());
@@ -5441,7 +5450,16 @@ async fn install_checkpoint(d: &Daemon, ns: &str, peer: &PeerId, link: LinkId, f
         }
     }
     progress(d, ns, "Reading its records", 0, None);
-    take_checkpoint(d, ns, &cp, Some(file))?;
+    adopt_checkpoint(d, ns, &cp, file)
+}
+
+/// Makes checkpoint `cp` (its file `file`) library `ns`'s state and its
+/// checkpoint. Its chunks are pinned and served first: the library's
+/// checkpoint is never one that may be evicted (a lazily held library whose
+/// checkpoint is gone would replay its chains). Not taken, the file's own
+/// chunks are let go again.
+fn adopt_checkpoint(d: &Daemon, ns: &str, cp: &Checkpoint, file: &FileRef) -> Result<(), String> {
+    let lazy = d.store.ns_lazy(ns).map_err(|e| e.to_string())?;
     let chunks = if lazy { manifest_chunks(&d.store, file)? } else { file_chunks(&d.store, file)? };
     for (c, _) in &chunks {
         if let Some(t) = d.store.tier(c).map_err(|e| e.to_string())? {
@@ -5449,8 +5467,23 @@ async fn install_checkpoint(d: &Daemon, ns: &str, peer: &PeerId, link: LinkId, f
         }
     }
     d.store.register_serving(&chunks).map_err(|e| e.to_string())?;
-    d.store.set_ns_checkpoint(ns, file).map_err(|e| e.to_string())?;
-    Ok(())
+    let taken = take_checkpoint(d, ns, cp, Some(file)).and_then(|_| set_checkpoint(d, ns, file));
+    if taken.is_err() && d.store.ns_checkpoint(ns).map_err(|e| e.to_string())?.as_ref() != Some(file) {
+        let keep: std::collections::HashSet<Cid> = match d.store.ns_checkpoint(ns).map_err(|e| e.to_string())? {
+            Some(current) => manifest_chunks(&d.store, &current)?.into_iter().map(|(c, _)| c).collect(),
+            None => Default::default(),
+        };
+        let mine: Vec<Cid> = manifest_chunks(&d.store, file)?.into_iter().map(|(c, _)| c).filter(|c| !keep.contains(c)).collect();
+        d.store.release_chunks(&mine).map_err(|e| e.to_string())?;
+    }
+    taken
+}
+
+/// Makes `file` library `ns`'s checkpoint.
+fn set_checkpoint(d: &Daemon, ns: &str, file: &FileRef) -> Result<(), String> {
+    #[cfg(test)]
+    test_hooks::before_checkpoint_set();
+    d.store.set_ns_checkpoint(ns, file).map_err(|e| e.to_string())
 }
 
 /// Makes checkpoint `cp` (its tree, or a lazily held library's leaves of
@@ -5554,7 +5587,7 @@ fn take_checkpoint(d: &Daemon, ns: &str, cp: &Checkpoint, file: Option<&FileRef>
     // The library's checkpoint from here on: a repair after this point
     // starts from it, not from the one the join went beyond.
     if let Some(file) = file {
-        d.store.set_ns_checkpoint(ns, file).map_err(|e| e.to_string())?;
+        set_checkpoint(d, ns, file)?;
     }
     {
         let mut e = arc.lock().unwrap();
@@ -8417,7 +8450,11 @@ fn build(d: &Daemon, ns: &str, arc: &Mutex<NsCache>, turn: &mut startup::Turn<'_
     {
         let mut e = arc.lock().unwrap();
         e.caught_up = clean(&up);
-        // Spans of another state's leaves don't count for this one.
+        // Spans of another state's leaves don't count for this one. Nothing
+        // they would have dropped stays shown by it: a build that doesn't
+        // keep the view brings the whole view in line with its state; one
+        // that keeps it while the history comes (partial) is followed by
+        // one that doesn't; a lazy reset passes its own spans below.
         e.stale_spans.clear();
     }
     if up.rebuild && !up.damaged {
@@ -11997,6 +12034,79 @@ mod merge_tests {
         join_fetched(&d, "lib", &[cp.state.unwrap()]).unwrap();
         assert!(d.store.get_record("lib", &stray).unwrap().is_none(), "the leaf's span drops it");
         assert!(d.store.get_record("lib", &foreign_id(10)).unwrap().is_some(), "the leaf's records stay");
+    }
+
+    /// A checkpoint fetched as cache becomes the library's only with its
+    /// chunks pinned and served: at the moment it's set, they are; and a
+    /// failure before it leaves the old one the library's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_checkpoint_is_the_librarys_only_once_pinned() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = test_daemon(dir.path()).await;
+        let seed = [0x42; 32];
+        checkpointed(&d, seed, 5, 10).await;
+        d.store.set_ns_lazy("lib", true).unwrap();
+        fetched(&d, "lib", seed, vec![vec![Op::Set(foreign_id(10), "v".into(), Value::Str("newer".into()))]], 0).await;
+        materialize(&d, "lib").unwrap();
+        let old = d.store.ns_checkpoint("lib").unwrap().unwrap();
+        let newer = checkpoint_of_chains(&d, "lib", None);
+        // Its file as advance_lazy fetches it: cache.
+        let addr = current_addr(&d, "lib").unwrap();
+        let file = manifest::write(&mut CacheTier(&d.store), &state_secret(&addr.read_key), &newer.encode()).unwrap();
+        let chunks = manifest_chunks(&d.store, &file).unwrap();
+        assert!(chunks.iter().all(|(c, _)| d.store.tier(c).unwrap().is_some_and(|t| t & tier::PINNED == 0)), "fetched as cache");
+        // A failure as it's taken: the library's checkpoint is the old one.
+        let fail: Box<dyn FnMut()> = Box::new(|| panic!("injected"));
+        test_hooks::BEFORE_CHECKPOINT_SET.with(|h| *h.borrow_mut() = Some(fail));
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| adopt_checkpoint(&d, "lib", &newer, &file)));
+        test_hooks::BEFORE_CHECKPOINT_SET.with(|h| *h.borrow_mut() = None);
+        assert!(failed.is_err());
+        assert_eq!(d.store.ns_checkpoint("lib").unwrap(), Some(old), "still the old one");
+        // Taken: pinned and served when it becomes the library's.
+        let seen = std::rc::Rc::new(std::cell::Cell::new(false));
+        let check: Box<dyn FnMut()> = {
+            let (d, chunks, seen) = (d.clone(), chunks.clone(), seen.clone());
+            Box::new(move || {
+                assert!(chunks.iter().all(|(c, _)| d.store.tier(c).unwrap().is_some_and(|t| t & tier::PINNED != 0)), "pinned before it's the library's");
+                seen.set(true);
+            })
+        };
+        test_hooks::BEFORE_CHECKPOINT_SET.with(|h| *h.borrow_mut() = Some(check));
+        adopt_checkpoint(&d, "lib", &newer, &file).unwrap();
+        test_hooks::BEFORE_CHECKPOINT_SET.with(|h| *h.borrow_mut() = None);
+        assert!(seen.get());
+        assert_eq!(d.store.ns_checkpoint("lib").unwrap(), Some(file));
+    }
+
+    /// Held spans kept while a catch-up wasn't clean go at the next clean
+    /// merge.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn kept_spans_go_at_the_next_clean_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = test_daemon(dir.path()).await;
+        let seed = [0x42; 32];
+        checkpointed(&d, seed, 5, 10).await;
+        d.store.set_ns_lazy("lib", true).unwrap();
+        let stray: RecordId = [&10u64.to_be_bytes()[..], &[0x77; 8]].concat().try_into().unwrap();
+        let mut records = d.store.records("lib").unwrap();
+        records.push(Record { id: stray, attrs: [("v".to_string(), Value::Str("pruned".into()))].into_iter().collect(), blocks: Vec::new() });
+        records.sort_by_key(|r| r.id);
+        d.store.replace_namespace("lib", &records).unwrap();
+        let arc = ns_entry(&d, "lib");
+        {
+            let mut e = arc.lock().unwrap();
+            e.caught_up = false;
+            e.gaps.insert([9; 32]); // not clean: kept
+        }
+        let mut turn = d.merging.enter("lib");
+        drop_held_spans(&d, "lib", &arc, &mut turn, vec![(foreign_id(10), foreign_id(59))]).unwrap();
+        drop(turn);
+        assert!(d.store.get_record("lib", &stray).unwrap().is_some(), "kept while not clean");
+        assert_eq!(arc.lock().unwrap().stale_spans.len(), 1);
+        arc.lock().unwrap().gaps.clear();
+        materialize(&d, "lib").unwrap();
+        assert!(d.store.get_record("lib", &stray).unwrap().is_none(), "dropped at the clean merge");
+        assert!(arc.lock().unwrap().stale_spans.is_empty());
     }
 
     /// A lazily held library's state and a checkpoint whose control part
