@@ -6132,37 +6132,76 @@ async fn fetch_paths(d: &Daemon, ns: &str, ids: &[RecordId], extra: &[PeerId], p
 
 /// Joins the records of the leaves held below `tops` (nodes of the
 /// checkpoint's tree just fetched) into a lazily held library's state
-/// (ADR-0042 §13).
+/// (ADR-0042 §13). The join lets the turn go between batches: a rebuild
+/// under way (another thread's), or a new state swapped in meanwhile, would
+/// leave what it joined in a state no longer in use, its leaves held here
+/// and so never fetched and joined again (review I2). It then waits for
+/// that rebuild outside the turn and joins them all again, into the state
+/// in use (a join is idempotent: field by field, by stamp).
 fn join_fetched(d: &Daemon, ns: &str, tops: &[prolly::Root]) -> Result<(), String> {
     materialize(d, ns)?; // (the library has its merge state first)
-    let mut turn = d.merging.enter(ns);
-    let mut buf: Vec<(RecordId, vork_core::ops::StampedRecord)> = Vec::new();
-    let mut joined: Result<u64, String> = Ok(d.store.change_count(ns).map_err(|e| e.to_string())?);
-    let mut spans: Vec<(RecordId, RecordId)> = Vec::new();
-    for top in tops {
-        prolly::for_each_present_leaf(&*d.store, top, &mut |leaf: Vec<(RecordId, Vec<u8>)>| {
-            if let (Some((first, _)), Some((last, _))) = (leaf.first(), leaf.last()) {
-                spans.push((*first, *last));
-            }
-            for (id, bytes) in leaf {
-                let r = vork_core::ops::StampedRecord::decode(&bytes).map_err(|_| prolly::TreeError::Corrupt("stamped record"))?;
-                buf.push((id, r));
-                if buf.len() >= JOIN_BATCH && joined.is_ok() {
-                    joined = d.store.join_state(ns, buf.drain(..)).map_err(|e| e.to_string());
-                    turn.yield_to_waiters();
-                }
-            }
-            Ok(())
-        })
-        .map_err(|e| e.to_string())?;
-    }
-    joined?;
-    let count = d.store.join_state(ns, buf.into_iter()).map_err(|e| e.to_string())?;
-    ns_changed_records(d, ns, count);
-    // A record their spans cover that they lack isn't in the checkpoint
-    // (deleted, its tombstone pruned): it goes from the view too.
     let arc = ns_entry(d, ns);
-    drop_held_spans(d, ns, &arc, &mut turn, spans)
+    let me = std::thread::current().id();
+    let others_build = |arc: &Mutex<NsCache>| arc.lock().unwrap().building.is_some_and(|t| t != me);
+    let generation = |d: &Daemon| -> Result<u32, String> { Ok(d.store.merge_meta(ns).map_err(|e| e.to_string())?.map_or(0, |m| m.generation)) };
+    loop {
+        let mut turn = d.merging.enter(ns);
+        if others_build(&arc) {
+            drop(turn);
+            wait_for_build(&arc);
+            continue;
+        }
+        let at = generation(d)?;
+        let moved = |d: &Daemon| -> Result<bool, String> { Ok(others_build(&arc) || generation(d)? != at) };
+        let mut buf: Vec<(RecordId, vork_core::ops::StampedRecord)> = Vec::new();
+        let mut joined: Result<u64, String> = Ok(d.store.change_count(ns).map_err(|e| e.to_string())?);
+        let mut spans: Vec<(RecordId, RecordId)> = Vec::new();
+        let mut stopped = false;
+        for top in tops {
+            prolly::for_each_present_leaf(&*d.store, top, &mut |leaf: Vec<(RecordId, Vec<u8>)>| {
+                if stopped {
+                    return Ok(());
+                }
+                if let (Some((first, _)), Some((last, _))) = (leaf.first(), leaf.last()) {
+                    spans.push((*first, *last));
+                }
+                for (id, bytes) in leaf {
+                    let r = vork_core::ops::StampedRecord::decode(&bytes).map_err(|_| prolly::TreeError::Corrupt("stamped record"))?;
+                    buf.push((id, r));
+                    if buf.len() >= JOIN_BATCH && joined.is_ok() && !stopped {
+                        joined = d.store.join_state(ns, buf.drain(..)).map_err(|e| e.to_string());
+                        turn.yield_to_waiters();
+                        #[cfg(test)]
+                        test_hooks::after_join_yield();
+                        stopped = moved(d).unwrap_or(true);
+                    }
+                }
+                Ok(())
+            })
+            .map_err(|e| e.to_string())?;
+            if stopped {
+                break;
+            }
+        }
+        joined?;
+        if stopped || moved(d)? {
+            drop(turn);
+            wait_for_build(&arc);
+            continue;
+        }
+        let count = d.store.join_state(ns, buf.into_iter()).map_err(|e| e.to_string())?;
+        ns_changed_records(d, ns, count);
+        // A record their spans cover that they lack isn't in the checkpoint
+        // (deleted, its tombstone pruned): it goes from the view too.
+        return drop_held_spans(d, ns, &arc, &mut turn, spans);
+    }
+}
+
+/// Waits, outside the library's turn, until no rebuild of it is under way.
+fn wait_for_build(arc: &Mutex<NsCache>) {
+    while arc.lock().unwrap().building.is_some() {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 /// A lazy member's sync: the records changed since the checkpoint need their
@@ -12050,6 +12089,89 @@ mod merge_tests {
         join_fetched(&d, "lib", &[cp.state.unwrap()]).unwrap();
         assert!(d.store.get_record("lib", &stray).unwrap().is_none(), "the leaf's span drops it");
         assert!(d.store.get_record("lib", &foreign_id(10)).unwrap().is_some(), "the leaf's records stay");
+    }
+
+    /// Review I2: a fetched leaf's join that lets the turn go while a full
+    /// merge swaps another state in (a repair from the library's checkpoint,
+    /// which doesn't name the leaf) doesn't leave what it joined in the
+    /// state no longer in use: the new state has the leaf's records.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fetched_leaf_join_starts_over_when_the_state_is_swapped_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = test_daemon(dir.path()).await;
+        let seed = [0x42; 32];
+        let foreign = checkpointed(&d, seed, 11, 100).await;
+        d.store.set_ns_lazy("lib", true).unwrap();
+        fetched(&d, "lib", seed, vec![vec![Op::Set(foreign_id(150), "v".into(), Value::Str("newer".into()))]], 0).await;
+        materialize(&d, "lib").unwrap();
+        // In the first join batch (IDs sort by number); a field only the
+        // fetched leaf has.
+        let early = foreign_id(200);
+        let newer = checkpoint_of_chains(&d, "lib", Some((foreign, Op::Set(early, "extra".into(), Value::Str("leaf".into())))));
+        let hooked = {
+            let d = d.clone();
+            let mut once = true;
+            Box::new(move || {
+                if std::mem::take(&mut once) {
+                    assert_eq!(repair(&d, "lib").unwrap(), Rebuilt::Built);
+                }
+            })
+        };
+        test_hooks::AFTER_JOIN_YIELD.with(|h| *h.borrow_mut() = Some(hooked));
+        let joined = join_fetched(&d, "lib", &[newer.state.unwrap()]);
+        test_hooks::AFTER_JOIN_YIELD.with(|h| *h.borrow_mut() = None);
+        joined.unwrap();
+        let r = d.store.state_record("lib", &early).unwrap().unwrap().visible(early).unwrap();
+        assert_eq!(r.attrs.get("extra"), Some(&Value::Str("leaf".into())), "the first batch's records are in the state in use");
+        assert_eq!(d.store.get_record("lib", &early).unwrap().unwrap().attrs.get("extra"), Some(&Value::Str("leaf".into())));
+        assert_eq!(d.store.get_record("lib", &foreign_id(150)).unwrap().unwrap().attrs["v"], Value::Str("newer".into()));
+    }
+
+    /// Review I2, mirroring `a_lazy_join_stops_for_a_rebuild_under_way`: a
+    /// rebuild started by another thread while a fetched leaf's join let the
+    /// turn go (not swapped in yet) would replace what's joined: the join
+    /// waits for it, then joins into the state in use.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fetched_leaf_join_waits_for_a_rebuild_under_way() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let d = test_daemon(dir.path()).await;
+        let seed = [0x42; 32];
+        let foreign = checkpointed(&d, seed, 11, 100).await;
+        d.store.set_ns_lazy("lib", true).unwrap();
+        materialize(&d, "lib").unwrap();
+        let early = foreign_id(200);
+        let newer = checkpoint_of_chains(&d, "lib", Some((foreign, Op::Set(early, "extra".into(), Value::Str("leaf".into())))));
+        let released = Arc::new(AtomicBool::new(false));
+        let builder = {
+            let arc = ns_entry(&d, "lib");
+            let released = released.clone();
+            let mut once = true;
+            Box::new(move || {
+                // Once, after the first yield: another thread starts a
+                // rebuild (it holds the build, not yet swapped in) and
+                // ends it a while later.
+                if !std::mem::take(&mut once) {
+                    return;
+                }
+                let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+                let (arc, released) = (arc.clone(), released.clone());
+                std::thread::spawn(move || {
+                    let _b = Building::start(&arc).unwrap();
+                    held_tx.send(()).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    released.store(true, Ordering::SeqCst);
+                });
+                held_rx.recv().unwrap();
+            })
+        };
+        test_hooks::AFTER_JOIN_YIELD.with(|h| *h.borrow_mut() = Some(builder));
+        let joined = join_fetched(&d, "lib", &[newer.state.unwrap()]);
+        test_hooks::AFTER_JOIN_YIELD.with(|h| *h.borrow_mut() = None);
+        joined.unwrap();
+        assert!(released.load(Ordering::SeqCst), "the join went on while a rebuild was under way");
+        let r = d.store.state_record("lib", &early).unwrap().unwrap().visible(early).unwrap();
+        assert_eq!(r.attrs.get("extra"), Some(&Value::Str("leaf".into())));
     }
 
     /// A checkpoint fetched as cache becomes the library's only with its
