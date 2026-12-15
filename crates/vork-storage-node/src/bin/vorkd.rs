@@ -5326,7 +5326,25 @@ fn local_commit(d: &Daemon, addr: &ChannelAddr, cid: &Cid, seed: &vork_core::See
     Commit::decode(&open(cid, seed, &ct).ok()?, addr).ok()
 }
 
+/// Counts kept per thread for tests: operations files read, and rebuilds.
+#[cfg(test)]
+mod counts {
+    use std::cell::Cell;
+    thread_local! {
+        pub static OPS_READS: Cell<u64> = const { Cell::new(0) };
+        pub static REBUILDS: Cell<u64> = const { Cell::new(0) };
+    }
+    pub fn bump(c: &'static std::thread::LocalKey<Cell<u64>>) {
+        c.with(|c| c.set(c.get() + 1));
+    }
+    pub fn get(c: &'static std::thread::LocalKey<Cell<u64>>) -> u64 {
+        c.with(Cell::get)
+    }
+}
+
 fn local_ops(d: &Daemon, root: &FileRef) -> Option<OpsFile> {
+    #[cfg(test)]
+    counts::bump(&counts::OPS_READS);
     manifest::read_all(&*d.store, root).ok().filter(|b| OpsFile::is_ops(b)).and_then(|b| OpsFile::decode(&b).ok())
 }
 
@@ -6958,6 +6976,10 @@ async fn write_ops(d: &Daemon, ns: &str, mut ops: Vec<Op>) -> Result<u64, String
         if writes_data && merged.writers.get(&own).is_some_and(|r| !r.contains(&Right::Write)) {
             return Err(format!("this node reads {ns} (a member invited to read): it may not write to it"));
         }
+        let held = ns_entry_get(d, ns).and_then(|e| e.lock().unwrap().control.clone());
+        if writes_data && !merged.writers.contains_key(&own) && held.is_some_and(|c| c.revoked(&own)) {
+            return Err(format!("this node's right to write to {ns} was revoked (writer {}…)", &hex(&own)[..12]));
+        }
         if writes_data && !merged.writers.get(&own).is_some_and(|r| r.contains(&Right::Write)) {
             return Err(format!(
                 "this node may not write to {ns} yet: its grant hasn't reached it (writer {}…; try again after the next sync)",
@@ -7351,10 +7373,14 @@ struct NsCache {
     /// commit), as in the merge meta.
     applied: HashMap<[u8; 32], (u64, u64, Cid)>,
     /// How far other writers' chains were read past their applied point
-    /// for their control operations alone (an own write's merge), which
-    /// `control` holds (sequence number, commit): read once, not on every
-    /// write. Cleared whenever `control` is replaced.
+    /// (by any merge's walk) with their control operations in `control`
+    /// (sequence number, commit): an own write reads each commit for its
+    /// control once, not on every write. Cleared whenever `control` is
+    /// replaced.
     scanned: HashMap<[u8; 32], (u64, Cid)>,
+    /// An own write found a rebuild needed and left it to the next full
+    /// merge (the held control still let it write).
+    rebuild_due: bool,
     /// Commits applied since the last checkpoint.
     since_checkpoint: usize,
     /// Their operations: an import is a few commits of many.
@@ -7675,6 +7701,8 @@ fn reset_from_checkpoint(d: &Daemon, ns: &str, arc: &Mutex<NsCache>, cp: &Checkp
 /// ADR-0042 Task 5: a bridge; the chains are read whole into memory (as
 /// before), where Task 5 streams them a batch at a time.
 fn rebuild(d: &Daemon, ns: &str, arc: &Mutex<NsCache>) -> Result<(), String> {
+    #[cfg(test)]
+    counts::bump(&counts::REBUILDS);
     let (addr, _, chains) = chains(d, ns, true)?;
     let from_start = chains.values().all(|c| c.first().is_none_or(|(seq, _, _)| *seq == 1));
     let (loaded, unusable, gaps) = {
@@ -7703,13 +7731,25 @@ fn rebuild(d: &Daemon, ns: &str, arc: &Mutex<NsCache>) -> Result<(), String> {
     let complete: Vec<(&[u8; 32], &Vec<Walked>)> = chains.iter().filter(|(w, _)| !gaps.contains(*w)).collect();
     let mut control_ops = Vec::new();
     let mut commits: Vec<([u8; 32], Arc<WriterCommit>, Cid)> = Vec::new();
+    // Each writer's applied point: its last commit (the ones left out are
+    // passed over for good, as before), at the time of its last accepted
+    // one. The time is what the next commit is checked against: the last
+    // accepted one's, as `accepted` checks it. A misdated last commit's
+    // would make every later commit of its writer look misdated (a rebuild
+    // each time), and stamp own writes after it (dropped everywhere).
+    let mut applied: std::collections::BTreeMap<[u8; 32], (u64, u64, Cid)> = std::collections::BTreeMap::new();
     for (w, chain) in &complete {
         // The commits that count, by the rule every node keeps (`accepted`).
         let dated: Vec<WriterCommit> = chain.iter().map(|(seq, _, c)| WriterCommit { seq: *seq, time_ms: c.time_ms, ops: Vec::new() }).collect();
-        let counted: std::collections::HashSet<u64> = ops::accepted(&dated, now).iter().map(|c| c.seq).collect();
+        let accepted = ops::accepted(&dated, now);
+        let last_time = accepted.last().map_or(0, |c| c.time_ms);
+        let counted: std::collections::HashSet<u64> = accepted.iter().map(|c| c.seq).collect();
         for (seq, cid, c) in chain.iter().filter(|(seq, _, _)| counted.contains(seq)) {
             control_ops.extend(c.ops.iter().enumerate().filter(|(_, op)| ops::is_control(op)).map(|(i, op)| ((c.time_ms, **w, *seq, i as u32), op.clone())));
             commits.push((**w, c.clone(), *cid));
+        }
+        if let Some((seq, cid, _)) = chain.last() {
+            applied.insert(**w, (*seq, last_time, *cid));
         }
     }
     let mut control = Control::new(&addr.writer, control_ops, None);
@@ -7724,8 +7764,6 @@ fn rebuild(d: &Daemon, ns: &str, arc: &Mutex<NsCache>) -> Result<(), String> {
         d.store.apply_shadow_batch(ns, generation, &mut control, batch).map_err(|e| e.to_string())?;
         done += batch.len() as u64;
     }
-    let applied: std::collections::BTreeMap<[u8; 32], (u64, u64, Cid)> =
-        complete.iter().filter_map(|(w, c)| c.last().map(|(seq, cid, wc)| (**w, (*seq, wc.time_ms, *cid)))).collect();
     // Not whole until the swap: false before it, true (if so) only after,
     // so a crash between never claims a state whole that isn't.
     d.store.set_from_start(ns, false).map_err(|e| e.to_string())?;
@@ -7740,6 +7778,7 @@ fn rebuild(d: &Daemon, ns: &str, arc: &Mutex<NsCache>) -> Result<(), String> {
         let mut e = arc.lock().unwrap();
         e.control = Some(control);
         e.scanned.clear();
+        e.rebuild_due = false;
         e.applied = applied.into_iter().collect();
         e.since_checkpoint += chains.values().map(Vec::len).sum::<usize>();
         e.ops_since_checkpoint += chains.values().flatten().map(|(_, _, c)| c.ops.len()).sum::<usize>();
@@ -7803,6 +7842,9 @@ struct CaughtUp {
     rebuild: bool,
     /// Some writer's new commits wait for a missing one.
     held_back: bool,
+    /// An own write's merge needed a rebuild and left it to the next full
+    /// merge (see [`catch_up`]).
+    deferred: bool,
     /// Records a commit applied here set as the library's deletion word.
     deleted_words: Vec<RecordId>,
 }
@@ -7817,7 +7859,8 @@ struct CaughtUp {
 /// `own_only`: this node's own new commits alone, one batch at most (an
 /// own write); the rest is left for the next merge. The control operations
 /// of every writer's new commits are added all the same, so the own data
-/// applied can't make any of them late.
+/// applied can't make any of them late. When a rebuild is needed and the
+/// write can't depend on it, it's left to the next full merge (`deferred`).
 fn catch_up(d: &Daemon, ns: &str, arc: &Mutex<NsCache>, turn: &mut startup::Turn<'_>, own_only: bool) -> Result<CaughtUp, String> {
     let (addr, own, heads) = chain_heads(d, ns)?;
     let (applied, scanned, control) = {
@@ -7830,14 +7873,15 @@ fn catch_up(d: &Daemon, ns: &str, arc: &Mutex<NsCache>, turn: &mut startup::Turn
     let mut new_control: Vec<(vork_core::ops::Stamp, Op)> = Vec::new();
     let mut scan_to = Vec::new();
     let mut named = Vec::new();
+    let mut misdated = std::collections::HashSet::new();
     let mut held = 0;
     for (w, last) in heads {
         // Another writer's commits, for an own write: only their control,
-        // read past what was read for it before. The one exception to an
-        // own write waiting for one batch (ADR-0042 §14): the first write
-        // after a sync fetched many commits reads each of them once, in its
-        // turn (5,000 small commits: see `control_scan_waits`); later
-        // writes read only what came since.
+        // read past what any merge's walk read before. The one exception to
+        // an own write waiting for one batch (ADR-0042 §14): a write before
+        // any merge has walked what a sync fetched (or the first after a
+        // restart) reads each new commit once, in its turn (see
+        // `control_scan_waits`); later writes read only what came since.
         let control_only = own_only && w != own;
         let (mut done, last_time, at) = applied.get(&w).copied().unwrap_or((0, 0, Cid::of(b"")));
         let mut stop = applied.contains_key(&w).then_some(at);
@@ -7886,20 +7930,25 @@ fn catch_up(d: &Daemon, ns: &str, arc: &Mutex<NsCache>, turn: &mut startup::Turn
         }
         if walked.iter().any(|p| p.time_ms < last_time || p.time_ms > now + MAX_CLOCK_AHEAD_MS) {
             out.rebuild = true;
+            misdated.insert(w);
         }
         new_control.extend(control_here);
-        if control_only {
-            if let Some(p) = walked.last() {
-                scan_to.push((w, p.seq, p.cid));
-            }
-        } else {
+        // Read to here, its control added below: an own write that comes
+        // after (one waiting between this catch-up's batches, too) starts
+        // its control scan here.
+        if w != own
+            && let Some(p) = walked.last()
+        {
+            scan_to.push((w, p.seq, p.cid));
+        }
+        if !control_only {
             pending.extend(walked);
         }
     }
     if let Some(n) = arc.lock().unwrap().named.as_mut() {
         n.extend(named);
     }
-    if out.rebuild {
+    if out.rebuild && !own_only {
         return Ok(out);
     }
     // Control first, for all of them, as before: then batches can't meet a
@@ -7910,9 +7959,38 @@ fn catch_up(d: &Daemon, ns: &str, arc: &Mutex<NsCache>, turn: &mut startup::Turn
     // they're skipped here, not added twice.
     new_control.retain(|(s, _)| control.control().binary_search_by(|(x, _)| x.cmp(s)).is_err());
     new_control.sort_by_key(|(s, _)| *s);
-    if new_control.first().is_some_and(|(s, _)| control.high().is_some_and(|h| h > *s)) {
+    let late: std::collections::HashSet<[u8; 32]> =
+        new_control.iter().filter(|(s, _)| control.high().is_some_and(|h| h > *s)).map(|(s, _)| s.1).collect();
+    if !late.is_empty() {
         out.rebuild = true;
-        return Ok(out);
+        if !own_only {
+            return Ok(out);
+        }
+    }
+    if out.rebuild {
+        // An own write (ADR-0042 §14): a rebuild would be done in its turn.
+        // It's left to the next full merge (a sync's or a reader's) when the
+        // write can't depend on it: its own commits are dated right, and
+        // what was fetched neither revokes this node nor rekeys the
+        // library, and still lets it write. The misdated commits' and late
+        // control operations' writers are left out of the control taken in
+        // now; the rebuild takes everything in.
+        let left_out: std::collections::HashSet<[u8; 32]> = misdated.union(&late).copied().collect();
+        let taken: Vec<_> = new_control.iter().filter(|(s, _)| !left_out.contains(&s.1)).cloned().collect();
+        let writes = |c: &Control| c.merged_meta().writers.get(&own).is_some_and(|r| r.contains(&Right::Write));
+        let all = Control::new(control.creator(), control.control().iter().cloned().chain(new_control.iter().cloned()).collect(), None);
+        let held = Control::new(control.creator(), control.control().iter().cloned().chain(taken.iter().cloned()).collect(), control.high());
+        let may_wait = !misdated.contains(&own)
+            && !new_control.iter().any(|(_, op)| matches!(op, Op::Revoke(w) if *w == own) || matches!(op, Op::Rekey(..)))
+            && writes(&all)
+            && writes(&held);
+        if !may_wait {
+            return Ok(out);
+        }
+        out.rebuild = false;
+        out.deferred = true;
+        new_control = taken;
+        scan_to.retain(|(w, _, _)| !left_out.contains(w));
     }
     {
         // In the cache before the first batch (and with no batch at all):
@@ -8192,6 +8270,12 @@ fn merge(d: &Daemon, ns: &str, own_only: bool) -> Result<vork_core::ops::Merged,
     let mut words = Vec::new();
     // As it was, until sync brings the history (ADR-0042 §12).
     if !needs_history(d)? {
+        // A rebuild an own write left for now (see `catch_up`): first, as
+        // it takes in every commit.
+        let due = !own_only && std::mem::take(&mut arc.lock().unwrap().rebuild_due);
+        if due {
+            rebuild(d, ns, &arc)?;
+        }
         let up = catch_up(d, ns, &arc, &mut turn, own_only)?;
         held_back = up.held_back;
         words = up.deleted_words;
@@ -8199,6 +8283,9 @@ fn merge(d: &Daemon, ns: &str, own_only: bool) -> Result<vork_core::ops::Merged,
             // ADR-0042 Task 5: damaged state is repaired by the rebuild
             // bridge too (chains in memory; Task 5's repair streams them).
             rebuild(d, ns, &arc)?;
+        }
+        if up.deferred {
+            arc.lock().unwrap().rebuild_due = true;
         }
     }
     let swapped = std::mem::take(&mut arc.lock().unwrap().reconcile);
@@ -10516,7 +10603,110 @@ mod merge_tests {
         materialize(&d, "lib").unwrap();
         fetched(&d, "lib", CREATOR_SEED, vec![vec![Op::Revoke(own)]], 0).await;
         let r = write_ops(&d, "lib", vec![Op::Set([0xe1; 16], "title".into(), Value::Str("mine".into()))]).await;
-        assert!(r.is_err(), "{r:?}");
+        assert!(r.as_ref().is_err_and(|e| e.contains("revoked")), "{r:?}");
+    }
+
+    /// The writer granted `write` in an own library "lib", for `seed`.
+    async fn granted_writer(d: &Daemon, seed: [u8; 32]) -> [u8; 32] {
+        write_ops(d, "lib", vec![Op::Set([0xe0; 16], "title".into(), Value::Str("first".into()))]).await.unwrap();
+        let foreign = ChannelKey::from_secrets(seed, current_addr(d, "lib").unwrap().read_key).writer();
+        write_ops(d, "lib", vec![Op::Grant(foreign, vec![Right::Write])]).await.unwrap();
+        foreign
+    }
+
+    /// An own write while a sync's catch-up is under way reads no
+    /// operations file the catch-up's walk has read: their control is held
+    /// already.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_own_write_rereads_nothing_a_sync_walked() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let d = test_daemon(dir.path()).await;
+        let seed = [0x42; 32];
+        let foreign = granted_writer(&d, seed).await;
+        let per = 1_000u64;
+        let n = 3 * BATCH_OPS as u64 / per;
+        foreign_chain(&d, "lib", seed, n, per).await;
+        let sync = {
+            let d = d.clone();
+            tokio::task::spawn_blocking(move || materialize(&d, "lib").map(|_| ()))
+        };
+        // The catch-up has walked (its first batch is in).
+        let in_cache = |d: &Daemon| ns_entry(d, "lib").lock().unwrap().applied.get(&foreign).map_or(0, |a| a.0);
+        while in_cache(&d) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let before = counts::get(&counts::OPS_READS);
+        merge(&d, "lib", true).unwrap();
+        let read = counts::get(&counts::OPS_READS) - before;
+        sync.await.unwrap().unwrap();
+        assert_eq!(read, 0, "the own write read {read} operations file(s) again");
+    }
+
+    /// A misdated commit fetched by a sync: an own write doesn't rebuild
+    /// the library in its turn (it waits for one batch); the next full
+    /// merge does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_own_write_leaves_a_rebuild_to_the_next_merge() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let d = test_daemon(dir.path()).await;
+        let seed = [0x42; 32];
+        let foreign = granted_writer(&d, seed).await;
+        // A library a rebuild takes long over.
+        let per = 1_000u64;
+        let n = 3 * BATCH_OPS as u64 / per;
+        foreign_chain(&d, "lib", seed, n, per).await;
+        materialize(&d, "lib").unwrap();
+        let ahead = now_ms() + 2 * MAX_CLOCK_AHEAD_MS;
+        fetched(&d, "lib", seed, vec![vec![Op::Set(foreign_id(per), "v".into(), Value::Str("ahead".into()))]], ahead).await;
+        let foreign_applied = |d: &Daemon| d.store.merge_meta("lib").unwrap().unwrap().applied.get(&foreign).map_or(0, |a| a.0);
+        let rebuilds = counts::get(&counts::REBUILDS);
+        let began = Instant::now();
+        write_ops(&d, "lib", vec![Op::Set([0xe1; 16], "title".into(), Value::Str("mine".into()))]).await.unwrap();
+        let waited = began.elapsed();
+        assert!(waited <= vork_store::BATCH_TIME + Duration::from_secs(1), "the own write waited {waited:?}");
+        assert_eq!(counts::get(&counts::REBUILDS), rebuilds, "the own write rebuilt");
+        assert!(d.store.get_record("lib", &[0xe1; 16]).unwrap().is_some(), "the own write is in the view");
+        assert_eq!(foreign_applied(&d), n);
+        materialize(&d, "lib").unwrap();
+        assert_eq!(counts::get(&counts::REBUILDS), rebuilds + 1, "the next merge rebuilt");
+        assert_eq!(foreign_applied(&d), n + 1, "past the misdated commit");
+        assert!(d.store.get_record("lib", &[0xe1; 16]).unwrap().is_some(), "the own write is in the view");
+        let v = d.store.get_record("lib", &foreign_id(per)).unwrap().unwrap().attrs.get("v").cloned();
+        assert_ne!(v, Some(Value::Str("ahead".into())), "the misdated commit doesn't count");
+    }
+
+    /// After a rebuild that dropped a writer's misdated last commit, that
+    /// writer's next commit (dated normally) applies without another
+    /// rebuild, and own writes aren't stamped after the misdated time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rebuild_goes_on_from_the_last_accepted_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = test_daemon(dir.path()).await;
+        let seed = [0x42; 32];
+        let foreign = granted_writer(&d, seed).await;
+        let set = |n: u64, v: &str| vec![Op::Set(foreign_id(n), "v".into(), Value::Str(v.into()))];
+        fetched(&d, "lib", seed, vec![set(1, "one")], 0).await;
+        materialize(&d, "lib").unwrap();
+        let one = d.store.merge_meta("lib").unwrap().unwrap().applied[&foreign].1;
+        let ahead = now_ms() + 2 * MAX_CLOCK_AHEAD_MS;
+        fetched(&d, "lib", seed, vec![set(2, "ahead")], ahead).await;
+        let rebuilds = counts::get(&counts::REBUILDS);
+        materialize(&d, "lib").unwrap();
+        assert_eq!(counts::get(&counts::REBUILDS), rebuilds + 1, "the misdated commit rebuilt the library");
+        let a = d.store.merge_meta("lib").unwrap().unwrap().applied[&foreign];
+        assert_eq!((a.0, a.1), (2, one), "applied past the misdated commit, at the last accepted time");
+        assert!(d.store.get_record("lib", &foreign_id(2)).unwrap().is_none());
+        fetched(&d, "lib", seed, vec![set(3, "three")], 0).await;
+        materialize(&d, "lib").unwrap();
+        assert_eq!(counts::get(&counts::REBUILDS), rebuilds + 1, "the next commit applied without a rebuild");
+        assert!(d.store.get_record("lib", &foreign_id(3)).unwrap().is_some());
+        write_ops(&d, "lib", vec![Op::Set([0xe1; 16], "title".into(), Value::Str("mine".into()))]).await.unwrap();
+        assert_eq!(counts::get(&counts::REBUILDS), rebuilds + 1, "the own write applied without a rebuild");
+        assert!(d.store.get_record("lib", &[0xe1; 16]).unwrap().is_some(), "the own write counts");
+        let own = own_writer(&d, "lib").unwrap();
+        assert!(d.store.merge_meta("lib").unwrap().unwrap().applied[&own].1 < ahead, "the own write isn't stamped after the misdated commit");
     }
 
     /// How long own writes wait with many small commits of another writer

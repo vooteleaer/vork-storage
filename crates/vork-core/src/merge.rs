@@ -145,6 +145,11 @@ impl Control {
         self.has(writer, Right::Grant, at)
     }
 
+    /// Whether `writer` was granted rights and its last grant was revoked.
+    pub fn revoked(&self, writer: &WriterKey) -> bool {
+        self.rights.get(writer).and_then(|t| t.last()).is_some_and(|(_, g)| g.is_none())
+    }
+
     /// The grant `writer` held just before stamp `at`.
     fn grant_at(&self, writer: &WriterKey, at: &Stamp) -> Option<Grant> {
         self.rights.get(writer).and_then(|t| t.iter().rev().find(|(s, _)| s < at)).and_then(|(_, g)| g.clone())
