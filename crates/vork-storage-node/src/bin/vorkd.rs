@@ -7012,7 +7012,8 @@ async fn write_ops(d: &Daemon, ns: &str, mut ops: Vec<Op>) -> Result<u64, String
     let not_before = if new {
         0
     } else {
-        let merged = merge(d, ns, true)?;
+        // (A merge can wait for a rebuild under way: off the async worker.)
+        let merged = blocking(|| merge(d, ns, true))?;
         let own = own_writer(d, ns)?;
         // Writes before this node's grant has arrived would never count (they'd
         // be stamped before it): refuse them clearly instead of losing them.
@@ -7047,7 +7048,7 @@ async fn write_ops(d: &Daemon, ns: &str, mut ops: Vec<Op>) -> Result<u64, String
         _ => false,
     });
     let (seq, _) = publish_channel(d, &ns_channel(ns), OpsFile { ops }.encode(), false, not_before).await?;
-    merge(d, ns, true)?;
+    blocking(|| merge(d, ns, true))?;
     if keep_may_change {
         apply_keep(d, ns, &d.store.records(ns).map_err(|e| e.to_string())?)?;
     }
@@ -7427,8 +7428,12 @@ struct NsCache {
     /// replaced.
     scanned: HashMap<[u8; 32], (u64, Cid)>,
     /// An own write found a rebuild needed and left it to the next full
-    /// merge (the held control still let it write).
+    /// merge (the held control still let it write). Cleared by a rebuild
+    /// whose catch-up after the swap finds every commit fine.
     rebuild_due: bool,
+    /// A rebuild asked for while another was under way, and what it needs:
+    /// cleared only by a build that does it (see [`Asked`]).
+    asked: Option<Asked>,
     /// Commits applied since the last checkpoint.
     since_checkpoint: usize,
     /// Their operations: an import is a few commits of many.
@@ -7749,6 +7754,33 @@ enum Rebuilt {
     Deferred,
 }
 
+/// What a rebuild asked for while another was under way needs (kept until a
+/// build that does it has run; the strongest asked for counts).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Asked {
+    /// Any new state (a damaged entry's repair, a rebuild from the
+    /// checkpoint).
+    Fresh,
+    /// One from the chains, not from a checkpoint (one dropped as wrong may
+    /// be the one the build under way started from).
+    FromChains,
+    /// One from the chains whole (the history before the checkpoint has
+    /// come), not one kept while it was missing.
+    Whole,
+}
+
+impl Asked {
+    /// Whether a build from `base` (a checkpoint, else the chains),
+    /// `partial` or not, does what was asked.
+    fn done_by(self, from_checkpoint: bool, partial: bool) -> bool {
+        match self {
+            Asked::Fresh => true,
+            Asked::FromChains => !from_checkpoint,
+            Asked::Whole => !from_checkpoint && !partial,
+        }
+    }
+}
+
 /// Marks a library's rebuild as under way on this thread while it lives:
 /// one that takes the library's turn while the rebuild lets it go (an own
 /// write, a reader's merge) leaves rebuilding to it.
@@ -7982,7 +8014,8 @@ fn walk_since(d: &Daemon, ns: &str, arc: &Mutex<NsCache>, turn: &mut startup::Tu
 /// lazily held library, a state kept while history comes).
 fn build(d: &Daemon, ns: &str, arc: &Mutex<NsCache>, turn: &mut startup::Turn<'_>, base: Option<&Checkpoint>, walk: RebuildWalk) -> Result<bool, String> {
     let Some(_building) = Building::start(arc) else {
-        arc.lock().unwrap().rebuild_due = true;
+        let mut e = arc.lock().unwrap();
+        e.asked = e.asked.max(Some(Asked::FromChains));
         return Err(format!("library {ns}: a rebuild is under way; tried again after it"));
     };
     let addr = current_addr(d, ns)?;
@@ -8063,6 +8096,7 @@ fn build(d: &Daemon, ns: &str, arc: &Mutex<NsCache>, turn: &mut startup::Turn<'_
             done += n as u64;
         }
     }
+    let partial = walk.partial;
     // In with its meta in one transaction: from the start only if built so,
     // a replay only if from the chains, the last accepted times, whether it
     // still waits for history; a crash leaves the old state with its own meta.
@@ -8115,10 +8149,16 @@ fn build(d: &Daemon, ns: &str, arc: &Mutex<NsCache>, turn: &mut startup::Turn<'_
             arc.lock().unwrap().rebuild_due = true;
         }
     } else {
-        // Every commit since the walk applied onto the new state: a
-        // rebuild asked for meanwhile (an own write leaving one for later,
-        // a repair asked while this ran) is done with it.
+        // Every commit since the walk applied onto the new state: an own
+        // write's rebuild left for later (for a commit) is done with it.
         arc.lock().unwrap().rebuild_due = false;
+    }
+    {
+        // A rebuild asked for meanwhile, only if this one did what it asked.
+        let mut e = arc.lock().unwrap();
+        if e.asked.is_some_and(|a| a.done_by(base.is_some(), partial)) {
+            e.asked = None;
+        }
     }
     reconcile(d, ns, "Rebuilding its records", turn)?;
     // (Set until here: a merge after a failed step goes on with it.)
@@ -8163,8 +8203,17 @@ fn rebuild_in(d: &Daemon, ns: &str, arc: &Mutex<NsCache>, turn: &mut startup::Tu
     #[cfg(test)]
     counts::bump(&counts::REBUILDS);
     let Some(_building) = Building::start(arc) else {
-        // One under way let the turn go: it's done after that one.
-        arc.lock().unwrap().rebuild_due = true;
+        // One under way let the turn go: this one runs on the next full
+        // merge after it, unless that one did what this asks for.
+        let need = if from_checkpoint {
+            Asked::Fresh
+        } else if d.store.merge_meta(ns).map_err(|e| e.to_string())?.is_some_and(|m| m.needs_history) {
+            Asked::Whole
+        } else {
+            Asked::FromChains
+        };
+        let mut e = arc.lock().unwrap();
+        e.asked = e.asked.max(Some(need));
         return Ok(Rebuilt::Deferred);
     };
     let lazy = d.store.ns_lazy(ns).map_err(|e| e.to_string())?;
@@ -8758,7 +8807,11 @@ fn merge(d: &Daemon, ns: &str, own_only: bool) -> Result<vork_core::ops::Merged,
     if !needs_history(d)? && !awaiting {
         // A rebuild an own write left for now (see `catch_up`): first, as
         // it takes in every commit.
-        let due = !own_only && std::mem::take(&mut arc.lock().unwrap().rebuild_due);
+        let due = !own_only && {
+            let mut e = arc.lock().unwrap();
+            // (Asked for again if this one is deferred too.)
+            std::mem::take(&mut e.rebuild_due) | e.asked.take().is_some()
+        };
         if due {
             rebuild_in(d, ns, &arc, &mut turn, false)?;
         }
@@ -8830,7 +8883,7 @@ fn merge(d: &Daemon, ns: &str, own_only: bool) -> Result<vork_core::ops::Merged,
         let usable_checkpoint = has_checkpoint && !e.checkpoint_unusable;
         let lazy_first = lazy && startup::lazy_checkpoints(usable_checkpoint, e.from_start, e.since_checkpoint, seeking);
         let due = e.since_checkpoint >= CHECKPOINT_EVERY || e.ops_since_checkpoint >= CHECKPOINT_OPS;
-        if !own_only && !e.rebuild_due && (due || lazy_first) && !held_back && e.gaps.is_empty() && (!lazy || lazy_first) && !needs_history(d)? {
+        if !own_only && !e.rebuild_due && e.asked.is_none() && (due || lazy_first) && !held_back && e.gaps.is_empty() && (!lazy || lazy_first) && !needs_history(d)? {
             e.since_checkpoint = 0;
             e.ops_since_checkpoint = 0;
             let frontier: Vec<Frontier> =
@@ -11387,6 +11440,65 @@ mod merge_tests {
         assert!(ns_entry(&d, "lib").lock().unwrap().awaiting_checkpoint, "it waits for a newer checkpoint");
     }
 
+    /// A rebuild asked for while another runs is kept until one that does
+    /// what it asked for has run: `verify_checkpoint` drops a bad checkpoint
+    /// that a build under way had loaded, and asks for a rebuild from the
+    /// chains; once that build is done, the next merge still rebuilds from
+    /// the chains (the bad checkpoint's state doesn't stay).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rebuild_asked_for_during_one_from_a_bad_checkpoint_still_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = test_daemon(dir.path()).await;
+        let seed = [0x42; 32];
+        let foreign = checkpointed(&d, seed, 5, 10).await;
+        // A checkpoint that loads but doesn't match the history: one record
+        // more than the commits make.
+        let bogus = foreign_id(999);
+        let addr = current_addr(&d, "lib").unwrap();
+        let (_, _, walked) = chains(&d, "lib", true).unwrap();
+        let frontier: Vec<Frontier> = walked
+            .iter()
+            .map(|(w, c)| {
+                let (seq, cid, wc) = c.last().unwrap();
+                Frontier { writer: *w, seq: *seq, time_ms: wc.time_ms, commit: *cid }
+            })
+            .collect();
+        let mut plain: std::collections::BTreeMap<[u8; 32], Vec<WriterCommit>> =
+            walked.iter().map(|(w, c)| (*w, c.iter().map(|(_, _, wc)| (**wc).clone()).collect())).collect();
+        plain.get_mut(&foreign).unwrap().last_mut().unwrap().ops.push(Op::Set(bogus, "v".into(), Value::Str("bogus".into())));
+        let state = State::build(&addr.writer, &plain, now_ms());
+        save_checkpoint(&d, "lib", &state, frontier).unwrap();
+        let arc = ns_entry(&d, "lib");
+        let (loaded, go) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+        let building = {
+            let (d, arc) = (d.clone(), arc.clone());
+            std::thread::spawn(move || {
+                // A from-checkpoint rebuild: it has loaded the checkpoint
+                // and walked the commits since, and lets the turn go.
+                let _building = Building::start(&arc).unwrap();
+                let (cp, walk) = {
+                    let mut turn = d.merging.enter("lib");
+                    let cp = local_checkpoint(&d, "lib").unwrap().unwrap().unwrap();
+                    let walk = walk_since(&d, "lib", &arc, &mut turn, true, &cp).unwrap().unwrap();
+                    (cp, walk)
+                };
+                loaded.0.send(()).unwrap();
+                go.1.recv().unwrap();
+                let mut turn = d.merging.enter("lib");
+                assert!(build(&d, "lib", &arc, &mut turn, Some(&cp), walk).unwrap());
+            })
+        };
+        loaded.1.recv().unwrap();
+        let (ok, said) = verify_checkpoint(&d, "lib").unwrap();
+        assert!(!ok, "{said}");
+        go.0.send(()).unwrap();
+        building.join().unwrap();
+        assert!(d.store.get_record("lib", &bogus).unwrap().is_some(), "the build used the bad checkpoint");
+        materialize(&d, "lib").unwrap();
+        assert!(d.store.get_record("lib", &bogus).unwrap().is_none(), "rebuilt from the chains after it");
+        assert!(d.store.state_record("lib", &bogus).unwrap().is_none());
+    }
+
     /// A lazily held library waiting for a newer checkpoint still takes
     /// this node's own writes into its view (only full merges wait).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -11435,7 +11547,7 @@ mod merge_tests {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         d.merging.longest_wait("lib");
-        let (mut worst, mut turn_wait) = (Duration::ZERO, Duration::ZERO);
+        let (mut worst, mut turn_wait, mut during) = (Duration::ZERO, Duration::ZERO, 0);
         for i in 0..6u8 {
             tokio::time::sleep(Duration::from_millis(150)).await;
             if rebuilding.is_finished() {
@@ -11445,7 +11557,11 @@ mod merge_tests {
             write_ops(&d, "lib", vec![Op::Set([0xe1, i, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "title".into(), Value::Str("mine".into()))]).await.unwrap();
             worst = worst.max(began.elapsed());
             turn_wait = turn_wait.max(d.merging.longest_wait("lib"));
+            during += 1;
         }
+        // (Each one started while the rebuild still ran: the loop stops
+        // once it's over.)
+        assert!(during > 0, "no own write ran while the rebuild did");
         // The promise (ADR-0042 §14) is about the library's turn: an own
         // write waits for one step of the rebuild. The write as a whole
         // (its publish and merges) is bounded loosely: other tests share
