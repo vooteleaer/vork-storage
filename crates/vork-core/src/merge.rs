@@ -125,6 +125,11 @@ impl Control {
         }
     }
 
+    /// The library's creator, whose rights the timeline starts from.
+    pub fn creator(&self) -> &WriterKey {
+        &self.creator
+    }
+
     /// The highest stamp of any data operation seen.
     pub fn high(&self) -> Option<Stamp> {
         self.high

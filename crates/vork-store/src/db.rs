@@ -198,6 +198,47 @@ fn index_keys(ns: &str, r: &Record) -> Vec<Vec<u8>> {
     out
 }
 
+/// Writes record `id`'s view in library `ns`: its row in `RECORDS` and its
+/// `ATTRS` entries, the old ones removed first; `None` removes the record.
+/// A record equal to the one stored is left as it is. Returns whether the
+/// view changed. Shared by the record writes here and the merge engine
+/// (ADR-0042), so the view is written one way.
+pub(crate) fn write_view(
+    records: &mut redb::Table<&'static [u8], &'static [u8]>,
+    attrs: &mut redb::Table<&'static [u8], ()>,
+    ns: &str,
+    id: &RecordId,
+    rec: Option<&Record>,
+) -> Result<bool, StoreError> {
+    let key = [ns_prefix(ns).as_slice(), id].concat();
+    let new = rec.map(Record::encode);
+    let old = records.get(key.as_slice())?.map(|v| v.value().to_vec());
+    if old == new {
+        return Ok(false);
+    }
+    if let Some(old) = old {
+        records.remove(key.as_slice())?;
+        if let Ok(old) = Record::decode(&old) {
+            for k in index_keys(ns, &old) {
+                attrs.remove(k.as_slice())?;
+            }
+        }
+    }
+    if let (Some(rec), Some(bytes)) = (rec, new) {
+        records.insert(key.as_slice(), bytes.as_slice())?;
+        for k in index_keys(ns, rec) {
+            attrs.insert(k.as_slice(), ())?;
+        }
+    }
+    Ok(true)
+}
+
+/// Notes library `ns` as one with records.
+pub(crate) fn note_namespace(w: &redb::WriteTransaction, ns: &str) -> Result<(), StoreError> {
+    w.open_table(NAMESPACES)?.insert(ns, ())?;
+    Ok(())
+}
+
 /// Keys starting with `prefix`: `prefix ..` its successor.
 /// Which value parts of index keys a term keeps.
 type ValueFilter = Box<dyn Fn(&[u8]) -> bool>;
@@ -243,6 +284,7 @@ impl SlabStore {
                 attrs.remove(k.as_slice())?;
             }
         }
+        crate::merge::drop_state_of(&w, ns)?;
         w.commit()?;
         Ok(())
     }
@@ -312,20 +354,7 @@ impl SlabStore {
             let mut records = w.open_table(RECORDS)?;
             let mut attrs = w.open_table(ATTRS)?;
             for (id, rec) in changes {
-                let key = [ns_prefix(ns).as_slice(), id].concat();
-                if let Some(old) = records.remove(key.as_slice())?.map(|v| v.value().to_vec())
-                    && let Ok(old) = Record::decode(&old)
-                {
-                    for k in index_keys(ns, &old) {
-                        attrs.remove(k.as_slice())?;
-                    }
-                }
-                if let Some(rec) = rec {
-                    records.insert(key.as_slice(), rec.encode().as_slice())?;
-                    for k in index_keys(ns, rec) {
-                        attrs.insert(k.as_slice(), ())?;
-                    }
-                }
+                write_view(&mut records, &mut attrs, ns, id, rec.as_ref())?;
             }
         }
         let count = if fresh {
