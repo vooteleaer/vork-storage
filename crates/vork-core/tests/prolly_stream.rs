@@ -92,6 +92,34 @@ fn streamed_tree_reads_back_in_order() {
     })
     .unwrap();
     assert_eq!(n, 0);
+    // Some leaves present, some not: exactly the present leaves' entries, by key.
+    let leaves: Vec<_> = prolly::nodes(&st, &root).unwrap().into_iter().filter(|n| *n != root && prolly::nodes(&st, n).unwrap().len() == 1).collect();
+    assert!(leaves.len() > 4, "{} leaves", leaves.len());
+    let mut part = Mem::default();
+    for n in prolly::nodes(&st, &root).unwrap() {
+        let is_leaf = leaves.contains(&n);
+        // Every internal node, every second leaf.
+        if !is_leaf || leaves.iter().position(|l| *l == n).unwrap() % 2 == 0 {
+            part.put(n.0, st.0[&n.0].clone()).unwrap();
+        }
+    }
+    let mut expect = Vec::new();
+    for n in leaves.iter().step_by(2) {
+        prolly::for_each(&st, n, |k: RecordId, v| {
+            expect.push((k, v));
+            Ok(())
+        })
+        .unwrap();
+    }
+    expect.sort();
+    let mut got = Vec::new();
+    prolly::for_each_present(&part, &root, |k: RecordId, v| {
+        got.push((k, v));
+        Ok(())
+    })
+    .unwrap();
+    assert!(!got.is_empty() && got.len() < all.len());
+    assert_eq!(got, expect);
 }
 
 #[test]
@@ -145,4 +173,38 @@ fn streamed_checkpoint_matches_one_from_state() {
     let mut present = Vec::new();
     streamed.for_each_present(&b, |id, r| present.push((id, r))).unwrap();
     assert_eq!(present, seen);
+}
+
+/// Entries that close leaves by size alone (two 33 kB values each) and whose
+/// keys are boundaries at neither of the first two levels, so internal nodes
+/// close by size too (at MAX_NODE / (2 * 16 + 65) children).
+fn capped_entries(n: u32) -> Vec<(RecordId, Vec<u8>)> {
+    let mut val = vec![0xc5, 0x80, 0xe8]; // bin 16 with 33 000 bytes
+    val.resize(3 + 33_000, 7);
+    let mut v: Vec<RecordId> = (0u32..)
+        .map(|i| -> RecordId { Sha256::digest(i.to_be_bytes())[..16].try_into().unwrap() })
+        .filter(|k| !prolly::boundary(0, k) && !prolly::boundary(1, k))
+        .take(n as usize)
+        .collect();
+    v.sort();
+    v.into_iter().map(|k| (k, val.clone())).collect()
+}
+
+#[test]
+fn size_caps_at_leaf_and_internal_level_give_the_old_root() {
+    let secret = ConvergenceSecret::for_record(&[7; 32], b"tree");
+    let all = capped_entries(3_000);
+    let mut a = Mem::default();
+    let whole = prolly::build(&mut a, &secret, all.clone()).unwrap().unwrap();
+    let mut b = Mem::default();
+    let mut builder = Builder::<Mem, 16>::new(&mut b, &secret);
+    for (k, v) in all {
+        builder.push(k, v).unwrap();
+    }
+    assert_eq!(builder.finish().unwrap(), Some(whole));
+    // As the whole-collection `build` gave it before streaming existed: 1 500
+    // leaves, three internal nodes closed by size (675 children each) and a root.
+    assert_eq!(whole.0.to_string(), "0146345c6e046bfb7331d2acadf6a518a024605e27ed2dd577a634b988c32a2b44");
+    assert_eq!(a.0.len(), 1504);
+    assert_eq!(b.0.len(), 1504);
 }

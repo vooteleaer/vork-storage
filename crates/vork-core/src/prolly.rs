@@ -58,7 +58,8 @@ impl<E: std::fmt::Display> std::fmt::Display for TreeError<E> {
     }
 }
 
-fn boundary(level: u8, key: &[u8]) -> bool {
+/// Whether a node at `level` ends after the entry with this key.
+pub fn boundary(level: u8, key: &[u8]) -> bool {
     let h = Sha256::digest([LABEL, &[level], key].concat());
     (u32::from_be_bytes(h[..4].try_into().unwrap()) as u64) < (1u64 << 32) / FANOUT as u64
 }
@@ -189,7 +190,8 @@ impl<'a, S: Store, const K: usize> Builder<'a, S, K> {
         }
         self.close_if_done(level + 1)?;
         let up = &mut self.levels[level + 1];
-        up.bytes += K + 65;
+        // A child counts its key twice (its entry and its size), as it always has.
+        up.bytes += 2 * K + 65;
         up.children.push((first, root));
         up.closed = boundary(level as u8 + 1, &first) || up.bytes >= MAX_NODE;
         Ok(())
@@ -370,10 +372,13 @@ fn walk<S: Store, const K: usize>(
     skip_missing: bool,
     f: &mut impl FnMut([u8; K], Vec<u8>) -> Result<(), TreeError<S::Error>>,
 ) -> Result<(), TreeError<S::Error>> {
-    if skip_missing && store.get(&root.0).map_err(TreeError::Store)?.is_none() {
-        return Ok(());
-    }
-    match read_node(store, root)? {
+    let ct = match store.get(&root.0).map_err(TreeError::Store)? {
+        Some(ct) => ct,
+        None if skip_missing => return Ok(()),
+        None => return Err(TreeError::Missing(root.0)),
+    };
+    let pt = open(&root.0, &root.1, &ct).map_err(|_| TreeError::Corrupt("doesn't open"))?;
+    match decode_node(&pt).map_err(|_| TreeError::Corrupt("malformed"))? {
         Node::Leaf(entries) => {
             for (k, v) in entries {
                 f(k.as_slice().try_into().map_err(|_| TreeError::Corrupt("key length"))?, v)?;
