@@ -20,8 +20,9 @@ use crate::{
     cid::Cid,
     manifest::Store,
     ops::{read_op, read_opt_stamp, read_stamp, write_op, write_stamp, Op, Stamp, StampedRecord, State, WriterCommit, WriterKey},
+    merge::Control,
     prolly::{self, Root, TreeError},
-    record::{canonical, write_array_len, write_bin, write_int, write_map_len, write_str, Reader, RecordError, Value},
+    record::{canonical, write_array_len, write_bin, write_int, write_map_len, write_str, Reader, RecordError, RecordId, Value},
     secret::ConvergenceSecret,
 };
 
@@ -67,6 +68,44 @@ impl Checkpoint {
         let entries = state.stamped().into_iter().map(|(id, r)| (id, r.encode())).collect();
         let root = prolly::build(store, secret, entries)?;
         Ok(Checkpoint { control: state.control().to_vec(), frontier, high: state.high(), state: root })
+    }
+
+    /// Like [`Checkpoint::save`], from records streamed in ID order (already
+    /// pruned, as the caller's table is) and the control part of the state.
+    /// Holds no more than one tree node per level.
+    pub fn save_streamed<S: Store>(
+        store: &mut S,
+        secret: &ConvergenceSecret,
+        control: &Control,
+        mut frontier: Vec<Frontier>,
+        entries: impl Iterator<Item = (RecordId, StampedRecord)>,
+    ) -> Result<Checkpoint, TreeError<S::Error>> {
+        frontier.sort_by_key(|f| f.writer);
+        let mut builder = prolly::Builder::<S, 16>::new(store, secret);
+        for (id, r) in entries {
+            builder.push(id, r.encode())?;
+        }
+        let root = builder.finish()?;
+        Ok(Checkpoint { control: control.control().to_vec(), frontier, high: control.high(), state: root })
+    }
+
+    /// Calls `f` for every record of the state it describes, by ID, reading
+    /// the tree a node at a time.
+    pub fn for_each<S: Store>(&self, store: &S, mut f: impl FnMut(RecordId, StampedRecord)) -> Result<(), TreeError<S::Error>> {
+        let Some(root) = &self.state else { return Ok(()) };
+        prolly::for_each(store, root, |id: RecordId, bytes| {
+            f(id, StampedRecord::decode(&bytes).map_err(|_| TreeError::Corrupt("stamped record"))?);
+            Ok(())
+        })
+    }
+
+    /// [`Checkpoint::for_each`] over the records of the leaves held here.
+    pub fn for_each_present<S: Store>(&self, store: &S, mut f: impl FnMut(RecordId, StampedRecord)) -> Result<(), TreeError<S::Error>> {
+        let Some(root) = &self.state else { return Ok(()) };
+        prolly::for_each_present(store, root, |id: RecordId, bytes| {
+            f(id, StampedRecord::decode(&bytes).map_err(|_| TreeError::Corrupt("stamped record"))?);
+            Ok(())
+        })
     }
 
     fn reach(frontier: &[Frontier]) -> Vec<(WriterKey, u64, u64)> {

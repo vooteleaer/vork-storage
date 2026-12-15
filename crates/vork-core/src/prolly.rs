@@ -63,25 +63,6 @@ fn boundary(level: u8, key: &[u8]) -> bool {
     (u32::from_be_bytes(h[..4].try_into().unwrap()) as u64) < (1u64 << 32) / FANOUT as u64
 }
 
-/// Splits items into nodes by the boundary rule.
-fn chunk<T, const K: usize>(level: u8, items: Vec<([u8; K], T)>, size: impl Fn(&T) -> usize) -> Vec<Vec<([u8; K], T)>> {
-    let mut nodes = Vec::new();
-    let mut cur = Vec::new();
-    let mut bytes = 0;
-    for (k, v) in items {
-        bytes += size(&v) + K;
-        cur.push((k, v));
-        if boundary(level, &k) || bytes >= MAX_NODE {
-            nodes.push(std::mem::take(&mut cur));
-            bytes = 0;
-        }
-    }
-    if !cur.is_empty() {
-        nodes.push(cur);
-    }
-    nodes
-}
-
 fn encode_leaf<const K: usize>(entries: &[([u8; K], Vec<u8>)]) -> Vec<u8> {
     let mut out = Vec::new();
     write_map_len(&mut out, 2);
@@ -120,30 +101,116 @@ pub fn build<S: Store, const K: usize>(
     secret: &ConvergenceSecret,
     entries: KeyedEntries<K>,
 ) -> Result<Option<Root>, TreeError<S::Error>> {
-    if entries.is_empty() {
-        return Ok(None);
+    let mut b = Builder::<S, K>::new(store, secret);
+    for (k, v) in entries {
+        b.push(k, v)?;
     }
-    let mut put = |bytes: Vec<u8>| -> Result<Root, TreeError<S::Error>> {
-        let sealed = seal(secret, &bytes).map_err(|_| TreeError::Corrupt("node too large"))?;
-        store.put(sealed.cid, sealed.ciphertext).map_err(TreeError::Store)?;
-        Ok((sealed.cid, sealed.seed))
-    };
-    let mut level: Vec<([u8; K], Root)> = Vec::new();
-    for node in chunk(0, entries, |v| v.len()) {
-        let first = node[0].0;
-        level.push((first, put(encode_leaf(&node))?));
+    b.finish()
+}
+
+/// One level of a tree being built: the node being filled.
+#[derive(Default)]
+struct Level<const K: usize> {
+    /// Keys and values (leaves) or child entries (internal levels) of the node being filled.
+    leaf: Vec<([u8; K], Vec<u8>)>,
+    children: Vec<([u8; K], Root)>,
+    bytes: usize,
+    /// The node ended at its last item (boundary or size): it is written when
+    /// the next item arrives, or at the end (a lone node closed by its last
+    /// child is no node: that child is the root).
+    closed: bool,
+    /// Nodes written at this level so far.
+    written: usize,
+}
+
+impl<const K: usize> Level<K> {
+    fn is_empty(&self) -> bool {
+        self.leaf.is_empty() && self.children.is_empty()
     }
-    let mut height = 0u8;
-    while level.len() > 1 {
-        height += 1;
-        let mut next = Vec::new();
-        for node in chunk(height, level, |_| K + 65) {
-            let first = node[0].0;
-            next.push((first, put(encode_internal(height, &node))?));
+}
+
+/// Builds a Prolly tree from keys pushed in ascending order, giving the root
+/// [`build`] gives, without holding the entries: a node is written once its
+/// boundary is reached, and only the node being filled at each level is kept.
+pub struct Builder<'a, S: Store, const K: usize> {
+    store: &'a mut S,
+    secret: &'a ConvergenceSecret,
+    levels: Vec<Level<K>>,
+    last: Option<[u8; K]>,
+}
+
+impl<'a, S: Store, const K: usize> Builder<'a, S, K> {
+    pub fn new(store: &'a mut S, secret: &'a ConvergenceSecret) -> Self {
+        Builder { store, secret, levels: vec![Level::default()], last: None }
+    }
+
+    /// Adds the next entry; keys must be strictly ascending.
+    pub fn push(&mut self, key: [u8; K], value: Vec<u8>) -> Result<(), TreeError<S::Error>> {
+        if self.last.is_some_and(|l| l >= key) {
+            return Err(TreeError::Corrupt("unsorted"));
         }
-        level = next;
+        self.last = Some(key);
+        self.close_if_done(0)?;
+        let lv = &mut self.levels[0];
+        lv.bytes += value.len() + K;
+        lv.leaf.push((key, value));
+        lv.closed = boundary(0, &key) || lv.bytes >= MAX_NODE;
+        Ok(())
     }
-    Ok(Some(level[0].1))
+
+    fn put(&mut self, bytes: Vec<u8>) -> Result<Root, TreeError<S::Error>> {
+        let sealed = seal(self.secret, &bytes).map_err(|_| TreeError::Corrupt("node too large"))?;
+        self.store.put(sealed.cid, sealed.ciphertext).map_err(TreeError::Store)?;
+        Ok((sealed.cid, sealed.seed))
+    }
+
+    /// Writes the node at `level` if it ended, handing it to the level above.
+    fn close_if_done(&mut self, level: usize) -> Result<(), TreeError<S::Error>> {
+        if self.levels[level].closed {
+            self.write_node(level)?;
+        }
+        Ok(())
+    }
+
+    /// Writes the node being filled at `level` and adds it to the level above.
+    fn write_node(&mut self, level: usize) -> Result<(), TreeError<S::Error>> {
+        let (first, bytes) = if level == 0 {
+            let lv = &self.levels[0];
+            (lv.leaf[0].0, encode_leaf(&lv.leaf))
+        } else {
+            let lv = &self.levels[level];
+            (lv.children[0].0, encode_internal(level as u8, &lv.children))
+        };
+        let root = self.put(bytes)?;
+        let lv = &mut self.levels[level];
+        *lv = Level { written: lv.written + 1, ..Default::default() };
+        if self.levels.len() == level + 1 {
+            self.levels.push(Level::default());
+        }
+        self.close_if_done(level + 1)?;
+        let up = &mut self.levels[level + 1];
+        up.bytes += K + 65;
+        up.children.push((first, root));
+        up.closed = boundary(level as u8 + 1, &first) || up.bytes >= MAX_NODE;
+        Ok(())
+    }
+
+    /// The root, or None if nothing was pushed.
+    pub fn finish(mut self) -> Result<Option<Root>, TreeError<S::Error>> {
+        let mut level = 0;
+        loop {
+            let lv = &self.levels[level];
+            if level > 0 && lv.written == 0 && lv.children.len() == 1 {
+                return Ok(Some(lv.children[0].1));
+            }
+            if lv.is_empty() {
+                return Ok(None);
+            }
+            // Writing the last node feeds the level above (closing a pending one there first).
+            self.write_node(level)?;
+            level += 1;
+        }
+    }
 }
 
 /// A decoded node; keys of any length up to `MAX_KEY` (the typed API checks K).
@@ -275,6 +342,50 @@ pub fn read_all<S: Store, const K: usize>(store: &S, root: &Root) -> Result<Keye
         }
     }
     Ok(out)
+}
+
+/// Calls `f` for every entry, by key, holding one path of nodes at a time
+/// (not the whole tree, as [`read_all`] does).
+pub fn for_each<S: Store, const K: usize>(
+    store: &S,
+    root: &Root,
+    mut f: impl FnMut([u8; K], Vec<u8>) -> Result<(), TreeError<S::Error>>,
+) -> Result<(), TreeError<S::Error>> {
+    walk(store, root, false, &mut f)
+}
+
+/// [`for_each`] over the leaves held here, skipping subtrees that aren't
+/// (a partial state, as [`read_present`]).
+pub fn for_each_present<S: Store, const K: usize>(
+    store: &S,
+    root: &Root,
+    mut f: impl FnMut([u8; K], Vec<u8>) -> Result<(), TreeError<S::Error>>,
+) -> Result<(), TreeError<S::Error>> {
+    walk(store, root, true, &mut f)
+}
+
+fn walk<S: Store, const K: usize>(
+    store: &S,
+    root: &Root,
+    skip_missing: bool,
+    f: &mut impl FnMut([u8; K], Vec<u8>) -> Result<(), TreeError<S::Error>>,
+) -> Result<(), TreeError<S::Error>> {
+    if skip_missing && store.get(&root.0).map_err(TreeError::Store)?.is_none() {
+        return Ok(());
+    }
+    match read_node(store, root)? {
+        Node::Leaf(entries) => {
+            for (k, v) in entries {
+                f(k.as_slice().try_into().map_err(|_| TreeError::Corrupt("key length"))?, v)?;
+            }
+        }
+        Node::Internal(children) => {
+            for (_, c) in children {
+                walk(store, &c, skip_missing, f)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The first node on `key`'s path from the root that isn't in the store, if
