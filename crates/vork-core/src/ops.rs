@@ -22,6 +22,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
+    merge::{split_commits, Control},
     manifest::FileRef,
     record::{
         canonical, read_block, write_array_len, write_bin, write_block, write_map_len, write_str, write_value, Reader,
@@ -106,18 +107,18 @@ pub struct Grant {
 }
 
 impl Grant {
-    fn full() -> Grant {
+    pub(crate) fn full() -> Grant {
         Grant { rights: vec![Right::Grant, Right::Write], limits: Limits::default() }
     }
 
     /// Holds `right` at time `time_ms` (an expired grant holds nothing).
-    fn holds(&self, right: Right, time_ms: u64) -> bool {
+    pub(crate) fn holds(&self, right: Right, time_ms: u64) -> bool {
         self.rights.contains(&right) && self.limits.until.is_none_or(|u| time_ms < u)
     }
 }
 
 /// The grant an operation makes, if it is one: (writer, rights, limits).
-fn grant_of(op: &Op) -> Option<(&WriterKey, &Vec<Right>, Limits)> {
+pub(crate) fn grant_of(op: &Op) -> Option<(&WriterKey, &Vec<Right>, Limits)> {
     match op {
         Op::Grant(w, r) => Some((w, r, Limits::default())),
         Op::GrantLimited(w, r, l) => Some((w, r, l.clone())),
@@ -562,132 +563,48 @@ pub fn accepted(chain: &[WriterCommit], now_ms: u64) -> Vec<&WriterCommit> {
 /// evaluated as a whole. A new one is added in place if it's newer than every
 /// data operation seen (it can't change what they meant); otherwise the
 /// state has to be rebuilt from the chains with [`State::build`].
+///
+/// The rules live in [`crate::merge`]: [`Control`] for the control part,
+/// [`StampedRecord`]'s methods per record. This keeps every record in memory.
 #[derive(Debug, Clone, Default)]
 pub struct State {
-    creator: WriterKey,
-    /// Every control operation seen, valid or not, by stamp.
-    control: Vec<(Stamp, Op)>,
-    /// The highest stamp of any data operation seen (applied or ignored).
-    high: Option<Stamp>,
-    ignored_control: usize,
+    control: Control,
     ignored_data: usize,
-    /// Each writer's rights over time: (from stamp, rights; None once revoked).
-    rights: BTreeMap<WriterKey, RightsTimeline>,
-    identities: BTreeMap<WriterKey, [u8; 64]>,
-    nodes: BTreeMap<WriterKey, [u8; 16]>,
-    rekeys: Vec<RekeyEvent>,
-    fields: BTreeMap<(RecordId, String), (Stamp, Option<Value>)>,
-    blocks: BTreeMap<RecordId, (Stamp, Vec<FileRef>)>,
-    /// Latest set or blocks per record: it exists if newer than its latest delete.
-    live: BTreeMap<RecordId, Stamp>,
-    deleted: BTreeMap<RecordId, Stamp>,
+    /// Every record's CRDT state, tombstones included.
+    records: BTreeMap<RecordId, StampedRecord>,
     /// Records touched since [`State::take_dirty`] was last called: a view
     /// built from the state updates only these instead of comparing everything.
     dirty: std::collections::BTreeSet<RecordId>,
 }
 
-const ZERO: Stamp = (0, [0; 32], 0, 0);
-
-/// A writer's rights from each stamp on (None: revoked).
-type RightsTimeline = Vec<(Stamp, Option<Grant>)>;
-
 impl State {
     /// A state with this control timeline and no data yet.
-    pub fn with_control(creator: &WriterKey, mut control: Vec<(Stamp, Op)>) -> State {
-        control.sort_by_key(|(s, _)| *s);
-        let mut st = State { creator: *creator, control, ..Default::default() };
-        st.timeline();
-        st
-    }
-
-    /// Re-evaluates the control operations: rights, identities, rekeys.
-    fn timeline(&mut self) {
-        let creator = self.creator;
-        self.rights = BTreeMap::from([(creator, vec![(ZERO, Some(Grant::full()))])]);
-        self.identities.clear();
-        self.nodes.clear();
-        self.rekeys.clear();
-        self.ignored_control = 0;
-        let control = std::mem::take(&mut self.control);
-        for (s, op) in &control {
-            let writer = s.1;
-            let can_grant = self.has(&writer, Right::Grant, s);
-            match op {
-                Op::Identity(p) => {
-                    if p[32..] == writer {
-                        self.identities.insert(writer, *p);
-                    } else {
-                        self.ignored_control += 1;
-                    }
-                }
-                Op::Node(n) => {
-                    self.nodes.insert(writer, *n);
-                }
-                Op::Rekey(epoch, entries) if can_grant => {
-                    self.rekeys.push(RekeyEvent { epoch: *epoch, time_ms: s.0, by: writer, entries: entries.clone() })
-                }
-                Op::Grant(..) | Op::GrantLimited(..) if can_grant => {
-                    let (w, granted, limits) = grant_of(op).expect("a grant");
-                    if *w != creator {
-                        let mut granted = granted.clone();
-                        granted.sort();
-                        granted.dedup();
-                        let by = self.grant_at(&writer, s).map(|g| g.limits).unwrap_or_default();
-                        self.rights.entry(*w).or_default().push((*s, Some(Grant { rights: granted, limits: by.narrowed(&limits) })));
-                    }
-                }
-                Op::Revoke(w) if can_grant => {
-                    if *w != creator {
-                        self.rights.entry(*w).or_default().push((*s, None));
-                    }
-                }
-                _ => self.ignored_control += 1,
-            }
-        }
-        self.control = control;
+    pub fn with_control(creator: &WriterKey, control: Vec<(Stamp, Op)>) -> State {
+        State { control: Control::new(creator, control, None), ..Default::default() }
     }
 
     /// Adds a control operation. Returns false, changing nothing, if a data
     /// operation already seen is newer: its meaning may change, so the caller
     /// rebuilds from the chains.
     pub fn add_control(&mut self, s: Stamp, op: Op) -> bool {
-        if self.high.is_some_and(|h| h > s) {
-            return false;
-        }
-        if self.control.iter().any(|(c, _)| *c == s) {
-            return true;
-        }
-        let at = self.control.partition_point(|(c, _)| *c < s);
-        self.control.insert(at, (s, op));
-        self.timeline();
-        true
+        self.control.add(s, op)
     }
 
     /// Every control operation seen, by stamp.
     pub fn control(&self) -> &[(Stamp, Op)] {
-        &self.control
+        self.control.control()
     }
 
     /// The highest stamp of any data operation seen.
     pub fn high(&self) -> Option<Stamp> {
-        self.high
-    }
-
-    /// The grant `writer` held just before stamp `at`.
-    fn grant_at(&self, writer: &WriterKey, at: &Stamp) -> Option<Grant> {
-        self.rights.get(writer).and_then(|t| t.iter().rev().find(|(s, _)| s < at)).and_then(|(_, g)| g.clone())
-    }
-
-    /// Whether `writer` held `right` just before stamp `at` (and it hadn't expired).
-    fn has(&self, writer: &WriterKey, right: Right, at: &Stamp) -> bool {
-        self.grant_at(writer, at).is_some_and(|g| g.holds(right, at.0))
+        self.control.high()
     }
 
     /// Whether record `id`'s `key` was last set by a writer holding `grant`
     /// at the time: what counts only from one who may admit and revoke (a
     /// library's deletion, ADR-0034).
     pub fn set_by_granter(&self, id: &RecordId, key: &str) -> bool {
-        matches!(self.fields.get(&(*id, key.to_string())), Some((s, Some(_))) if self.has(&s.1, Right::Grant, s))
+        matches!(self.records.get(id).and_then(|r| r.fields.get(key)), Some((s, Some(_))) if self.control.has_grant(&s.1, s))
     }
 
     /// Applies one data operation; any order gives the same state.
@@ -695,43 +612,14 @@ impl State {
         if is_control(op) || matches!(op, Op::Checkpoint(_) | Op::Lost(_)) {
             return;
         }
-        if self.high.is_none_or(|h| s > h) {
-            self.high = Some(s);
-        }
-        if !self.grant_at(&s.1, &s).is_some_and(|g| g.holds(Right::Write, s.0) && g.limits.allow(op, s.0)) {
+        self.control.note_data(s);
+        if !self.control.allows(&s, op) {
             self.ignored_data += 1;
             return;
         }
-        let newer = |old: Option<&Stamp>| old.is_none_or(|o| s > *o);
         if let Op::Set(id, ..) | Op::Unset(id, _) | Op::Blocks(id, _) | Op::Delete(id) = op {
             self.dirty.insert(*id);
-        }
-        match op {
-            Op::Set(id, k, v) => {
-                if newer(self.fields.get(&(*id, k.clone())).map(|(st, _)| st)) {
-                    self.fields.insert((*id, k.clone()), (s, Some(v.clone())));
-                }
-                if newer(self.live.get(id)) {
-                    self.live.insert(*id, s);
-                }
-            }
-            Op::Unset(id, k) => {
-                if newer(self.fields.get(&(*id, k.clone())).map(|(st, _)| st)) {
-                    self.fields.insert((*id, k.clone()), (s, None));
-                }
-            }
-            Op::Blocks(id, b) => {
-                if newer(self.blocks.get(id).map(|(st, _)| st)) {
-                    self.blocks.insert(*id, (s, b.clone()));
-                }
-                if newer(self.live.get(id)) {
-                    self.live.insert(*id, s);
-                }
-            }
-            Op::Delete(id) if newer(self.deleted.get(id)) => {
-                self.deleted.insert(*id, s);
-            }
-            _ => {}
+            self.records.entry(*id).or_default().apply(s, op);
         }
     }
 
@@ -745,102 +633,44 @@ impl State {
     /// so arrival order doesn't matter. Returns false, applying nothing, if a
     /// control operation is older than data already seen.
     pub fn apply_commits(&mut self, commits: &[(WriterKey, &WriterCommit)]) -> bool {
-        let mut control: Vec<(Stamp, &Op)> = Vec::new();
-        for (w, c) in commits {
-            for (i, op) in c.ops.iter().enumerate().filter(|(_, op)| is_control(op)) {
-                control.push(((c.time_ms, *w, c.seq, i as u32), op));
-            }
-        }
-        control.sort_by_key(|(s, _)| *s);
-        if control.first().is_some_and(|(s, _)| self.high.is_some_and(|h| h > *s)) {
+        let (control, data) = split_commits(commits);
+        if control.first().is_some_and(|(s, _)| self.high().is_some_and(|h| h > *s)) {
             return false; // nothing applied
         }
         for (s, op) in control {
-            self.add_control(s, op.clone());
+            self.control.add(s, op);
         }
-        for (w, c) in commits {
-            for (i, op) in c.ops.iter().enumerate() {
-                self.apply((c.time_ms, *w, c.seq, i as u32), op);
-            }
+        for (s, op) in &data {
+            self.apply(*s, op);
         }
         true
     }
 
     /// The state of every writer's chain: control first, then data in any order.
     pub fn build(creator: &WriterKey, chains: &BTreeMap<WriterKey, Vec<WriterCommit>>, now_ms: u64) -> State {
-        let mut control = Vec::new();
-        let mut data = Vec::new();
-        for (w, chain) in chains {
-            for c in accepted(chain, now_ms) {
-                for (i, op) in c.ops.iter().enumerate() {
-                    let s = (c.time_ms, *w, c.seq, i as u32);
-                    if is_control(op) {
-                        control.push((s, op.clone()));
-                    } else {
-                        data.push((s, op));
-                    }
-                }
-            }
-        }
+        let commits: Vec<(WriterKey, &WriterCommit)> =
+            chains.iter().flat_map(|(w, chain)| accepted(chain, now_ms).into_iter().map(|c| (*w, c))).collect();
+        let (control, data) = split_commits(&commits);
         let mut st = State::with_control(creator, control);
-        for (s, op) in data {
-            st.apply(s, op);
+        for (s, op) in &data {
+            st.apply(*s, op);
         }
         st
     }
 
-    /// Visible records, by ID.
     /// How many records exist (what `records` would return), none built.
     pub fn record_count(&self) -> usize {
-        self.live.iter().filter(|(id, live)| self.deleted.get(*id).is_none_or(|d| *live > d)).count()
+        self.records.values().filter(|r| r.live.is_some_and(|l| r.deleted.is_none_or(|d| l > d))).count()
     }
 
+    /// Visible records, by ID.
     pub fn records(&self) -> Vec<Record> {
-        let mut out: BTreeMap<RecordId, Record> = BTreeMap::new();
-        for (id, live) in &self.live {
-            if self.deleted.get(id).is_none_or(|d| live > d) {
-                out.insert(*id, Record { id: *id, attrs: BTreeMap::new(), blocks: Vec::new() });
-            }
-        }
-        for ((id, k), (s, v)) in &self.fields {
-            if let (Some(r), Some(v)) = (out.get_mut(id), v)
-                && self.deleted.get(id).is_none_or(|d| s > d)
-            {
-                r.attrs.insert(k.clone(), v.clone());
-            }
-        }
-        for (id, (s, b)) in &self.blocks {
-            if let Some(r) = out.get_mut(id)
-                && self.deleted.get(id).is_none_or(|d| s > d)
-            {
-                r.blocks = b.clone();
-            }
-        }
-        out.into_values().collect()
+        self.records.iter().filter_map(|(id, r)| r.visible(*id)).collect()
     }
 
     /// One record as it's visible now, if it is.
     pub fn record(&self, id: &RecordId) -> Option<Record> {
-        let live = self.live.get(id)?;
-        let deleted = self.deleted.get(id);
-        if deleted.is_some_and(|d| live <= d) {
-            return None;
-        }
-        let after_delete = |s: &Stamp| deleted.is_none_or(|d| s > d);
-        let mut r = Record { id: *id, attrs: BTreeMap::new(), blocks: Vec::new() };
-        for ((_, k), (s, v)) in self.fields.range((*id, String::new())..).take_while(|((rid, _), _)| rid == id) {
-            if let Some(v) = v
-                && after_delete(s)
-            {
-                r.attrs.insert(k.clone(), v.clone());
-            }
-        }
-        if let Some((s, b)) = self.blocks.get(id)
-            && after_delete(s)
-        {
-            r.blocks = b.clone();
-        }
-        Some(r)
+        self.records.get(id)?.visible(*id)
     }
 
     /// The merged view, as [`merge`] gives it.
@@ -852,24 +682,9 @@ impl State {
     /// identities and rekeys. Building every record is the expensive part, and
     /// a node that merges on each write needs it only now and then.
     pub fn merged_meta(&self) -> Merged {
-        Merged {
-            identities: self.identities.clone(),
-            nodes: self.nodes.clone(),
-            rekeys: self.rekeys.clone(),
-            records: Vec::new(),
-            writers: self
-                .rights
-                .iter()
-                .filter_map(|(w, t)| t.last().and_then(|(_, r)| r.clone()).map(|g| (*w, g.rights)))
-                .collect(),
-            limits: self
-                .rights
-                .iter()
-                .filter_map(|(w, t)| t.last().and_then(|(_, r)| r.clone()).filter(|g| !g.limits.is_none()).map(|g| (*w, g.limits)))
-                .collect(),
-            ignored_ops: self.ignored_control + self.ignored_data,
-            ignored_commits: 0,
-        }
+        let mut m = self.control.merged_meta();
+        m.ignored_ops += self.ignored_data;
+        m
     }
 }
 
@@ -1064,39 +879,16 @@ impl State {
     /// grants is ignored (it only ends rights earlier), so the rule errs on
     /// the side of keeping.
     pub fn prunable(&self, frontier: &[(WriterKey, u64, u64)]) -> Vec<RecordId> {
-        let next: BTreeMap<WriterKey, Stamp> = frontier.iter().map(|(w, seq, t)| (*w, (*t, *w, *seq, u32::MAX))).collect();
-        // Each writer's write intervals (from, until], until = None while it lasts.
-        let mut intervals: Vec<(Stamp, Stamp, Option<Stamp>)> = Vec::new(); // (after, from, until)
-        for (w, timeline) in &self.rights {
-            let after = next.get(w).copied().unwrap_or((0, *w, 0, 0));
-            for (i, (from, grant)) in timeline.iter().enumerate() {
-                if grant.as_ref().is_some_and(|g| g.rights.contains(&Right::Write)) {
-                    intervals.push((after, *from, timeline.get(i + 1).map(|(s, _)| *s)));
-                }
-            }
-        }
-        self.deleted
-            .iter()
-            .filter(|(id, d)| self.live.get(*id).is_none_or(|l| l <= *d))
-            .filter(|(_, d)| {
-                !intervals.iter().any(|(after, from, until)| {
-                    let lo = (*after).max(*from);
-                    let hi = until.map_or(**d, |u| u.min(**d));
-                    lo < hi
-                })
-            })
-            .map(|(id, _)| *id)
-            .collect()
+        let windows = self.control.write_windows(frontier);
+        self.records.iter().filter(|(_, r)| r.prunable(&windows)).map(|(id, _)| *id).collect()
     }
 
     /// Drops these records' CRDT state entirely (see [`State::prunable`]).
     pub fn prune(&mut self, ids: &[RecordId]) {
         self.dirty.extend(ids.iter().copied());
-        let ids: std::collections::BTreeSet<&RecordId> = ids.iter().collect();
-        self.live.retain(|id, _| !ids.contains(id));
-        self.deleted.retain(|id, _| !ids.contains(id));
-        self.blocks.retain(|id, _| !ids.contains(id));
-        self.fields.retain(|(id, _), _| !ids.contains(id));
+        for id in ids {
+            self.records.remove(id);
+        }
     }
 
     /// The records touched since the last call (applied operations, pruning).
@@ -1106,20 +898,7 @@ impl State {
 
     /// Every record's CRDT state (tombstones included), by ID.
     pub fn stamped(&self) -> Vec<(RecordId, StampedRecord)> {
-        let mut out: BTreeMap<RecordId, StampedRecord> = BTreeMap::new();
-        for (id, s) in &self.live {
-            out.entry(*id).or_default().live = Some(*s);
-        }
-        for (id, s) in &self.deleted {
-            out.entry(*id).or_default().deleted = Some(*s);
-        }
-        for ((id, k), f) in &self.fields {
-            out.entry(*id).or_default().fields.insert(k.clone(), f.clone());
-        }
-        for (id, b) in &self.blocks {
-            out.entry(*id).or_default().blocks = Some(b.clone());
-        }
-        out.into_iter().collect()
+        self.records.iter().map(|(id, r)| (*id, r.clone())).collect()
     }
 
     /// Restores a state from a checkpoint: its control operations, highest
@@ -1130,20 +909,22 @@ impl State {
         high: Option<Stamp>,
         entries: impl IntoIterator<Item = (RecordId, StampedRecord)>,
     ) -> State {
-        let mut st = State::with_control(creator, control);
-        st.high = high;
+        let mut st = State { control: Control::new(creator, control, high), ..Default::default() };
         for (id, r) in entries {
-            if let Some(s) = r.live {
-                st.live.insert(id, s);
+            if r == StampedRecord::default() {
+                continue; // holds nothing
             }
-            if let Some(s) = r.deleted {
-                st.deleted.insert(id, s);
+            // A repeated ID overwrites what it holds, part by part.
+            let e = st.records.entry(id).or_default();
+            if r.live.is_some() {
+                e.live = r.live;
             }
-            for (k, f) in r.fields {
-                st.fields.insert((id, k), f);
+            if r.deleted.is_some() {
+                e.deleted = r.deleted;
             }
-            if let Some(b) = r.blocks {
-                st.blocks.insert(id, b);
+            e.fields.extend(r.fields);
+            if r.blocks.is_some() {
+                e.blocks = r.blocks;
             }
         }
         st

@@ -20,6 +20,7 @@ pub mod prolly;
 pub mod record;
 pub mod recovery;
 pub mod manifest;
+pub mod merge;
 pub mod secret;
 pub mod share;
 pub mod stamp;
