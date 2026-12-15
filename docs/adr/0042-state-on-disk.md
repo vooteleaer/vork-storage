@@ -1,6 +1,11 @@
 # ADR-0042: A library's merge state lives on disk, not in memory
 
 - **Status:** proposed, 2026-12-15.
+- **Measured 2026-12-15** (phone M2101K6G, 7 libraries incl. photos 23 170 records, eesti-aadressid, eesti-kaart, music; previously killed by Android at >3.5 GB):
+  - one-time upgrade from a cold start: every library built its state, the longest eesti-aadressid in 117 s, eesti-kaart 65 s, music 58 s, photos 16 s; peak RSS 415 MB, no kill;
+  - warm restart after the upgrade: no rebuilds, RSS 96–250 MB, peak 399 MB (target was under 300 MB for the peak: not met; the peaks come during sync rounds, not at start);
+  - CPU still comes in bursts of 100–250 % every ~30 s while photos takes in new commits and leases are stamped; a separate follow-up;
+  - Linux test `memory_stays_bounded` passes.
 - **Date:** 2026-12-15
 - **Irreversible:** no. The tables are the node's own index. What other nodes read is unchanged: commits, operations, checkpoints, and the record format.
 
