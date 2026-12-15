@@ -60,6 +60,9 @@ pub struct MergeMeta {
     /// Data operations applied to this generation that didn't count (no
     /// right at their stamp). [`Control::merged_meta`] counts control only.
     pub ignored_data: u64,
+    /// The state was built from every writer chain's start, not from a
+    /// checkpoint: a lazily held library may checkpoint it (set by the caller).
+    pub from_start: bool,
 }
 
 /// What [`SlabStore::apply_batch`] did.
@@ -98,12 +101,12 @@ enum Walk {
     From(Option<RecordId>),
 }
 
-const META_VERSION: u8 = 1;
+const META_VERSION: u8 = 2;
 
 impl Meta {
     /// ```text
-    /// 1 | creator? (flag, 32) | generation u32 | building? (flag, u32) | needs_history u8
-    ///   | ignored_data u64 | building_ignored u64 | walk (0 idle | 1 from start | 2, id 16)
+    /// 2 | creator? (flag, 32) | generation u32 | building? (flag, u32) | needs_history u8
+    ///   | from_start u8 (from version 2) | ignored_data u64 | building_ignored u64 | walk (0 idle | 1 from start | 2, id 16)
     ///   | applied: count u32, { writer 32, seq u64, time u64, cid 33 }… | control (rest)
     /// ```
     fn encode(&self) -> Vec<u8> {
@@ -120,6 +123,7 @@ impl Meta {
         out.extend_from_slice(&m.generation.to_be_bytes());
         opt(&mut out, m.building.map(u32::to_be_bytes).as_ref().map(|b| &b[..]));
         out.push(m.needs_history as u8);
+        out.push(m.from_start as u8);
         out.extend_from_slice(&m.ignored_data.to_be_bytes());
         out.extend_from_slice(&self.building_ignored.to_be_bytes());
         match self.walk {
@@ -148,7 +152,8 @@ impl Meta {
             r = t;
             Some(h)
         };
-        if take(1)? != [META_VERSION] {
+        let version = take(1)?[0];
+        if !(1..=META_VERSION).contains(&version) {
             return None;
         }
         let mut meta = Meta::default();
@@ -160,6 +165,9 @@ impl Meta {
             meta.public.building = Some(u32::from_be_bytes(take(4)?.try_into().ok()?));
         }
         meta.public.needs_history = take(1)?[0] == 1;
+        if version >= 2 {
+            meta.public.from_start = take(1)?[0] == 1;
+        }
         meta.public.ignored_data = u64::from_be_bytes(take(8)?.try_into().ok()?);
         meta.building_ignored = u64::from_be_bytes(take(8)?.try_into().ok()?);
         meta.walk = match take(1)?[0] {
@@ -741,6 +749,16 @@ impl SlabStore {
             w.commit()?;
         }
         Ok(pruned)
+    }
+
+    /// Marks library `ns`'s state as built from every chain's start (or not).
+    pub fn set_from_start(&self, ns: &str, v: bool) -> Result<(), StoreError> {
+        let w = self.write()?;
+        let mut meta = meta_in(&w, ns)?.unwrap_or_default();
+        meta.public.from_start = v;
+        write_meta(&w, ns, &meta)?;
+        w.commit()?;
+        Ok(())
     }
 
     /// Marks library `ns` as lacking history before its checkpoint (or not).

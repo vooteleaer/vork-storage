@@ -425,6 +425,28 @@ fn a_lazy_swap_keeps_the_view() {
     assert_eq!(st.state_record("lib", &id(2)).unwrap(), None);
 }
 
+/// Whether a library's state was built from every chain's start is kept
+/// across restarts (a lazily held library may checkpoint only such a state).
+#[test]
+fn from_start_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let commits = history(9, 20, 10, 3, T0);
+    {
+        let st = store(dir.path());
+        let mut control = new_control();
+        apply_all(&st, "lib", &mut control, &commits);
+        assert!(!st.merge_meta("lib").unwrap().unwrap().from_start);
+        st.set_from_start("lib", true).unwrap();
+        st.set_needs_history("lib", true).unwrap();
+    }
+    let st = store(dir.path());
+    let meta = st.merge_meta("lib").unwrap().unwrap();
+    assert!(meta.from_start && meta.needs_history);
+    assert_eq!(meta.applied, applied_points(&commits), "the rest of the meta is intact");
+    st.set_from_start("lib", false).unwrap();
+    assert!(!st.merge_meta("lib").unwrap().unwrap().from_start);
+}
+
 #[test]
 fn needs_history_is_kept() {
     let dir = tempfile::tempdir().unwrap();

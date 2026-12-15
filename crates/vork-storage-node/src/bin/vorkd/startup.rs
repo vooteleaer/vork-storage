@@ -11,6 +11,26 @@ pub fn lazy_checkpoints(usable_checkpoint: bool, from_start: bool, since_checkpo
     !usable_checkpoint && from_start && since_checkpoint > 0 && !seeking
 }
 
+/// What a rebuild from the chains does (ADR-0042 §12).
+#[derive(Debug, PartialEq)]
+pub struct RebuildPlan {
+    /// Mark the library as needing the history before its checkpoint: sync
+    /// fetches every chain whole, then rebuilds.
+    pub fetch_history: bool,
+    /// Build from the chains held now (else the state stays as it is).
+    pub build: bool,
+}
+
+/// A rebuild whose chains don't all reach back to their start
+/// (`from_start` false) on a node holding a checkpoint lacks the history
+/// before it: that is fetched. Meanwhile a usable state (`state_kept`)
+/// stays as it is; without one (its checkpoint didn't load) the library is
+/// built from what's here, as before.
+pub fn rebuild_plan(from_start: bool, needs_history: bool, has_checkpoint: bool, state_kept: bool) -> RebuildPlan {
+    let fetch_history = !from_start && !needs_history && has_checkpoint;
+    RebuildPlan { fetch_history, build: !(fetch_history && state_kept) }
+}
+
 /// One at a time per library: a second caller for the same library waits
 /// for the first to finish (it then finds the work done), callers for other
 /// libraries don't wait. The storage app asked for each library's summary
@@ -18,8 +38,21 @@ pub fn lazy_checkpoints(usable_checkpoint: bool, from_start: bool, since_checkpo
 /// memory of its own: three copies of 350,000 operations.
 pub struct OneAtATime {
     name: &'static str,
-    busy: std::sync::Mutex<std::collections::HashSet<String>>,
+    state: std::sync::Mutex<Turns>,
     done: std::sync::Condvar,
+}
+
+/// Which keys' turns are taken, and how many callers wait for each.
+#[derive(Default)]
+struct Turns {
+    busy: std::collections::HashSet<String>,
+    waiting: std::collections::HashMap<String, usize>,
+}
+
+impl Turns {
+    fn waiting(&self, key: &str) -> usize {
+        self.waiting.get(key).copied().unwrap_or(0)
+    }
 }
 
 thread_local! {
@@ -30,7 +63,7 @@ thread_local! {
 
 impl OneAtATime {
     pub fn new(name: &'static str) -> Self {
-        OneAtATime { name, busy: Default::default(), done: Default::default() }
+        OneAtATime { name, state: Default::default(), done: Default::default() }
     }
 
     /// Waits for `key`'s turn; it ends when the returned turn is dropped.
@@ -38,18 +71,38 @@ impl OneAtATime {
         if HELD.with(|h| h.borrow().contains(&(self.name, key.to_string()))) {
             return Turn { owner: self, key: None };
         }
-        let mut busy = self.busy.lock().unwrap();
-        while busy.contains(key) {
-            busy = self.done.wait(busy).unwrap();
-        }
-        busy.insert(key.to_string());
+        let state = self.state.lock().unwrap();
+        drop(self.take(state, key));
         HELD.with(|h| h.borrow_mut().insert((self.name, key.to_string())));
         Turn { owner: self, key: Some(key.to_string()) }
     }
 
+    /// Waits until `key` is free, then takes it.
+    fn take<'s>(&'s self, mut state: std::sync::MutexGuard<'s, Turns>, key: &str) -> std::sync::MutexGuard<'s, Turns> {
+        if state.busy.contains(key) {
+            *state.waiting.entry(key.to_string()).or_default() += 1;
+            while state.busy.contains(key) {
+                state = self.done.wait(state).unwrap();
+            }
+            let n = state.waiting.get_mut(key).expect("counted");
+            *n -= 1;
+            if *n == 0 {
+                state.waiting.remove(key);
+            }
+        }
+        state.busy.insert(key.to_string());
+        state
+    }
+
     /// Whether `key`'s turn is taken now.
     pub fn busy(&self, key: &str) -> bool {
-        self.busy.lock().unwrap().contains(key)
+        self.state.lock().unwrap().busy.contains(key)
+    }
+
+    /// How many callers wait for `key`'s turn now.
+    #[cfg(test)]
+    fn waiting(&self, key: &str) -> usize {
+        self.state.lock().unwrap().waiting(key)
     }
 }
 
@@ -59,11 +112,33 @@ pub struct Turn<'a> {
     key: Option<String>,
 }
 
+impl Turn<'_> {
+    /// Lets a caller waiting for this turn go first, then takes it back: a
+    /// long piece of work (a library's catch-up, batch by batch) holds
+    /// others up for one step of it, not all of it (ADR-0042 §14). Nobody
+    /// waiting, or a turn taken again on the same thread: goes on at once.
+    pub fn yield_to_waiters(&mut self) {
+        let Some(key) = &self.key else { return };
+        let owner = self.owner;
+        let mut state = owner.state.lock().unwrap();
+        if state.waiting(key) == 0 {
+            return;
+        }
+        state.busy.remove(key);
+        owner.done.notify_all();
+        // Until a waiter has it (or none is left), then in line again.
+        while !state.busy.contains(key) && state.waiting(key) > 0 {
+            state = owner.done.wait(state).unwrap();
+        }
+        drop(owner.take(state, key));
+    }
+}
+
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
         if let Some(key) = self.key.take() {
             HELD.with(|h| h.borrow_mut().remove(&(self.owner.name, key.clone())));
-            self.owner.busy.lock().unwrap().remove(&key);
+            self.owner.state.lock().unwrap().busy.remove(&key);
             self.owner.done.notify_all();
         }
     }
@@ -183,11 +258,57 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_yields_to_a_waiter_and_comes_back() {
+        let locks = Arc::new(OneAtATime::new("test"));
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut turn = locks.enter("photos");
+        // Nobody waits: it goes on at once.
+        turn.yield_to_waiters();
+        order.lock().unwrap().push("long: batch 1");
+        let waiter = {
+            let (locks, order) = (locks.clone(), order.clone());
+            std::thread::spawn(move || {
+                let _t = locks.enter("photos");
+                order.lock().unwrap().push("own write");
+            })
+        };
+        while locks.waiting("photos") == 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        turn.yield_to_waiters();
+        assert!(locks.busy("photos"), "back in its turn");
+        order.lock().unwrap().push("long: batch 2");
+        drop(turn);
+        waiter.join().unwrap();
+        assert_eq!(*order.lock().unwrap(), ["long: batch 1", "own write", "long: batch 2"]);
+    }
+
+    #[test]
     fn a_turn_ends_when_dropped() {
         let locks = Arc::new(OneAtATime::new("test"));
         drop(locks.enter("photos"));
         let other = locks.clone();
         std::thread::spawn(move || drop(other.enter("photos"))).join().unwrap();
+    }
+
+    #[test]
+    fn a_rebuild_without_the_history_keeps_a_usable_state_and_fetches_it() {
+        assert_eq!(rebuild_plan(false, false, true, true), RebuildPlan { fetch_history: true, build: false });
+    }
+
+    #[test]
+    fn an_unusable_checkpoint_without_the_history_fetches_it_and_builds_from_what_is_here() {
+        // The phone's eesti-kohad: its checkpoint's chunks were gone, and
+        // the history before it had never been fetched.
+        assert_eq!(rebuild_plan(false, false, true, false), RebuildPlan { fetch_history: true, build: true });
+    }
+
+    #[test]
+    fn a_rebuild_with_the_history_or_without_a_checkpoint_just_builds() {
+        assert_eq!(rebuild_plan(true, false, true, true), RebuildPlan { fetch_history: false, build: true });
+        assert_eq!(rebuild_plan(false, false, false, true), RebuildPlan { fetch_history: false, build: true });
+        // Already fetching it: built from what's here meanwhile (once only).
+        assert_eq!(rebuild_plan(false, true, true, true), RebuildPlan { fetch_history: false, build: true });
     }
 
     #[test]

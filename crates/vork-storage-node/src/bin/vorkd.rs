@@ -6933,10 +6933,13 @@ async fn write_ops(d: &Daemon, ns: &str, mut ops: Vec<Op>) -> Result<u64, String
     // already merged here. Otherwise a writer whose clock is behind the granter's
     // would stamp its first writes before its own grant, and every reader
     // would ignore them.
+    // While a catch-up holds the library (a sync's), the own write merges
+    // only its own commits in between its batches.
+    let own_only = |d: &Daemon| d.merging.busy(ns).then(|| own_writer(d, ns)).transpose();
     let not_before = if new {
         0
     } else {
-        let merged = materialize(d, ns)?;
+        let merged = merge(d, ns, own_only(d)?)?;
         // Writes before this node's grant has arrived would never count (they'd
         // be stamped before it): refuse them clearly instead of losing them.
         let own = own_writer(d, ns)?;
@@ -6962,7 +6965,7 @@ async fn write_ops(d: &Daemon, ns: &str, mut ops: Vec<Op>) -> Result<u64, String
         _ => false,
     });
     let (seq, _) = publish_channel(d, &ns_channel(ns), OpsFile { ops }.encode(), false, not_before).await?;
-    materialize(d, ns)?;
+    merge(d, ns, own_only(d)?)?;
     if keep_may_change {
         apply_keep(d, ns, &d.store.records(ns).map_err(|e| e.to_string())?)?;
     }
@@ -7549,16 +7552,21 @@ fn load_merge(d: &Daemon, ns: &str, arc: &Mutex<NsCache>) -> Result<(), String> 
         let mut e = arc.lock().unwrap();
         e.control = Some(control);
         e.applied = meta.applied.into_iter().collect();
+        e.from_start = meta.from_start;
         // A swap a crash interrupted is brought in line.
         e.reconcile = true;
     }
+    // A lazily held library checkpoints only a state built from every
+    // chain's start (kept in the merge meta). One without a usable
+    // checkpoint whose state isn't known to be so replays its chains once
+    // to find out: the result is kept, so a restart loads only the meta.
+    // ADR-0042 Task 5: that replay is the rebuild bridge (chains in memory).
+    let replay_once = lazy && !meta.from_start && !meta.needs_history;
     match checkpoint {
-        // A lazily held library checkpoints only a state built from every
-        // chain's start: whether it is is known after replaying them.
-        None if lazy => rebuild(d, ns, arc)?,
+        None if replay_once => rebuild(d, ns, arc)?,
         Some(Err(e)) => {
             unusable(&e);
-            if lazy {
+            if replay_once {
                 rebuild(d, ns, arc)?;
             }
         }
@@ -7608,6 +7616,9 @@ fn reset_from_checkpoint(d: &Daemon, ns: &str, arc: &Mutex<NsCache>, cp: &Checkp
     d.store.join_into_shadow(ns, generation, buf.into_iter()).map_err(|e| e.to_string())?;
     let control = Control::new(&addr.writer, cp.control.clone(), cp.high);
     let applied: std::collections::BTreeMap<[u8; 32], (u64, u64, Cid)> = cp.frontier.iter().map(|f| (f.writer, (f.seq, f.time_ms, f.commit))).collect();
+    // A state from a checkpoint isn't one from every chain's start (marked
+    // before the swap, so a crash between never claims it is).
+    d.store.set_from_start(ns, false).map_err(|e| e.to_string())?;
     if lazy {
         d.store.swap_in_keeping_view(ns, generation, &control, applied.clone()).map_err(|e| e.to_string())?;
     } else {
@@ -7645,13 +7656,18 @@ fn rebuild(d: &Daemon, ns: &str, arc: &Mutex<NsCache>) -> Result<(), String> {
         (e.control.is_some(), e.checkpoint_unusable, e.gaps.clone())
     };
     let needs_history = d.store.merge_meta(ns).map_err(|e| e.to_string())?.is_some_and(|m| m.needs_history);
+    let has_checkpoint = d.store.ns_checkpoint(ns).map_err(|e| e.to_string())?.is_some();
+    // This node started from a checkpoint and doesn't hold the history
+    // before it: sync fetches it. A usable state stays as it is until then;
+    // without one, the library is built from what's here meanwhile.
     // (Once only: if the history doesn't come either, build from what's here.)
-    if !from_start && loaded && !needs_history && !unusable && d.store.ns_checkpoint(ns).map_err(|e| e.to_string())?.is_some() {
-        // This node started from a checkpoint and doesn't hold the history
-        // before it: the state stays as it is until sync fetches it.
+    let plan = startup::rebuild_plan(from_start, needs_history, has_checkpoint, loaded && !unusable);
+    if plan.fetch_history {
         d.store.set_needs_history(ns, true).map_err(|e| e.to_string())?;
-        println!("library {ns}: a late grant or revoke needs the history before the checkpoint; fetching it");
+        println!("library {ns}: a rebuild needs the history before the checkpoint; fetching it");
         d.ns_wake.notify_one();
+    }
+    if !plan.build {
         return Ok(());
     }
     let now = now_ms();
@@ -7685,6 +7701,9 @@ fn rebuild(d: &Daemon, ns: &str, arc: &Mutex<NsCache>) -> Result<(), String> {
     let applied: std::collections::BTreeMap<[u8; 32], (u64, u64, Cid)> =
         complete.iter().filter_map(|(w, c)| c.last().map(|(seq, cid, wc)| (**w, (*seq, wc.time_ms, *cid)))).collect();
     d.store.swap_in(ns, generation, &control, applied.clone()).map_err(|e| e.to_string())?;
+    // (After the swap: a crash before it leaves the mark as it was, never
+    // claiming a state from a checkpoint whole.)
+    d.store.set_from_start(ns, from_start).map_err(|e| e.to_string())?;
     d.ns_progress.lock().unwrap().remove(ns);
     {
         let mut e = arc.lock().unwrap();
@@ -7760,9 +7779,15 @@ struct CaughtUp {
 /// (ADR-0042 §3): each batch one transaction that writes the records' state,
 /// their view and the change log. Only a batch's commits are in memory.
 /// Misdated commits and late control operations ask for a rebuild, as
-/// before: nothing of these commits is applied then.
-fn catch_up(d: &Daemon, ns: &str, arc: &Mutex<NsCache>) -> Result<CaughtUp, String> {
-    let (addr, _, heads) = chain_heads(d, ns)?;
+/// before: nothing of these commits is applied then. `turn` is the
+/// library's merging turn: it is let go between batches to anyone waiting
+/// (an own write waits one batch, not the whole catch-up). `only` limits it
+/// to one writer's chain (the node's own, right after it wrote).
+fn catch_up(d: &Daemon, ns: &str, arc: &Mutex<NsCache>, turn: &mut startup::Turn<'_>, only: Option<[u8; 32]>) -> Result<CaughtUp, String> {
+    let (addr, _, mut heads) = chain_heads(d, ns)?;
+    if let Some(w) = only {
+        heads.retain(|(h, _)| *h == w);
+    }
     let (applied, control) = {
         let e = arc.lock().unwrap();
         (e.applied.clone(), e.control.clone().expect("loaded"))
@@ -7826,73 +7851,139 @@ fn catch_up(d: &Daemon, ns: &str, arc: &Mutex<NsCache>) -> Result<CaughtUp, Stri
         return Ok(out);
     }
     // Control first, for all of them, as before: then batches can't meet a
-    // control operation newer than their data. (One already held came with
-    // a batch stopped early, or one a crash cut short.)
+    // control operation newer than their data. Control operations of
+    // commits not yet applied (their operations file missing here, a batch
+    // stopped early, a crash between batches) are in the stored control
+    // already, from the batch that stored it, until those commits apply:
+    // they're skipped here, not added twice.
     new_control.retain(|(s, _)| control.control().binary_search_by(|(x, _)| x.cmp(s)).is_err());
     new_control.sort_by_key(|(s, _)| *s);
     if new_control.first().is_some_and(|(s, _)| control.high().is_some_and(|h| h > *s)) {
         out.rebuild = true;
         return Ok(out);
     }
-    let mut control = control;
-    for (s, op) in new_control {
-        control.add(s, op);
+    if !new_control.is_empty() {
+        // In the cache before the first batch: a caller that takes the turn
+        // between batches merges with it.
+        let mut control = control;
+        for (s, op) in new_control {
+            control.add(s, op);
+        }
+        arc.lock().unwrap().control = Some(control);
     }
     let total = pending.len() as u64;
     let mut done = 0;
-    for range in batches(pending.iter().map(|p| p.ops)) {
+    let read = |p: &Pending| match local_ops(d, &p.root) {
+        Some(ops) => Some(Arc::new(WriterCommit { seq: p.seq, time_ms: p.time_ms, ops: ops.ops })),
+        None => None,
+    };
+    let on_batch = |commits: &[([u8; 32], Arc<WriterCommit>, Cid)], changed: Option<u64>| {
+        if let Some(count) = changed {
+            ns_changed_records(d, ns, count);
+        }
+        done += commits.len() as u64;
         if total > BATCH_COMMITS as u64 {
             progress(d, ns, "Merging its changes", done, Some(total));
         }
+    };
+    apply_pending(&d.store, ns, &addr.writer, turn, arc, pending, read, on_batch, &mut out)?;
+    if total > BATCH_COMMITS as u64 {
+        d.ns_progress.lock().unwrap().remove(ns);
+    }
+    Ok(out)
+}
+
+/// Applies `pending` (in each writer's order) through the store's merge
+/// engine, a batch at a time, and keeps `arc`'s control and applied points
+/// in step. Between batches the turn goes to anyone waiting for it; what
+/// they applied meanwhile is read back from `arc` before the next batch:
+/// commits applied already are dropped, and a writer whose next commit no
+/// longer follows its applied point (a rebuild or reset in between) waits
+/// for the next merge. `read` brings back operations not kept in memory;
+/// `on_batch` hears of each batch applied, with the change count when
+/// records changed.
+#[allow(clippy::too_many_arguments)]
+fn apply_pending(
+    store: &SlabStore,
+    ns: &str,
+    creator: &[u8; 32],
+    turn: &mut startup::Turn<'_>,
+    arc: &Mutex<NsCache>,
+    mut pending: Vec<Pending>,
+    read: impl Fn(&Pending) -> Option<Arc<WriterCommit>>,
+    mut on_batch: impl FnMut(&[([u8; 32], Arc<WriterCommit>, Cid)], Option<u64>),
+    out: &mut CaughtUp,
+) -> Result<(), String> {
+    let mut first = true;
+    while !pending.is_empty() {
+        if !first {
+            turn.yield_to_waiters();
+        }
+        first = false;
+        let mut control = {
+            let e = arc.lock().unwrap();
+            let Some(control) = e.control.clone() else { return Ok(()) };
+            let mut next: HashMap<[u8; 32], u64> = HashMap::new();
+            pending.retain(|p| {
+                let at = e.applied.get(&p.writer).map_or(0, |a| a.0);
+                if p.seq <= at {
+                    return false;
+                }
+                let want = next.entry(p.writer).or_insert(at + 1);
+                if p.seq != *want {
+                    out.held_back = true;
+                    return false;
+                }
+                *want += 1;
+                true
+            });
+            control
+        };
+        let Some(range) = batches(pending.iter().map(|p| p.ops)).into_iter().next() else { break };
         let mut batch = Vec::with_capacity(range.len());
-        let mut missing = false;
+        let mut missing = None;
         for p in &mut pending[range] {
-            let commit = match p.commit.take() {
-                Some(c) => c,
-                None => match local_ops(d, &p.root) {
-                    Some(ops) => Arc::new(WriterCommit { seq: p.seq, time_ms: p.time_ms, ops: ops.ops }),
-                    None => {
-                        // Gone since the walk (evicted): wait for it, as for a gap.
-                        arc.lock().unwrap().gaps.insert(p.writer);
-                        out.held_back = true;
-                        missing = true;
-                        break;
-                    }
-                },
+            let Some(commit) = p.commit.take().or_else(|| read(p)) else {
+                // Gone since the walk (evicted): wait for it, as for a gap.
+                missing = Some((p.writer, p.seq));
+                break;
             };
             batch.push((p.writer, commit, p.cid));
         }
-        let mut rest = &batch[..];
-        while !rest.is_empty() {
-            let outcome = d.store.apply_batch(ns, &addr.writer, &mut control, rest);
-            let n = match outcome {
-                Ok(vork_store::BatchOutcome::Applied { changed, count, applied }) => {
-                    if changed > 0 {
-                        ns_changed_records(d, ns, count);
-                    }
-                    applied
-                }
-                Ok(vork_store::BatchOutcome::NeedsRebuild) => {
-                    out.rebuild = true;
-                    return Ok(out);
-                }
-                Ok(vork_store::BatchOutcome::Damaged { id }) => {
+        if let Some((w, from)) = missing {
+            arc.lock().unwrap().gaps.insert(w);
+            out.held_back = true;
+            // (All after the batch: it stays the head of `pending`.)
+            pending.retain(|p| p.writer != w || p.seq < from);
+        }
+        if batch.is_empty() {
+            continue;
+        }
+        let (changed, count, n) = match store.apply_batch(ns, creator, &mut control, &batch) {
+            Ok(vork_store::BatchOutcome::Applied { changed, count, applied }) => (changed, count, applied),
+            Ok(vork_store::BatchOutcome::NeedsRebuild) => {
+                out.rebuild = true;
+                return Ok(());
+            }
+            Ok(vork_store::BatchOutcome::Damaged { id }) => {
+                println!("{ns}: damaged state at {}, rebuilding", hex(&id));
+                out.rebuild = true;
+                return Ok(());
+            }
+            Err(e) => match damaged(&e) {
+                Some(id) => {
                     println!("{ns}: damaged state at {}, rebuilding", hex(&id));
                     out.rebuild = true;
-                    return Ok(out);
+                    return Ok(());
                 }
-                Err(e) => match damaged(&e) {
-                    Some(id) => {
-                        println!("{ns}: damaged state at {}, rebuilding", hex(&id));
-                        out.rebuild = true;
-                        return Ok(out);
-                    }
-                    None => return Err(e.to_string()),
-                },
-            };
+                None => return Err(e.to_string()),
+            },
+        };
+        let applied = &batch[..n];
+        {
             let mut e = arc.lock().unwrap();
-            e.control = Some(control.clone());
-            for (w, c, cid) in &rest[..n] {
+            e.control = Some(control);
+            for (w, c, cid) in applied {
                 e.applied.insert(*w, (c.seq, c.time_ms, *cid));
                 for op in &c.ops {
                     if let Op::Set(id, k, Value::Str(v)) = op
@@ -7904,19 +7995,16 @@ fn catch_up(d: &Daemon, ns: &str, arc: &Mutex<NsCache>) -> Result<CaughtUp, Stri
                 }
             }
             e.since_checkpoint += n;
-            e.ops_since_checkpoint += rest[..n].iter().map(|(_, c, _)| c.ops.len()).sum::<usize>();
-            drop(e);
-            done += n as u64;
-            rest = &rest[n..];
+            e.ops_since_checkpoint += applied.iter().map(|(_, c, _)| c.ops.len()).sum::<usize>();
         }
-        if missing {
-            break;
+        // The rest of a batch stopped early goes round again, its
+        // operations kept (the batch is the head of `pending`).
+        for (p, (_, c, _)) in pending.iter_mut().zip(&batch).skip(n) {
+            p.commit = Some(c.clone());
         }
+        on_batch(applied, (changed > 0).then_some(count));
     }
-    if total > BATCH_COMMITS as u64 {
-        d.ns_progress.lock().unwrap().remove(ns);
-    }
-    Ok(out)
+    Ok(())
 }
 
 /// Whether one of records `ids` is library `ns`'s deletion word: its `type`
@@ -8022,7 +8110,14 @@ fn save_checkpoint(d: &Daemon, ns: &str, state: &State, frontier: Vec<Frontier>)
 /// The result's `records` is empty: the records are in the store's view
 /// (`d.store.records(ns)`).
 fn materialize(d: &Daemon, ns: &str) -> Result<vork_core::ops::Merged, String> {
-    let _turn = d.merging.enter(ns);
+    merge(d, ns, None)
+}
+
+/// [`materialize`], or with `only` its new commits of that writer alone
+/// and no checkpoint: an own write while a catch-up is under way waits for
+/// one of its batches, not for the rest of it (ADR-0042 §14).
+fn merge(d: &Daemon, ns: &str, only: Option<[u8; 32]>) -> Result<vork_core::ops::Merged, String> {
+    let mut turn = d.merging.enter(ns);
     let arc = ns_entry(d, ns);
     if arc.lock().unwrap().control.is_none() {
         load_merge(d, ns, &arc)?;
@@ -8032,7 +8127,7 @@ fn materialize(d: &Daemon, ns: &str) -> Result<vork_core::ops::Merged, String> {
     let mut words = Vec::new();
     // As it was, until sync brings the history (ADR-0042 §12).
     if !needs_history(d)? {
-        let up = catch_up(d, ns, &arc)?;
+        let up = catch_up(d, ns, &arc, &mut turn, only)?;
         held_back = up.held_back;
         words = up.deleted_words;
         if up.rebuild {
@@ -8076,7 +8171,7 @@ fn materialize(d: &Daemon, ns: &str) -> Result<vork_core::ops::Merged, String> {
         let usable_checkpoint = has_checkpoint && !e.checkpoint_unusable;
         let lazy_first = lazy && startup::lazy_checkpoints(usable_checkpoint, e.from_start, e.since_checkpoint, seeking);
         let due = e.since_checkpoint >= CHECKPOINT_EVERY || e.ops_since_checkpoint >= CHECKPOINT_OPS;
-        if (due || lazy_first) && !held_back && e.gaps.is_empty() && (!lazy || lazy_first) && !needs_history(d)? {
+        if only.is_none() && (due || lazy_first) && !held_back && e.gaps.is_empty() && (!lazy || lazy_first) && !needs_history(d)? {
             e.since_checkpoint = 0;
             e.ops_since_checkpoint = 0;
             let frontier: Vec<Frontier> =
@@ -10151,5 +10246,69 @@ mod merge_tests {
         assert_eq!(batches(std::iter::repeat_n(1, BATCH_COMMITS + 1)), vec![0..BATCH_COMMITS, BATCH_COMMITS..BATCH_COMMITS + 1]);
         let half = BATCH_OPS / 2;
         assert_eq!(batches([half, half, 1, BATCH_OPS * 3, 1].into_iter()), vec![0..2, 2..3, 3..4, 4..5]);
+    }
+
+    /// ADR-0042 §14 through vorkd's own path: while one thread catches a
+    /// library up on a long chain (in its merging turn, batch by batch),
+    /// an own write that comes meanwhile waits for one batch, not the rest.
+    #[test]
+    fn own_write_waits_one_batch_of_a_catch_up() {
+        use std::time::Duration;
+        const CREATOR: [u8; 32] = [7; 32];
+        const OWN: [u8; 32] = [9; 32];
+        const T0: u64 = 1_700_000_000_000;
+        let id = |n: u64| -> RecordId { [&n.to_be_bytes()[..], &[0xa5; 8]].concat().try_into().unwrap() };
+        let pending = |writer: [u8; 32], seq: u64, time_ms: u64, ops: Vec<Op>| Pending {
+            writer,
+            seq,
+            cid: Cid::of(&[&writer[..], &seq.to_be_bytes()].concat()),
+            time_ms,
+            root: FileRef { root: Cid::of(b""), seed: vork_core::Seed([0; 32]), size: 0 },
+            ops: ops.len(),
+            commit: Some(Arc::new(WriterCommit { seq, time_ms, ops })),
+        };
+        // A sync's catch-up: four full batches, each record with a large value.
+        let per = (BATCH_OPS / BATCH_COMMITS) as u64;
+        let total = 4 * BATCH_COMMITS as u64;
+        let long: Vec<Pending> = (1..=total)
+            .map(|seq| pending(CREATOR, seq, T0 + seq, (0..per).map(|i| Op::Set(id(seq * per + i), "v".into(), Value::Str("x".repeat(2_000)))).collect()))
+            .collect();
+        let own = vec![pending(OWN, 1, T0 + total + 1, vec![Op::Set([0xee; 16], "title".into(), Value::Str("mine".into()))])];
+        let grant = ((T0 - 1, CREATOR, 0, 0), Op::Grant(OWN, vec![Right::Write]));
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(SlabStore::open(dir.path()).unwrap());
+        let merging = Arc::new(startup::OneAtATime::new("merging"));
+        let cache = Arc::new(Mutex::new(NsCache { control: Some(Control::new(&CREATOR, vec![grant], None)), ..Default::default() }));
+        let read = |_: &Pending| None;
+        let sync = {
+            let (store, merging, cache) = (store.clone(), merging.clone(), cache.clone());
+            std::thread::spawn(move || {
+                let mut turn = merging.enter("lib");
+                let mut out = CaughtUp::default();
+                apply_pending(&store, "lib", &CREATOR, &mut turn, &cache, long, read, |_, _| {}, &mut out).unwrap();
+                out
+            })
+        };
+        while !merging.busy("lib") {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(50)); // a batch is under way
+        let began = Instant::now();
+        let mut turn = merging.enter("lib");
+        let mut out = CaughtUp::default();
+        apply_pending(&store, "lib", &CREATOR, &mut turn, &cache, own, read, |_, _| {}, &mut out).unwrap();
+        drop(turn);
+        let waited = began.elapsed();
+        let synced = sync.join().unwrap();
+        assert!(!out.rebuild && !out.held_back && !synced.rebuild && !synced.held_back);
+        assert!(waited <= vork_store::BATCH_TIME + Duration::from_secs(1), "the own write waited {waited:?}");
+        assert!(store.get_record("lib", &[0xee; 16]).unwrap().is_some(), "the own write is in the view");
+        let e = cache.lock().unwrap();
+        assert_eq!(e.applied.get(&CREATOR).map(|a| a.0), Some(total), "the catch-up went on to its end");
+        assert_eq!(e.applied.get(&OWN).map(|a| a.0), Some(1));
+        let meta = store.merge_meta("lib").unwrap().unwrap();
+        assert_eq!(meta.applied.get(&CREATOR).map(|a| a.0), Some(total));
+        assert!(store.get_record("lib", &id(total * per)).unwrap().is_some(), "the last commit is in the view");
     }
 }
