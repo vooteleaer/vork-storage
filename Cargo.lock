@@ -2620,6 +2620,7 @@ dependencies = [
  "redb",
  "rmp-serde",
  "sha2",
+ "tempfile",
  "tokio",
  "toml 0.8.23",
  "vork-api",

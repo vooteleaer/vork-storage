@@ -286,8 +286,6 @@ type Touched = BTreeMap<RecordId, (StampedRecord, bool)>;
 struct DataApplied {
     touched: Touched,
     ignored: u64,
-    /// How many of the commits went in (all but those after the deadline).
-    commits: usize,
 }
 
 /// Loads record `id`'s entry (default when absent); `Err(id)` if it won't decode.
@@ -298,21 +296,16 @@ fn load(state: &Table<&'static [u8], &'static [u8]>, ns: &str, generation: u32, 
     })
 }
 
-/// Applies the data operations of `commits`, in order, by the CRDT's
-/// rules. With a deadline, stops between commits once past it.
+/// Applies the data operations of `commits`, in order, by the CRDT's rules.
 fn apply_data(
     state: &Table<&'static [u8], &'static [u8]>,
     ns: &str,
     generation: u32,
     control: &mut Control,
     commits: &[(WriterKey, Arc<WriterCommit>, Cid)],
-    deadline: Option<Instant>,
 ) -> Result<Result<DataApplied, RecordId>, StoreError> {
-    let mut out = DataApplied { touched: BTreeMap::new(), ignored: 0, commits: 0 };
+    let mut out = DataApplied { touched: BTreeMap::new(), ignored: 0 };
     for (writer, c, _) in commits {
-        if out.commits > 0 && deadline.is_some_and(|d| Instant::now() >= d) {
-            break;
-        }
         for (i, op) in c.ops.iter().enumerate() {
             if is_control(op) || matches!(op, Op::Checkpoint(_) | Op::Lost(_)) {
                 continue;
@@ -333,7 +326,6 @@ fn apply_data(
             };
             *changed |= r.apply(s, op);
         }
-        out.commits += 1;
     }
     Ok(Ok(out))
 }
@@ -397,38 +389,49 @@ impl SlabStore {
         if !add_control(&mut c, ops) {
             return Ok(BatchOutcome::NeedsRebuild);
         }
-        let mut changed = Vec::new();
-        let done = {
+        // A commit at a time, each written before the next: the deadline
+        // then bounds the writing too, not only the applying (a batch of
+        // 20 000 large records took over a second to write after it).
+        let mut changed = std::collections::BTreeSet::new();
+        let (mut applied, mut ignored) = (0, 0);
+        {
             let mut state = w.open_table(STATE)?;
-            let done = match apply_data(&state, ns, generation, &mut c, commits, Some(deadline))? {
-                Ok(d) => d,
-                Err(id) => return Ok(BatchOutcome::Damaged { id }),
-            };
             let mut records = w.open_table(RECORDS)?;
             let mut attrs = w.open_table(ATTRS)?;
-            for (id, (r, touched)) in &done.touched {
-                if !touched {
-                    continue;
+            for commit in commits {
+                if applied > 0 && Instant::now() >= deadline {
+                    break;
                 }
-                state.insert(state_key(ns, generation, id).as_slice(), r.encode().as_slice())?;
-                if db::write_view(&mut records, &mut attrs, ns, id, view_of(r, *id).as_ref())? {
-                    changed.push(*id);
+                let done = match apply_data(&state, ns, generation, &mut c, std::slice::from_ref(commit))? {
+                    Ok(d) => d,
+                    Err(id) => return Ok(BatchOutcome::Damaged { id }),
+                };
+                for (id, (r, touched)) in &done.touched {
+                    if !touched {
+                        continue;
+                    }
+                    state.insert(state_key(ns, generation, id).as_slice(), r.encode().as_slice())?;
+                    if db::write_view(&mut records, &mut attrs, ns, id, view_of(r, *id).as_ref())? {
+                        changed.insert(*id);
+                    }
                 }
+                ignored += done.ignored;
+                applied += 1;
             }
-            done
-        };
+        }
+        let changed: Vec<RecordId> = changed.into_iter().collect();
         db::note_namespace(&w, ns)?;
         let count = log(&w, ns, &changed)?;
-        for (writer, cm, cid) in &commits[..done.commits] {
+        for (writer, cm, cid) in &commits[..applied] {
             meta.public.applied.insert(*writer, (cm.seq, cm.time_ms, *cid));
         }
-        meta.public.ignored_data += done.ignored;
+        meta.public.ignored_data += ignored;
         meta.public.control = c.encode();
         meta.creator = Some(*creator);
         write_meta(&w, ns, &meta)?;
         w.commit()?;
         *control = c;
-        Ok(BatchOutcome::Applied { changed: changed.len(), count, applied: done.commits })
+        Ok(BatchOutcome::Applied { changed: changed.len(), count, applied })
     }
 
     /// Starts building a new generation of library `ns`'s state (a
@@ -471,7 +474,7 @@ impl SlabStore {
         }
         {
             let mut state = w.open_table(STATE)?;
-            let done = match apply_data(&state, ns, generation, &mut c, commits, None)? {
+            let done = match apply_data(&state, ns, generation, &mut c, commits)? {
                 Ok(d) => d,
                 Err(id) => return Err(StoreError::Damaged { ns: ns.to_string(), id }),
             };
@@ -509,6 +512,18 @@ impl SlabStore {
     /// is brought in line after it by [`Self::reconcile_view`], which also
     /// drops the old generation.
     pub fn swap_in(&self, ns: &str, generation: u32, control: &Control, applied: BTreeMap<WriterKey, (u64, u64, Cid)>) -> Result<(), StoreError> {
+        self.swap(ns, generation, control, applied, Walk::From(None))
+    }
+
+    /// [`Self::swap_in`] for a lazily held library, whose view keeps records
+    /// whose state isn't held here (their leaves were evicted): the view is
+    /// left as it is, and [`Self::reconcile_view`] only drops the old
+    /// generation. The records later commits touch are written as usual.
+    pub fn swap_in_keeping_view(&self, ns: &str, generation: u32, control: &Control, applied: BTreeMap<WriterKey, (u64, u64, Cid)>) -> Result<(), StoreError> {
+        self.swap(ns, generation, control, applied, Walk::Idle)
+    }
+
+    fn swap(&self, ns: &str, generation: u32, control: &Control, applied: BTreeMap<WriterKey, (u64, u64, Cid)>, walk: Walk) -> Result<(), StoreError> {
         let w = self.write()?;
         let mut meta = meta_in(&w, ns)?.unwrap_or_default();
         Self::building(&meta, ns, generation)?;
@@ -518,7 +533,7 @@ impl SlabStore {
         meta.public.applied = applied;
         meta.public.ignored_data = std::mem::take(&mut meta.building_ignored);
         meta.creator = Some(*control.creator());
-        meta.walk = Walk::From(None);
+        meta.walk = walk;
         write_meta(&w, ns, &meta)?;
         w.commit()?;
         Ok(())
@@ -676,6 +691,14 @@ impl SlabStore {
         let count = log(&w, ns, &changed)?;
         w.commit()?;
         Ok(count)
+    }
+
+    /// Record `id`'s state in library `ns`'s current generation, if it has an entry.
+    pub fn state_record(&self, ns: &str, id: &RecordId) -> Result<Option<StampedRecord>, StoreError> {
+        let r = self.db.begin_read()?;
+        let generation = read_meta(&r.open_table(NS_MERGE)?, ns)?.map_or(0, |m| m.public.generation);
+        let Some(v) = r.open_table(STATE)?.get(state_key(ns, generation, id).as_slice())? else { return Ok(None) };
+        StampedRecord::decode(v.value()).map(Some).map_err(|_| StoreError::Damaged { ns: ns.to_string(), id: *id })
     }
 
     /// Calls `f` with each record's state in library `ns`'s current

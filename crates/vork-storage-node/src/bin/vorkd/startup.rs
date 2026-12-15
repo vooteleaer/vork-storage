@@ -1,24 +1,7 @@
-//! Keeping a node's memory in bounds while its libraries load (a phone's
-//! vorkd reached 3.8 GB within a minute of starting and was killed, on
-//! every start, 2026-12-15).
-
-/// Whether the store's record view stays as it is when a library resumes
-/// from its checkpoint. A view is written whole in one transaction and
-/// never behind the checkpoint, so it's the checkpoint's state plus the
-/// commits since: those apply again and mark their records, and the counts
-/// are compared after (`check_after_catching_up`). Comparing them at once
-/// rewrote the phone's photos (23,150 records against the checkpoint's
-/// 23,148: two added since) on every start. A lazily held library's state
-/// is only the part held here: rewriting its view from that emptied it.
-pub fn view_stays(_lazy: bool, unparked: bool, view_count: usize, _state_count: usize) -> bool {
-    unparked || view_count > 0
-}
-
-/// Whether the view's count is compared with the state's once the commits
-/// since the checkpoint have applied again (see [`view_stays`]).
-pub fn check_after_catching_up(lazy: bool, unparked: bool, view_count: usize, state_count: usize) -> bool {
-    !lazy && !unparked && view_count > 0 && view_count != state_count
-}
+//! Taking turns at a library, and when a library makes a checkpoint of its
+//! own (a phone's vorkd reached 3.8 GB within a minute of starting and was
+//! killed, on every start, 2026-12-15; ADR-0042 then moved the merge state
+//! to disk).
 
 /// Whether a lazily held library makes a checkpoint of its own now: when it
 /// has none it can load (a checkpoint whose chunks are gone left it
@@ -26,25 +9,6 @@ pub fn check_after_catching_up(lazy: bool, unparked: bool, view_count: usize, st
 /// every commit, and no first sync is still looking for a grant holder's.
 pub fn lazy_checkpoints(usable_checkpoint: bool, from_start: bool, since_checkpoint: usize, seeking: bool) -> bool {
     !usable_checkpoint && from_start && since_checkpoint > 0 && !seeking
-}
-
-/// Whether this process uses more than its share of the device's memory
-/// (a quarter): then libraries not in use let their state go. A phone
-/// (5.5 GB) held every library's state at once after starting, past 3.5 GB.
-/// Unknown sizes (0) never count as short.
-pub fn memory_short(used_kb: u64, total_kb: u64) -> bool {
-    total_kb > 0 && used_kb.saturating_mul(4) > total_kb
-}
-
-/// This process's resident memory and the device's, in KiB, where the
-/// system tells them (Linux and Android).
-pub fn memory_now() -> Option<(u64, u64)> {
-    let pages: u64 = std::fs::read_to_string("/proc/self/statm").ok()?.split_whitespace().nth(1)?.parse().ok()?;
-    let total = std::fs::read_to_string("/proc/meminfo")
-        .ok()?
-        .lines()
-        .find_map(|l| l.strip_prefix("MemTotal:")?.trim().strip_suffix("kB")?.trim().parse().ok())?;
-    Some((pages * 4, total))
 }
 
 /// One at a time per library: a second caller for the same library waits
@@ -81,6 +45,11 @@ impl OneAtATime {
         busy.insert(key.to_string());
         HELD.with(|h| h.borrow_mut().insert((self.name, key.to_string())));
         Turn { owner: self, key: Some(key.to_string()) }
+    }
+
+    /// Whether `key`'s turn is taken now.
+    pub fn busy(&self, key: &str) -> bool {
+        self.busy.lock().unwrap().contains(key)
     }
 }
 
@@ -132,31 +101,58 @@ mod tests {
         most.load(Ordering::SeqCst)
     }
 
+    /// ADR-0042 §14: a library's merge is a run of bounded batches, each
+    /// one write transaction, so a write that comes while a large batch is
+    /// applied (the user's own, during a sync) waits for that batch only.
     #[test]
-    fn the_phone_at_3_6_gb_is_short_of_memory() {
-        assert!(memory_short(3_700_000, 5_633_304));
-    }
+    fn own_write_waits_one_batch() {
+        use std::time::Instant;
+        use vork_core::{
+            merge::Control,
+            ops::{Op, WriterCommit, WriterKey},
+            record::Value,
+            Cid,
+        };
+        use vork_store::{BatchOutcome, SlabStore, BATCH_COMMITS, BATCH_OPS, BATCH_TIME};
 
-    #[test]
-    fn a_quarter_of_the_device_is_not_short() {
-        assert!(!memory_short(1_000_000, 5_633_304));
-        assert!(!memory_short(4_000_000, 30_732_040));
-    }
+        const CREATOR: WriterKey = [7; 32];
+        const T0: u64 = 1_700_000_000_000;
+        let commit = |seq: u64, ops: Vec<Op>| (CREATOR, Arc::new(WriterCommit { seq, time_ms: T0 + seq, ops }), Cid::of(&seq.to_be_bytes()));
+        let id = |n: u64| -> [u8; 16] { [&n.to_be_bytes()[..], &[0xa5; 8]].concat().try_into().unwrap() };
+        // A sync's batch: as many commits and operations as a batch takes,
+        // each a record of its own with a large value.
+        let per = (BATCH_OPS / BATCH_COMMITS) as u64;
+        let big: Vec<_> = (1..=BATCH_COMMITS as u64)
+            .map(|seq| commit(seq, (0..per).map(|i| Op::Set(id(seq * per + i), "v".into(), Value::Str("x".repeat(2_000)))).collect()))
+            .collect();
+        let own = vec![commit(BATCH_COMMITS as u64 + 1, vec![Op::Set([0xee; 16], "title".into(), Value::Str("mine".into()))])];
 
-    #[test]
-    fn unknown_sizes_are_never_short() {
-        assert!(!memory_short(3_700_000, 0));
-        assert!(!memory_short(0, 0));
-    }
-
-    #[test]
-    fn memory_is_read_where_the_system_tells_it() {
-        if cfg!(target_os = "linux") || cfg!(target_os = "android") {
-            let (used, total) = memory_now().expect("read from /proc");
-            assert!(used > 0 && total > used);
-        } else {
-            assert!(memory_now().is_none());
-        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(SlabStore::open(dir.path()).unwrap());
+        let began = Instant::now();
+        let sync = {
+            let store = store.clone();
+            std::thread::spawn(move || {
+                let mut control = Control::new(&CREATOR, Vec::new(), None);
+                store.apply_batch("lib", &CREATOR, &mut control, &big).unwrap()
+            })
+        };
+        std::thread::sleep(Duration::from_millis(20)); // the batch has the store now
+        let write = {
+            let store = store.clone();
+            std::thread::spawn(move || {
+                let mut control = Control::new(&CREATOR, Vec::new(), None);
+                let out = store.apply_batch("lib", &CREATOR, &mut control, &own).unwrap();
+                (out, began.elapsed())
+            })
+        };
+        let synced = sync.join().unwrap();
+        let (written, waited) = write.join().unwrap();
+        assert!(matches!(synced, BatchOutcome::Applied { applied, .. } if applied >= 1), "{synced:?}");
+        assert!(matches!(written, BatchOutcome::Applied { applied: 1, .. }), "{written:?}");
+        assert!(waited <= BATCH_TIME + Duration::from_secs(1), "the own write waited {waited:?}");
+        assert!(store.get_record("lib", &[0xee; 16]).unwrap().is_some(), "the own write is in the view");
+        assert!(store.get_record("lib", &id(per)).unwrap().is_some(), "the batch's first commit is in the view");
     }
 
     #[test]
@@ -177,46 +173,21 @@ mod tests {
     }
 
     #[test]
+    fn a_taken_turn_is_busy() {
+        let locks = OneAtATime::new("test");
+        assert!(!locks.busy("photos"));
+        let turn = locks.enter("photos");
+        assert!(locks.busy("photos") && !locks.busy("music"));
+        drop(turn);
+        assert!(!locks.busy("photos"));
+    }
+
+    #[test]
     fn a_turn_ends_when_dropped() {
         let locks = Arc::new(OneAtATime::new("test"));
         drop(locks.enter("photos"));
         let other = locks.clone();
         std::thread::spawn(move || drop(other.enter("photos"))).join().unwrap();
-    }
-
-    #[test]
-    fn a_lazy_librarys_view_stays_though_its_state_is_partial() {
-        // The phone's eesti-aadressid: 22,518 records in the view, none of
-        // the state's leaves held here.
-        assert!(view_stays(true, false, 22_518, 0));
-    }
-
-    #[test]
-    fn a_whole_librarys_view_stays_and_is_checked_after_catching_up() {
-        assert!(view_stays(false, false, 23_150, 23_148));
-        assert!(check_after_catching_up(false, false, 23_150, 23_148));
-    }
-
-    #[test]
-    fn matching_counts_need_no_check() {
-        assert!(view_stays(false, false, 23_148, 23_148));
-        assert!(!check_after_catching_up(false, false, 23_148, 23_148));
-    }
-
-    #[test]
-    fn a_lazy_library_is_not_checked() {
-        assert!(!check_after_catching_up(true, false, 22_518, 0));
-    }
-
-    #[test]
-    fn an_empty_view_is_always_written() {
-        assert!(!view_stays(true, false, 0, 0));
-        assert!(!view_stays(false, false, 0, 0));
-    }
-
-    #[test]
-    fn back_from_parking_the_view_stays() {
-        assert!(view_stays(false, true, 10, 9));
     }
 
     #[test]

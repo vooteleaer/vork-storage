@@ -402,6 +402,29 @@ fn prune_drops_tombstones_no_writer_can_reach() {
     assert_eq!(st.records("lib").unwrap().len(), 1);
 }
 
+/// A lazily held library's view keeps records whose state isn't held here;
+/// a swap for it leaves them, and only drops the old generation.
+#[test]
+fn a_lazy_swap_keeps_the_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = store(dir.path());
+    let c = WriterCommit { seq: 1, time_ms: T0, ops: vec![Op::Set(id(1), "a".into(), Value::Int(1)), Op::Set(id(2), "a".into(), Value::Int(2))] };
+    let mut control = new_control();
+    apply_all(&st, "lib", &mut control, &[(CREATOR, Arc::new(c), Cid::of(b"1"))]);
+    let held = st.state_record("lib", &id(1)).unwrap().expect("an entry");
+    assert_eq!(held.visible(id(1)).unwrap().attrs["a"], Value::Int(1));
+    assert_eq!(st.state_record("lib", &id(9)).unwrap(), None);
+
+    // The new generation holds record 1 only (its leaf alone is here).
+    let generation = st.begin_shadow("lib").unwrap();
+    st.join_into_shadow("lib", generation, [(id(1), held)].into_iter()).unwrap();
+    st.swap_in_keeping_view("lib", generation, &control, BTreeMap::new()).unwrap();
+    while st.reconcile_view("lib", 1).unwrap() > 0 {}
+    assert_eq!(st.records("lib").unwrap().len(), 2, "the view keeps record 2");
+    assert_eq!(state_ids(&st, "lib"), BTreeSet::from([id(1)]), "the old generation is gone");
+    assert_eq!(st.state_record("lib", &id(2)).unwrap(), None);
+}
+
 #[test]
 fn needs_history_is_kept() {
     let dir = tempfile::tempdir().unwrap();

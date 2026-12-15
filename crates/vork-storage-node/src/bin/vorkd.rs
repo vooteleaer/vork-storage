@@ -53,6 +53,7 @@ use vork_core::{
     manifest::{self, decode_node, decode_root, NodeEntry},
     keywrap,
     checkpoint::{state_secret, Checkpoint, Frontier},
+    merge::Control,
     ops::{self, Op, OpsFile, Right, State, WriterCommit, MAX_CLOCK_AHEAD_MS},
     prolly,
     invite::{self, Invitation},
@@ -80,7 +81,7 @@ use vork_storage_net::{
 };
 use vork_store::{tier, Accept, MadeInvite, OwnLease, PeerId, ProofState, Want};
 use tokio::sync::{mpsc, Notify};
-use vork_store::{CacheTier, SlabStore};
+use vork_store::{CacheTier, SlabStore, BATCH_COMMITS, BATCH_OPS};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 /// What the request endpoints share (the Prns node's app state).
@@ -4520,7 +4521,7 @@ fn parse_writer(s: &str) -> Result<[u8; 32], String> {
 fn ns_view_now(d: &Daemon, ns: &str) -> Result<NsView, String> {
     let last = d.ns_views.lock().unwrap().get(ns).cloned();
     if let Some((mut view, made)) = last {
-        let busy = ns_entry_get(d, ns).is_some_and(|e| e.try_lock().is_err());
+        let busy = d.merging.busy(ns);
         if busy || made.elapsed() < NS_VIEW_FRESH {
             // The progress as it is now, not as it was when the view was made.
             view.index = d.ns_progress.lock().unwrap().get(ns).cloned();
@@ -4638,8 +4639,6 @@ async fn ns_sync(d: Arc<Daemon>) {
             _ = tick.tick() => {}
         }
         if trimmed.elapsed() > Duration::from_secs(300) {
-            let busy: std::collections::HashSet<String> = running.lock().unwrap().keys().cloned().collect();
-            park_idle(&d, &busy);
             trim_memory();
             trimmed = Instant::now();
         }
@@ -4896,10 +4895,9 @@ async fn sync_ns(d: &Daemon, ns: &str) -> Result<(), String> {
     // a rebuild (or verification) needs it.
     let mut seeking = d.ns_seeking.lock().unwrap().contains(ns) && d.store.ns_checkpoint(ns).map_err(|e| e.to_string())?.is_none();
     let mut searched: std::collections::BTreeSet<[u8; 32]> = std::collections::BTreeSet::new();
-    let (whole, verify) = ns_entry_get(d, ns).map_or((false, false), |e| {
-        let e = e.lock().unwrap();
-        (e.needs_history || e.fetch_whole, e.needs_history && !e.fetch_whole)
-    });
+    let needs_history = d.store.merge_meta(ns).map_err(|e| e.to_string())?.is_some_and(|m| m.needs_history);
+    let fetch_whole = ns_entry_get(d, ns).is_some_and(|e| e.lock().unwrap().fetch_whole);
+    let (whole, verify) = (needs_history || fetch_whole, needs_history && !fetch_whole);
     let mut floors = if whole { HashMap::new() } else { checkpoint_floors(d, ns) };
     let lazy = d.store.ns_lazy(ns).map_err(|e| e.to_string())?;
     let mut advanced = false;
@@ -5068,18 +5066,25 @@ async fn sync_ns(d: &Daemon, ns: &str) -> Result<(), String> {
         // The history is here now (as far as peers had it): check the
         // checkpoint against it, then rebuild from it.
         // (`ns verify` checks on its own and reports the result.)
+        let mut rebuilt = false;
         if verify && d.store.ns_checkpoint(ns).map_err(|e| e.to_string())?.is_some() {
             match verify_checkpoint(d, ns) {
-                Ok((_, detail)) => println!("library {ns}: {detail}"),
+                Ok((ok, detail)) => {
+                    rebuilt = !ok;
+                    println!("library {ns}: {detail}");
+                }
                 Err(e) => println!("library {ns}: checkpoint not verified: {e}"),
             }
         }
         if let Some(e) = ns_entry_get(d, ns) {
-            let mut e = e.lock().unwrap();
-            e.needs_history = false;
-            e.fetch_whole = false;
-            e.state = None;
-            e.parked = None;
+            e.lock().unwrap().fetch_whole = false;
+        }
+        if needs_history {
+            // ADR-0042 Task 5: by the rebuild bridge (chains in memory).
+            d.store.set_needs_history(ns, false).map_err(|e| e.to_string())?;
+            if !rebuilt {
+                rebuild_now(d, ns)?;
+            }
         }
         changed = true;
     }
@@ -5136,8 +5141,7 @@ fn verify_checkpoint(d: &Daemon, ns: &str) -> Result<(bool, String), String> {
     let cp = manifest::read_all(&*d.store, &file)
         .map_err(|e| e.to_string())
         .and_then(|b| Checkpoint::decode(&b).map_err(|e| e.to_string()))?;
-    chains(d, ns, true)?;
-    let walked = ns_entry_get(d, ns).map(|e| e.lock().unwrap().chains.clone()).unwrap_or_default();
+    let (_, _, walked) = chains(d, ns, true)?;
     let mut upto: std::collections::BTreeMap<[u8; 32], Vec<WriterCommit>> = std::collections::BTreeMap::new();
     let mut problem = None;
     for f in &cp.frontier {
@@ -5163,11 +5167,8 @@ fn verify_checkpoint(d: &Daemon, ns: &str) -> Result<(bool, String), String> {
         Some(p) => {
             // Don't use it: rebuild from the history, and make a checkpoint of our own.
             d.store.remove_ns_checkpoint(ns).map_err(|e| e.to_string())?;
-            let entry = ns_entry(d, ns);
-            let mut e = entry.lock().unwrap();
-            e.state = None;
-            e.parked = None;
-            e.floors.clear();
+            // ADR-0042 Task 5: by the rebuild bridge (chains in memory).
+            rebuild_now(d, ns)?;
             Ok((false, format!("checkpoint {file} does NOT match the history ({p}); dropped, rebuilding from the history")))
         }
     }
@@ -5324,7 +5325,9 @@ fn local_ops(d: &Daemon, root: &FileRef) -> Option<OpsFile> {
 async fn install_checkpoint(d: &Daemon, ns: &str, link: LinkId, file: &FileRef) -> Result<(), String> {
     // Called outside a sync too: its progress goes with it.
     let _progress = ProgressDone(d, ns);
-    let (creator, _) = d.store.ns_info(ns).map_err(|e| e.to_string())?.ok_or_else(|| format!("no library {ns}"))?;
+    if d.store.ns_info(ns).map_err(|e| e.to_string())?.is_none() {
+        return Err(format!("no library {ns}"));
+    }
     let cp = manifest::read_all(&*d.store, file)
         .map_err(|e| e.to_string())
         .and_then(|b| Checkpoint::decode(&b).map_err(|e| e.to_string()))?;
@@ -5350,8 +5353,13 @@ async fn install_checkpoint(d: &Daemon, ns: &str, link: LinkId, file: &FileRef) 
         }
     }
     progress(d, ns, "Reading its records", 0, None);
-    if !lazy {
-        cp.load(&*d.store, &creator).map_err(|e| format!("checkpoint doesn't load: {e}"))?;
+    {
+        // Its state becomes the library's (it's checked to load on the way).
+        let _turn = d.merging.enter(ns);
+        let arc = ns_entry(d, ns);
+        if !reset_from_checkpoint(d, ns, &arc, &cp)? {
+            return Err("checkpoint doesn't load".into());
+        }
     }
     let chunks = if lazy { manifest_chunks(&d.store, file)? } else { file_chunks(&d.store, file)? };
     for (c, _) in &chunks {
@@ -5361,8 +5369,26 @@ async fn install_checkpoint(d: &Daemon, ns: &str, link: LinkId, file: &FileRef) 
     }
     d.store.register_serving(&chunks).map_err(|e| e.to_string())?;
     d.store.set_ns_checkpoint(ns, file).map_err(|e| e.to_string())?;
-    d.ns_cache.lock().unwrap().remove(ns);
     Ok(())
+}
+
+/// The checkpoints writers named in their commits after the local
+/// checkpoint (writer, sequence number, file): looked for once, then kept
+/// up to date as commits apply.
+fn named_checkpoints(d: &Daemon, ns: &str) -> Result<Vec<([u8; 32], u64, FileRef)>, String> {
+    if let Some(n) = ns_entry(d, ns).lock().unwrap().named.clone() {
+        return Ok(n);
+    }
+    let floors = checkpoint_floors(d, ns);
+    let (addr, _, heads) = chain_heads(d, ns)?;
+    let mut out = Vec::new();
+    for (w, last) in heads {
+        walk_back(d, &addr, last, floors.get(&w).copied(), |c, _, file| {
+            out.extend(file.ops.iter().filter_map(|op| if let Op::Checkpoint(f) = op { Some((w, c.seq, *f)) } else { None }));
+        });
+    }
+    ns_entry(d, ns).lock().unwrap().named = Some(out.clone());
+    Ok(out)
 }
 
 /// Moves a lazily held library to a newer checkpoint that a grant holder
@@ -5376,37 +5402,31 @@ async fn advance_lazy(d: &Daemon, ns: &str, link: LinkId) -> Result<Option<FileR
     // None: joined before any was named, the state built from every commit,
     // so whole: `materialize` makes this node's own first one instead.
     let Some(current) = d.store.ns_checkpoint(ns).map_err(|e| e.to_string())? else { return Ok(None) };
-    let chains = ns_entry_get(d, ns).map(|e| e.lock().unwrap().chains.clone()).unwrap_or_default();
-    if chains.values().map(Vec::len).sum::<usize>() < CHECKPOINT_EVERY {
-        return Ok(None);
-    }
+    let decode = |f: &FileRef| manifest::read_all(&*d.store, f).map_err(|e| e.to_string()).and_then(|b| Checkpoint::decode(&b).map_err(|e| format!("bad checkpoint: {e}")));
+    let old_frontier = decode(&current)?.frontier;
     let addr = current_addr(d, ns)?;
     let merged = materialize(d, ns)?;
+    // The commits applied since the checkpoint.
+    let applied = ns_entry(d, ns).lock().unwrap().applied.clone();
+    let at = |frontier: &[Frontier], w: &[u8; 32]| frontier.iter().find(|f| f.writer == *w).map_or(0, |f| f.seq);
+    if applied.iter().map(|(w, (seq, _, _))| seq.saturating_sub(at(&old_frontier, w))).sum::<u64>() < CHECKPOINT_EVERY as u64 {
+        return Ok(None);
+    }
     let holds_grant = |w: &[u8; 32]| *w == addr.writer || merged.writers.get(w).is_some_and(|r| r.contains(&Right::Grant));
     let mut named: Option<(bool, u64, FileRef)> = None;
-    for (w, chain) in &chains {
-        if !holds_grant(w) {
-            continue;
-        }
-        for (seq, _, c) in chain {
-            for op in &c.ops {
-                if let Op::Checkpoint(f) = op
-                    && f.root != current.root
-                    && named.as_ref().is_none_or(|(by_creator, at, _)| (*w == addr.writer, *seq) > (*by_creator, *at))
-                {
-                    named = Some((*w == addr.writer, *seq, *f));
-                }
-            }
+    for (w, seq, f) in named_checkpoints(d, ns)? {
+        if holds_grant(&w)
+            && f.root != current.root
+            && named.as_ref().is_none_or(|(by_creator, at, _)| (w == addr.writer, seq) > (*by_creator, *at))
+        {
+            named = Some((w == addr.writer, seq, f));
         }
     }
     let Some((_, _, file)) = named else { return Ok(None) };
-    let decode = |f: &FileRef| manifest::read_all(&*d.store, f).map_err(|e| e.to_string()).and_then(|b| Checkpoint::decode(&b).map_err(|e| format!("bad checkpoint: {e}")));
-    let old_frontier = decode(&current)?.frontier;
     if manifest::read_all(&*d.store, &file).is_err() {
         fetch_file(&d.transport, &[link], &file, FetchOpts::default(), &mut CacheTier(&d.store)).await.map_err(|e| e.to_string())?;
     }
     let new = decode(&file)?;
-    let at = |frontier: &[Frontier], w: &[u8; 32]| frontier.iter().find(|f| f.writer == *w).map_or(0, |f| f.seq);
     let ahead = new.frontier.iter().any(|f| f.seq > at(&old_frontier, &f.writer));
     let behind = old_frontier.iter().any(|f| at(&new.frontier, &f.writer) < f.seq);
     if !ahead || behind {
@@ -5755,13 +5775,24 @@ async fn fetch_paths(d: &Daemon, ns: &str, ids: &[RecordId], extra: &[PeerId], p
         d.store.register_serving(&upgraded).map_err(|e| e.to_string())?;
     }
     if fetched > 0 {
-        // Reload: the records of the new leaves come from the checkpoint,
-        // then every commit since applies on top.
-        if let Some(e) = ns_entry_get(d, ns) {
-            let mut e = e.lock().unwrap();
-            e.state = None;
-            e.parked = None;
-        }
+        // The records of the new leaves join the state, field by field by
+        // stamp, with what commits since set (ADR-0042 §13).
+        // ADR-0042 Task 6: every leaf held is joined again (a no-op for the
+        // ones joined before); Task 6 joins only the new ones.
+        materialize(d, ns)?; // (the library has its merge state first)
+        let _turn = d.merging.enter(ns);
+        let mut buf: Vec<(RecordId, vork_core::ops::StampedRecord)> = Vec::new();
+        let mut joined: Result<(), String> = Ok(());
+        let mut each = |id, r| {
+            buf.push((id, r));
+            if buf.len() >= JOIN_BATCH && joined.is_ok() {
+                joined = d.store.join_state(ns, buf.drain(..)).map(|_| ()).map_err(|e| e.to_string());
+            }
+        };
+        cp.for_each_present(&*d.store, &mut each).map_err(|e| e.to_string())?;
+        joined?;
+        let count = d.store.join_state(ns, buf.into_iter()).map_err(|e| e.to_string())?;
+        ns_changed_records(d, ns, count);
     }
     Ok(fetched)
 }
@@ -5773,13 +5804,17 @@ async fn fill_lazy(d: &Daemon, ns: &str) -> Result<usize, String> {
     let Ok(cp) = manifest::read_all(&*d.store, &file).map_err(|e| e.to_string()).and_then(|b| Checkpoint::decode(&b).map_err(|e| e.to_string())) else {
         return Ok(0);
     };
-    let frontier: HashMap<[u8; 32], u64> = cp.frontier.iter().map(|f| (f.writer, f.seq)).collect();
-    let (_, _, chains) = chains(d, ns, false)?;
+    let frontier: HashMap<[u8; 32], (u64, Cid)> = cp.frontier.iter().map(|f| (f.writer, (f.seq, f.commit))).collect();
+    // Read a commit at a time: only the records' IDs are kept.
+    let (addr, _, heads) = chain_heads(d, ns)?;
     let mut ids: std::collections::BTreeSet<RecordId> = std::collections::BTreeSet::new();
-    for (w, chain) in &chains {
-        let after = frontier.get(w).copied().unwrap_or(0);
-        for (_, c) in chain.iter().filter(|(seq, _)| *seq > after) {
-            for op in &c.ops {
+    for (w, last) in heads {
+        let (after, floor) = frontier.get(&w).map_or((0, None), |(seq, c)| (*seq, Some(*c)));
+        walk_back(d, &addr, last, floor, |c, _, file| {
+            if c.seq <= after {
+                return;
+            }
+            for op in &file.ops {
                 match op {
                     Op::Set(id, ..) | Op::Unset(id, _) | Op::Blocks(id, _) | Op::Delete(id) => {
                         ids.insert(*id);
@@ -5787,7 +5822,7 @@ async fn fill_lazy(d: &Daemon, ns: &str) -> Result<usize, String> {
                     _ => {}
                 }
             }
-        }
+        });
     }
     fetch_paths(d, ns, &ids.into_iter().collect::<Vec<_>>(), &[], true).await
 }
@@ -5840,7 +5875,8 @@ fn own_chain_missing(d: &Daemon, ns: &str) -> bool {
         return true;
     }
     let own = channel_key(d, &c).writer();
-    chains(d, ns, false).is_ok() && ns_entry_get(d, ns).is_some_and(|e| e.lock().unwrap().gaps.contains(&own))
+    let Ok(addr) = current_addr(d, ns) else { return false };
+    !walk_back(d, &addr, c.last, checkpoint_floors(d, ns).get(&own).copied(), |_, _, _| {})
 }
 
 /// Fetches a storage-less node's own chain in `ns` back from the nodes
@@ -5889,10 +5925,7 @@ async fn restore_own(d: &Daemon, ns: &str) -> Result<(), String> {
         }
         d.ns_seeking.lock().unwrap().remove(ns);
         if let Some(e) = ns_entry_get(d, ns) {
-            let mut e = e.lock().unwrap();
-            e.state = None;
-            e.parked = None;
-            e.gaps.remove(&own);
+            e.lock().unwrap().gaps.remove(&own);
         }
         let merged = materialize(d, ns)?;
         println!("library {ns}: merged, {} record(s), {} writer(s)", d.store.records(ns).map_err(|e| e.to_string())?.len(), merged.writers.len());
@@ -6156,7 +6189,7 @@ async fn commit_as(d: &Daemon, ns: &str, seed: [u8; 32], ops: Vec<Op>) -> Result
         c.head = h.head.clone();
         d.store.update_own_channel(&c).map_err(|e| e.to_string())?;
     }
-    let not_before = ns_entry_get(d, ns).and_then(|e| e.lock().unwrap().applied.values().map(|(_, t, _)| t + 1).max()).unwrap_or(0);
+    let not_before = applied_after(d, ns);
     let published = publish_channel(d, &name, OpsFile { ops }.encode(), false, not_before).await;
     if published.is_ok()
         && let Ok(Some(c)) = d.store.own_channel(&name)
@@ -6917,7 +6950,7 @@ async fn write_ops(d: &Daemon, ns: &str, mut ops: Vec<Op>) -> Result<u64, String
                 &hex(&own)[..12]
             ));
         }
-        ns_entry_get(d, ns).and_then(|e| e.lock().unwrap().applied.values().map(|(_, t, _)| t + 1).max()).unwrap_or(0)
+        applied_after(d, ns)
     };
     // Only a change to keep tags or rules, or a deletion, can change what's
     // kept: own new content is kept anyway (deciding it read every record on
@@ -7092,20 +7125,20 @@ async fn write_back(
     if members.is_empty() {
         return Ok((0, left));
     }
+    // What members wrote since the checkpoint, read a commit at a time.
     let added: std::collections::HashSet<RecordId> = {
-        let entry = ns_entry(d, target);
-        let cache = entry.lock().unwrap();
-        cache
-            .chains
-            .iter()
-            .filter(|(w, _)| members.contains(*w))
-            .flat_map(|(_, walked)| walked.iter().flat_map(|(_, _, c)| c.ops.iter()))
-            .filter_map(|op| match op {
-                Op::Set(id, _, _) | Op::Blocks(id, _) => Some(*id),
-                _ => None,
-            })
-            .filter(|id| have.contains_key(id) && !want.contains_key(id))
-            .collect()
+        let Ok((addr, _, heads)) = chain_heads(d, target) else { return Ok((0, left)) };
+        let floors = checkpoint_floors(d, target);
+        let mut ids = std::collections::HashSet::new();
+        for (w, last) in heads.into_iter().filter(|(w, _)| members.contains(w)) {
+            walk_back(d, &addr, last, floors.get(&w).copied(), |_, _, file| {
+                ids.extend(file.ops.iter().filter_map(|op| match op {
+                    Op::Set(id, _, _) | Op::Blocks(id, _) => Some(*id),
+                    _ => None,
+                }));
+            });
+        }
+        ids.into_iter().filter(|id| have.contains_key(id) && !want.contains_key(id)).collect()
     };
     let share_ns = sd.addr.ns_id();
     let mut new_ids = Vec::new();
@@ -7287,128 +7320,37 @@ type Walked = (u64, Cid, Arc<WriterCommit>);
 /// A commit chunk by CID and seed.
 type CommitRef = (Cid, vork_core::Seed);
 
-/// What's been walked and merged per library, so a write only reads the
-/// new commits and writes the records that changed (chains are append-only).
+/// What's known per library between merges (ADR-0042). Its merge state is in
+/// the store (`STATE` and its merge meta), not here: this holds only the
+/// small part loaded from the meta, and bookkeeping for checkpoints and sync.
 #[derive(Default)]
 struct NsCache {
-    chains: HashMap<[u8; 32], Vec<Walked>>,
-    /// The store's record view matches the state (else it's rewritten whole).
-    view_built: bool,
-    /// The merged state as a CRDT, and how far each writer's chain is applied
-    /// (sequence number, commit time, commit): new commits apply one by one.
-    state: Option<State>,
+    /// The control part (rights, identities, nodes, rekeys), loaded from the
+    /// store's merge meta on first use in this process.
+    control: Option<Control>,
+    /// How far each writer's chain is applied (sequence number, commit time,
+    /// commit), as in the merge meta.
     applied: HashMap<[u8; 32], (u64, u64, Cid)>,
-    /// Resumed from a checkpoint: chains are walked back only to these
-    /// commits (the history before them is read only when a rebuild needs it).
-    floors: HashMap<[u8; 32], Cid>,
     /// Commits applied since the last checkpoint.
     since_checkpoint: usize,
     /// Their operations: an import is a few commits of many.
     ops_since_checkpoint: usize,
-    /// A rebuild needs history a checkpoint let this node skip: the state
-    /// stays as it was until sync has fetched it.
-    needs_history: bool,
     /// Fetch every chain whole on the next sync (to verify the checkpoint).
     fetch_whole: bool,
     /// Writers whose chain here has a missing commit below its head.
     gaps: std::collections::HashSet<[u8; 32]>,
-    /// Parked: the state was let go to free memory (a large library takes
-    /// hundreds of MB), with the heads it was at and its metadata.
-    /// `materialize` answers from these while the heads stay; a new commit
-    /// brings the state back from the checkpoint. Reading never needed the
-    /// state: it reads the store's record view.
-    parked: Option<(Heads, vork_core::ops::Merged)>,
-    /// Brought back from parking: the view still matches (see `resume`).
-    unparked: bool,
-    /// When the state last changed: one idle for `PARK_AFTER` is parked.
-    changed_at: Option<Instant>,
     /// The checkpoint here didn't load (its chunks are gone): a lazily held
     /// library makes a new one once it has replayed every chain.
     checkpoint_unusable: bool,
-    /// Resumed with a view whose count differed from the checkpoint's: the
-    /// counts are compared again once the commits since have applied.
-    check_view: bool,
-}
-
-/// Every writer's head here, own chain included: what a parked state is
-/// compared by.
-type Heads = Vec<([u8; 32], Cid)>;
-
-/// A library whose state hasn't changed for this long is parked.
-const PARK_AFTER: Duration = Duration::from_secs(600);
-
-fn heads_now(d: &Daemon, ns: &str) -> Result<Heads, String> {
-    let addr = current_addr(d, ns)?;
-    let mut heads: Heads = d.store.writer_heads(&addr.ns_id()).map_err(|e| e.to_string())?.iter().map(|h| (h.writer, h.commit.0)).collect();
-    if let Some((cid, _)) = d.store.own_channel(&ns_channel(ns)).map_err(|e| e.to_string())?.and_then(|c| c.last) {
-        heads.push(([0; 32], cid)); // this node's own chain
-    }
-    heads.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.as_bytes().cmp(b.1.as_bytes())));
-    Ok(heads)
-}
-
-/// Parks the libraries whose state has been idle for `PARK_AFTER`, when it
-/// can come back as it was: the view built from it, nothing held back.
-fn park_idle(d: &Daemon, busy: &std::collections::HashSet<String>) {
-    let entries: Vec<(String, Arc<Mutex<NsCache>>)> = d.ns_cache.lock().unwrap().iter().map(|(n, e)| (n.clone(), e.clone())).collect();
-    let mut parked = Vec::new();
-    for (ns, arc) in entries {
-        if busy.contains(&ns) {
-            continue; // its sync round is using it
-        }
-        let Ok(heads) = heads_now(d, &ns) else { continue };
-        let mut e = arc.lock().unwrap();
-        let idle = e.changed_at.is_none_or(|t| t.elapsed() > PARK_AFTER);
-        if idle && park(&mut e, heads) {
-            parked.push(ns);
-        }
-    }
-    if !parked.is_empty() {
-        println!("parked {} idle librar{} ({}): memory freed, brought back on a change", parked.len(), if parked.len() == 1 { "y" } else { "ies" }, parked.join(", "));
-        trim_memory();
-    }
-}
-
-/// Lets a library's state go, keeping its heads and metadata, when nothing
-/// still needs it. Says whether it did.
-fn park(e: &mut NsCache, heads: Heads) -> bool {
-    if !e.view_built || e.needs_history || e.fetch_whole || !e.gaps.is_empty() || e.check_view {
-        return false;
-    }
-    let Some(meta) = e.state.as_ref().map(|s| s.merged_meta()) else { return false };
-    e.parked = Some((heads, meta));
-    e.state = None;
-    e.chains.clear();
-    e.applied.clear();
-    e.floors.clear();
-    true
-}
-
-/// When this process holds more than its share of the device's memory,
-/// parks every library but `keep` that isn't in use right now (a phone held
-/// every library's state at once after starting, and was killed at 3.5 GB).
-fn park_for_room(d: &Daemon, keep: &str) {
-    let Some((used, total)) = startup::memory_now() else { return };
-    if !startup::memory_short(used, total) {
-        return;
-    }
-    let entries: Vec<(String, Arc<Mutex<NsCache>>)> = d.ns_cache.lock().unwrap().iter().map(|(n, e)| (n.clone(), e.clone())).collect();
-    let mut parked = Vec::new();
-    for (ns, arc) in entries {
-        // Never waits for a lock: one in use (being merged) is left alone.
-        if ns == keep || arc.try_lock().map(|e| e.state.is_none()).unwrap_or(true) {
-            continue;
-        }
-        let Ok(heads) = heads_now(d, &ns) else { continue };
-        let Ok(mut e) = arc.try_lock() else { continue };
-        if park(&mut e, heads) {
-            parked.push(ns);
-        }
-    }
-    if !parked.is_empty() {
-        println!("memory short ({} of {} MB): parked {}", used / 1024, total / 1024, parked.join(", "));
-        trim_memory();
-    }
+    /// The state was built from every chain's start, not from a checkpoint:
+    /// a lazily held library may then checkpoint it.
+    from_start: bool,
+    /// A new state was swapped in: the view is brought in line with it, and
+    /// every record is checked for the library's deletion.
+    reconcile: bool,
+    /// Checkpoints grant holders named in commits after the local
+    /// checkpoint (writer, sequence number, file); None until looked for.
+    named: Option<Vec<([u8; 32], u64, FileRef)>>,
 }
 
 /// A checkpoint is written after this many new commits (ADR-0018), or
@@ -7418,65 +7360,46 @@ fn park_for_room(d: &Daemon, keep: &str) {
 const CHECKPOINT_EVERY: usize = 64;
 const CHECKPOINT_OPS: usize = 10_000;
 
-/// A writer's chain, oldest first, as far back as its commits and operations
-/// files are local. Only commits newer than `cached` are read from the store.
-/// The second value says whether the walk is complete (reached the chain's
-/// start, the checkpoint or the cached part). An incomplete one is only what's
-/// contiguous to the head: a commit below it is missing here.
-fn walk_ops_chain(
-    d: &Daemon,
-    addr: &ChannelAddr,
-    last: Option<(Cid, vork_core::Seed)>,
-    cached: &[Walked],
-    floor: Option<Cid>,
-) -> (Vec<Walked>, bool) {
-    let stop = cached.last().map(|(_, cid, _)| *cid).or(floor);
-    let mut newer = Vec::new();
+/// Walks a writer's chain back from `last`, newest first, until `stop`
+/// (not visited), its start, or a commit or operations file missing here.
+/// `visit` sees each commit with its operations (none for a commit the
+/// writer declared lost in a newer one). Says whether the walk is complete:
+/// it reached `stop` or the chain's start. An incomplete one visited only
+/// what's contiguous to the head: a commit below it is missing here.
+fn walk_back(d: &Daemon, addr: &ChannelAddr, last: Option<CommitRef>, stop: Option<Cid>, mut visit: impl FnMut(&Commit, Cid, OpsFile)) -> bool {
     let mut next = last;
-    let mut reached_cache = false;
     // Commits the writer declared lost in the newer ones walked so far.
     let mut lost = std::collections::HashSet::new();
     while let Some((cid, seed)) = next {
         if Some(cid) == stop {
-            reached_cache = true;
-            break;
+            return true;
         }
-        let Some(commit) = d
-            .store
-            .fetch(&cid)
-            .ok()
-            .flatten()
-            .and_then(|ct| open(&cid, &seed, &ct).ok())
-            .and_then(|pt| Commit::decode(&pt, addr).ok())
-        else {
-            break;
-        };
-        let ops = match manifest::read_all(&*d.store, &commit.root)
-            .ok()
-            .filter(|b| OpsFile::is_ops(b))
-            .and_then(|b| OpsFile::decode(&b).ok())
-        {
+        let Some(commit) = local_commit(d, addr, &cid, &seed) else { return false };
+        let ops = match local_ops(d, &commit.root) {
             Some(ops) => ops,
             None if lost.contains(&cid) => OpsFile::default(),
-            None => break,
+            None => return false,
         };
         lost.extend(ops.ops.iter().filter_map(|op| if let Op::Lost(c) = op { Some(*c) } else { None }));
-        newer.push((commit.seq, cid, Arc::new(WriterCommit { seq: commit.seq, time_ms: commit.time_ms, ops: ops.ops })));
         next = commit.prev;
+        visit(&commit, cid, ops);
     }
-    newer.reverse();
-    if reached_cache || next.is_none() {
-        let mut out = if reached_cache { cached.to_vec() } else { Vec::new() };
-        out.extend(newer);
-        (out, true)
-    } else {
-        (newer, false) // the walk stopped early (missing history): only what's contiguous to the head
-    }
+    true
 }
 
-/// (Commits shared with the cache: a large library's chain is many MB, and
-/// each merge copied it twice.)
-type Chains = std::collections::BTreeMap<[u8; 32], Vec<(u64, Arc<WriterCommit>)>>;
+/// A writer's chain, oldest first, back to `stop` (exclusive) or its start,
+/// held in memory, and whether the walk is complete (see [`walk_back`]).
+fn walk_ops_chain(d: &Daemon, addr: &ChannelAddr, last: Option<CommitRef>, stop: Option<Cid>) -> (Vec<Walked>, bool) {
+    let mut out = Vec::new();
+    let complete = walk_back(d, addr, last, stop, |c, cid, ops| {
+        out.push((c.seq, cid, Arc::new(WriterCommit { seq: c.seq, time_ms: c.time_ms, ops: ops.ops })));
+    });
+    out.reverse();
+    (out, complete)
+}
+
+/// Every writer chain of a library held in memory, oldest first.
+type Chains = std::collections::BTreeMap<[u8; 32], Vec<Walked>>;
 
 /// The writer this node writes `ns` as (its own chain's), without walking any chain.
 fn own_writer(d: &Daemon, ns: &str) -> Result<[u8; 32], String> {
@@ -7487,13 +7410,15 @@ fn own_writer(d: &Daemon, ns: &str) -> Result<[u8; 32], String> {
     })
 }
 
-/// Every writer chain of a library held here: this node's and the others'.
-/// Resumed from a checkpoint, only commits after it, unless `full`.
-fn chains(d: &Daemon, ns: &str, full: bool) -> Result<(ChannelAddr, [u8; 32], Chains), String> {
+/// Writers and their heads held here.
+type Heads = Vec<([u8; 32], Option<CommitRef>)>;
+
+/// Every writer's head held here, this node's own chain's first.
+fn chain_heads(d: &Daemon, ns: &str) -> Result<(ChannelAddr, [u8; 32], Heads), String> {
     // Reading never makes a library (writes do, in write_ops): a read of one
     // just left made a new, empty one of the same name.
     let addr = current_addr(d, ns)?;
-    let mut heads: Vec<([u8; 32], Option<CommitRef>)> = Vec::new();
+    let mut heads: Heads = Vec::new();
     let mut own_writer = addr.writer;
     if let Some(c) = d.store.own_channel(&ns_channel(ns)).map_err(|e| e.to_string())? {
         own_writer = channel_key(d, &c).writer();
@@ -7504,97 +7429,33 @@ fn chains(d: &Daemon, ns: &str, full: bool) -> Result<(ChannelAddr, [u8; 32], Ch
             heads.push((h.writer, Some(h.commit)));
         }
     }
-    let arc = ns_entry(d, ns);
-    let mut cache = arc.lock().unwrap();
-    let entry = &mut *cache;
-    if full && !entry.floors.is_empty() {
-        entry.floors.clear();
-        entry.chains.clear();
-    }
+    Ok((addr, own_writer, heads))
+}
+
+/// Every writer chain of a library held here, in memory: this node's and
+/// the others'. Back to the local checkpoint's frontier, unless `full`.
+/// For what needs whole chains on demand (rebuilds, `rec history`,
+/// verifying a checkpoint); merging reads only the commits not yet applied.
+fn chains(d: &Daemon, ns: &str, full: bool) -> Result<(ChannelAddr, [u8; 32], Chains), String> {
+    let (addr, own_writer, heads) = chain_heads(d, ns)?;
+    let floors = if full { HashMap::new() } else { checkpoint_floors(d, ns) };
     let mut out = Chains::new();
+    let mut complete_walks = Vec::new();
     for (writer, last) in heads {
-        let cached = entry.chains.get(&writer).cloned().unwrap_or_default();
-        let (walked, complete) = walk_ops_chain(d, &addr, last, &cached, entry.floors.get(&writer).copied());
-        out.insert(writer, walked.iter().map(|(seq, _, c)| (*seq, c.clone())).collect());
-        // Only a complete walk is kept to build on; after a gap, walk again next time.
+        let (walked, complete) = walk_ops_chain(d, &addr, last, floors.get(&writer).copied());
+        out.insert(writer, walked);
+        complete_walks.push((writer, complete));
+    }
+    let arc = ns_entry(d, ns);
+    let mut e = arc.lock().unwrap();
+    for (writer, complete) in complete_walks {
         if complete {
-            entry.gaps.remove(&writer);
-            entry.chains.insert(writer, walked);
+            e.gaps.remove(&writer);
         } else {
-            entry.gaps.insert(writer);
-            entry.chains.insert(writer, Vec::new());
+            e.gaps.insert(writer);
         }
     }
     Ok((addr, own_writer, out))
-}
-
-/// Writes the records that changed since the last merge (all of them the first time).
-fn apply_view(d: &Daemon, ns: &str) -> Result<(), String> {
-    let arc = ns_entry(d, ns);
-    let mut cache = arc.lock().unwrap();
-    let entry = &mut *cache;
-    let mut changed = false;
-    // The library's change count after writing, when anything was.
-    let mut count = 0;
-    let dirty = entry.state.as_mut().map(|s| s.take_dirty()).unwrap_or_default();
-    // A granter's word that the library is deleted (ADR-0034).
-    let says_deleted = |st: &State, id: &RecordId| {
-        st.set_by_granter(id, "type") && st.record(id).is_some_and(|r| r.attrs.get("type") == Some(&Value::Str(LIBRARY_DELETED.into())))
-    };
-    let deleted = match (entry.view_built, entry.state.as_ref()) {
-        (true, Some(st)) => dirty.iter().any(|id| says_deleted(st, id)),
-        (false, Some(st)) => st.records().iter().any(|r| says_deleted(st, &r.id)),
-        _ => false,
-    };
-    // Marked deleted here, and the word is gone (a granter removed it): the
-    // deletion is called off, on every member alike.
-    let undeleted = !deleted
-        && d.deleted.lock().unwrap().contains_key(ns)
-        && entry.state.as_ref().is_some_and(|st| !st.records().iter().any(|r| says_deleted(st, &r.id)));
-    if let (true, Some(st)) = (entry.view_built, entry.state.as_ref()) {
-        // Only the records the state says changed: no copy of every record,
-        // no comparison of everything on each write.
-        let mut changes = Vec::new();
-        for id in dirty {
-            let now = st.record(&id);
-            if now != d.store.get_record(ns, &id).map_err(|e| e.to_string())? {
-                changes.push((id, now));
-            }
-        }
-        changed = !changes.is_empty();
-        count = d.store.apply_records(ns, &changes).map_err(|e| e.to_string())?;
-        // Resumed with a count that differed: caught up now, it must match.
-        if std::mem::take(&mut entry.check_view) {
-            let view_count = d.store.record_count(ns).map_err(|e| e.to_string())?;
-            if view_count != st.record_count() {
-                println!("library {ns}: view rewritten: {view_count} record(s) there, {} in the state", st.record_count());
-                entry.view_built = false;
-            }
-        }
-    }
-    if !(entry.view_built && entry.state.is_some()) {
-        // First time (or after a rebuild): the view is rewritten from the state.
-        let records = entry.state.as_ref().map(|s| s.records()).unwrap_or_default();
-        progress(d, ns, "Indexing its records", 0, Some(records.len() as u64));
-        let written = d.store.replace_namespace(ns, &records).map_err(|e| e.to_string());
-        d.ns_progress.lock().unwrap().remove(ns);
-        count = written?;
-        entry.view_built = entry.state.is_some();
-        changed = true;
-        drop(records);
-        trim_memory();
-    }
-    drop(cache);
-    if changed {
-        ns_changed_records(d, ns, count);
-    }
-    if deleted {
-        library_deleted(d, ns);
-    }
-    if undeleted {
-        library_undeleted(d, ns);
-    }
-    Ok(())
 }
 
 /// Wakes `watch`es of `ns`: its records changed here (any of them, so its
@@ -7631,63 +7492,493 @@ fn change_count(d: &Daemon, ns: &str) -> Result<u64, String> {
     Ok(c)
 }
 
-/// Resumes a library from its local checkpoint, if the cache is empty
-/// (after a restart): the state and the point each chain was applied to.
-fn resume(d: &Daemon, ns: &str) -> Result<(), String> {
-    if ns_entry_get(d, ns).is_some_and(|e| e.lock().unwrap().state.is_some()) {
-        return Ok(());
+/// The local checkpoint of `ns`, if it has one: decoded, or why it isn't.
+fn local_checkpoint(d: &Daemon, ns: &str) -> Result<Option<Result<Checkpoint, String>>, String> {
+    let Some(file) = d.store.ns_checkpoint(ns).map_err(|e| e.to_string())? else { return Ok(None) };
+    Ok(Some(manifest::read_all(&*d.store, &file).map_err(|e| e.to_string()).and_then(|b| Checkpoint::decode(&b).map_err(|e| e.to_string()))))
+}
+
+/// The record a store error names as damaged in its merge state, if it does.
+fn damaged(e: &vork_store::StoreError) -> Option<RecordId> {
+    match e {
+        vork_store::StoreError::Damaged { id, .. } => Some(*id),
+        _ => None,
     }
-    // One load at a time: a second caller waits, then finds the state here.
-    static RESUMING: Mutex<()> = Mutex::new(());
-    let _one = RESUMING.lock().unwrap();
-    if ns_entry_get(d, ns).is_some_and(|e| e.lock().unwrap().state.is_some()) {
-        return Ok(());
-    }
-    let Some(file) = d.store.ns_checkpoint(ns).map_err(|e| e.to_string())? else { return Ok(()) };
-    let Some((creator, _)) = d.store.ns_info(ns).map_err(|e| e.to_string())? else { return Ok(()) };
-    let began = Instant::now();
-    let loaded = manifest::read_all(&*d.store, &file)
-        .map_err(|e| e.to_string())
-        .and_then(|b| Checkpoint::decode(&b).map_err(|e| e.to_string()))
-        .and_then(|cp| {
-            let st = if d.store.ns_lazy(ns).map_err(|e| e.to_string())? { cp.load_present(&*d.store, &creator) } else { cp.load(&*d.store, &creator) };
-            st.map(|st| (cp, st)).map_err(|e| e.to_string())
-        });
-    let (cp, state) = match loaded {
-        Ok(x) => x,
+}
+
+/// The time after every commit applied in `ns` (0 if none): a new commit
+/// is never stamped before it (a hybrid logical clock, ADR-0017).
+fn applied_after(d: &Daemon, ns: &str) -> u64 {
+    d.store.merge_meta(ns).ok().flatten().and_then(|m| m.applied.values().map(|(_, t, _)| t + 1).max()).unwrap_or(0)
+}
+
+/// First use of library `ns` in this process: its control part and applied
+/// points from the store's merge meta. Nothing else is loaded.
+fn load_merge(d: &Daemon, ns: &str, arc: &Mutex<NsCache>) -> Result<(), String> {
+    let addr = current_addr(d, ns)?;
+    let lazy = d.store.ns_lazy(ns).map_err(|e| e.to_string())?;
+    let checkpoint = local_checkpoint(d, ns)?;
+    let unusable = |e: &str| {
+        println!("library {ns}: checkpoint unusable ({e}); replaying the chains");
+        arc.lock().unwrap().checkpoint_unusable = true;
+    };
+    let Some(meta) = d.store.merge_meta(ns).map_err(|e| e.to_string())? else {
+        // ADR-0042 Task 5: the upgrade (no merge state yet) starts from the
+        // local checkpoint, else rebuilds from the chains, with these
+        // bridges; Task 5 builds it as one shadow with the commits since.
+        match &checkpoint {
+            Some(Ok(cp)) => {
+                if reset_from_checkpoint(d, ns, arc, cp)? {
+                    return Ok(());
+                }
+                unusable("its state doesn't load");
+            }
+            Some(Err(e)) => unusable(e),
+            None => {}
+        }
+        return rebuild(d, ns, arc);
+    };
+    let control = match Control::decode(&addr.writer, &meta.control) {
+        Ok(c) => c,
         Err(e) => {
-            println!("library {ns}: checkpoint unusable ({e}); replaying the chains");
-            ns_entry(d, ns).lock().unwrap().checkpoint_unusable = true;
-            return Ok(());
+            println!("{ns}: damaged merge meta ({e}), rebuilding");
+            return rebuild(d, ns, arc);
         }
     };
-    // The store's view is kept when it's this state's, plus later commits:
-    // back from parking, and after a restart when it holds as many records
-    // (a view is written in one transaction, before any checkpoint of it, so
-    // it's never behind the checkpoint). The commits since apply again and
-    // mark their records to compare. Otherwise it's rewritten whole.
-    let view_count = d.store.record_count(ns).map_err(|e| e.to_string())?;
-    let state_count = state.record_count();
-    let lazy = d.store.ns_lazy(ns).map_err(|e| e.to_string())?;
-    let arc = ns_entry(d, ns);
-    let mut cache = arc.lock().unwrap();
-    let entry = &mut *cache;
-    entry.applied = cp.frontier.iter().map(|f| (f.writer, (f.seq, f.time_ms, f.commit))).collect();
-    entry.floors = cp.frontier.iter().map(|f| (f.writer, f.commit)).collect();
-    entry.chains.clear();
-    entry.state = Some(state);
-    let unparked = std::mem::take(&mut entry.unparked);
-    entry.view_built = startup::view_stays(lazy, unparked, view_count, state_count);
-    entry.check_view = startup::check_after_catching_up(lazy, unparked, view_count, state_count);
-    entry.checkpoint_unusable = false;
-    entry.since_checkpoint = 0;
-    entry.ops_since_checkpoint = 0;
-    let view = if entry.view_built { "view kept".to_string() } else { format!("view rewritten: {view_count} record(s) there, {state_count} in the state") };
-    println!("library {ns}: resumed from checkpoint ({} writer(s)) in {:.1} s; {view}", cp.frontier.len(), began.elapsed().as_secs_f64());
-    drop(cache);
-    trim_memory();
-    park_for_room(d, ns);
+    {
+        let mut e = arc.lock().unwrap();
+        e.control = Some(control);
+        e.applied = meta.applied.into_iter().collect();
+        // A swap a crash interrupted is brought in line.
+        e.reconcile = true;
+    }
+    match checkpoint {
+        // A lazily held library checkpoints only a state built from every
+        // chain's start: whether it is is known after replaying them.
+        None if lazy => rebuild(d, ns, arc)?,
+        Some(Err(e)) => {
+            unusable(&e);
+            if lazy {
+                rebuild(d, ns, arc)?;
+            }
+        }
+        // A checkpoint ahead of the state (one installed just before a
+        // crash): the state starts from it, as it would have.
+        Some(Ok(cp)) => {
+            let applied = arc.lock().unwrap().applied.clone();
+            if cp.frontier.iter().any(|f| applied.get(&f.writer).is_none_or(|a| a.0 < f.seq)) && !reset_from_checkpoint(d, ns, arc, &cp)? {
+                unusable("its state doesn't load");
+                rebuild(d, ns, arc)?;
+            }
+        }
+        None => {}
+    }
     Ok(())
+}
+
+/// How many checkpoint entries go into the store at a time.
+const JOIN_BATCH: usize = 1_000;
+
+/// Makes checkpoint `cp` library `ns`'s state: its records (those of the
+/// leaves held here, for a lazily held library) are built aside and swapped
+/// in, with its control part and frontier. The commits after it apply on
+/// the next merge. False, changing nothing, if its state doesn't load.
+///
+/// ADR-0042 Task 5: a bridge; Task 5's rebuild adds the commits since the
+/// checkpoint to the shadow before swapping it in.
+fn reset_from_checkpoint(d: &Daemon, ns: &str, arc: &Mutex<NsCache>, cp: &Checkpoint) -> Result<bool, String> {
+    let addr = current_addr(d, ns)?;
+    let lazy = d.store.ns_lazy(ns).map_err(|e| e.to_string())?;
+    let began = Instant::now();
+    let generation = d.store.begin_shadow(ns).map_err(|e| e.to_string())?;
+    let mut buf: Vec<(RecordId, vork_core::ops::StampedRecord)> = Vec::new();
+    let mut joined: Result<(), String> = Ok(());
+    let mut each = |id, r| {
+        buf.push((id, r));
+        if buf.len() >= JOIN_BATCH && joined.is_ok() {
+            joined = d.store.join_into_shadow(ns, generation, buf.drain(..)).map_err(|e| e.to_string());
+        }
+    };
+    let read = if lazy { cp.for_each_present(&*d.store, &mut each) } else { cp.for_each(&*d.store, &mut each) };
+    if let Err(e) = read {
+        println!("library {ns}: checkpoint doesn't load: {e}");
+        return Ok(false); // the shadow is dropped by the next one, or at start
+    }
+    joined?;
+    d.store.join_into_shadow(ns, generation, buf.into_iter()).map_err(|e| e.to_string())?;
+    let control = Control::new(&addr.writer, cp.control.clone(), cp.high);
+    let applied: std::collections::BTreeMap<[u8; 32], (u64, u64, Cid)> = cp.frontier.iter().map(|f| (f.writer, (f.seq, f.time_ms, f.commit))).collect();
+    if lazy {
+        d.store.swap_in_keeping_view(ns, generation, &control, applied.clone()).map_err(|e| e.to_string())?;
+    } else {
+        d.store.swap_in(ns, generation, &control, applied.clone()).map_err(|e| e.to_string())?;
+    }
+    {
+        let mut e = arc.lock().unwrap();
+        e.control = Some(control);
+        e.applied = applied.into_iter().collect();
+        e.since_checkpoint = 0;
+        e.ops_since_checkpoint = 0;
+        e.from_start = false;
+        e.checkpoint_unusable = false;
+        e.reconcile = true;
+        e.named = None;
+    }
+    println!("library {ns}: state from checkpoint ({} writer(s)) in {:.1} s", cp.frontier.len(), began.elapsed().as_secs_f64());
+    trim_memory();
+    Ok(true)
+}
+
+/// Rebuilds library `ns`'s state from every writer chain held here (a late
+/// grant or revoke, a misdated commit, damaged state): built aside, control
+/// first as `State::build` does, then swapped in; the view is brought in
+/// line on the next merge. When the history before the checkpoint isn't
+/// here, the state stays as it is and the library is marked as needing it.
+///
+/// ADR-0042 Task 5: a bridge; the chains are read whole into memory (as
+/// before), where Task 5 streams them a batch at a time.
+fn rebuild(d: &Daemon, ns: &str, arc: &Mutex<NsCache>) -> Result<(), String> {
+    let (addr, _, chains) = chains(d, ns, true)?;
+    let from_start = chains.values().all(|c| c.first().is_none_or(|(seq, _, _)| *seq == 1));
+    let (loaded, unusable, gaps) = {
+        let e = arc.lock().unwrap();
+        (e.control.is_some(), e.checkpoint_unusable, e.gaps.clone())
+    };
+    let needs_history = d.store.merge_meta(ns).map_err(|e| e.to_string())?.is_some_and(|m| m.needs_history);
+    // (Once only: if the history doesn't come either, build from what's here.)
+    if !from_start && loaded && !needs_history && !unusable && d.store.ns_checkpoint(ns).map_err(|e| e.to_string())?.is_some() {
+        // This node started from a checkpoint and doesn't hold the history
+        // before it: the state stays as it is until sync fetches it.
+        d.store.set_needs_history(ns, true).map_err(|e| e.to_string())?;
+        println!("library {ns}: a late grant or revoke needs the history before the checkpoint; fetching it");
+        d.ns_wake.notify_one();
+        return Ok(());
+    }
+    let now = now_ms();
+    let began = Instant::now();
+    // A writer whose chain has a gap is left out until it's filled (its
+    // later commits alone would mark it applied past the missing ones).
+    let complete: Vec<(&[u8; 32], &Vec<Walked>)> = chains.iter().filter(|(w, _)| !gaps.contains(*w)).collect();
+    let mut control_ops = Vec::new();
+    let mut commits: Vec<([u8; 32], Arc<WriterCommit>, Cid)> = Vec::new();
+    for (w, chain) in &complete {
+        // The commits that count, by the rule every node keeps (`accepted`).
+        let dated: Vec<WriterCommit> = chain.iter().map(|(seq, _, c)| WriterCommit { seq: *seq, time_ms: c.time_ms, ops: Vec::new() }).collect();
+        let counted: std::collections::HashSet<u64> = ops::accepted(&dated, now).iter().map(|c| c.seq).collect();
+        for (seq, cid, c) in chain.iter().filter(|(seq, _, _)| counted.contains(seq)) {
+            control_ops.extend(c.ops.iter().enumerate().filter(|(_, op)| ops::is_control(op)).map(|(i, op)| ((c.time_ms, **w, *seq, i as u32), op.clone())));
+            commits.push((**w, c.clone(), *cid));
+        }
+    }
+    let mut control = Control::new(&addr.writer, control_ops, None);
+    let generation = d.store.begin_shadow(ns).map_err(|e| e.to_string())?;
+    let total = commits.len() as u64;
+    let mut done = 0;
+    for batch in batches(commits.iter().map(|(_, c, _)| c.ops.len())) {
+        let batch = &commits[batch];
+        if total > BATCH_COMMITS as u64 {
+            progress(d, ns, "Rebuilding its records", done, Some(total));
+        }
+        d.store.apply_shadow_batch(ns, generation, &mut control, batch).map_err(|e| e.to_string())?;
+        done += batch.len() as u64;
+    }
+    let applied: std::collections::BTreeMap<[u8; 32], (u64, u64, Cid)> =
+        complete.iter().filter_map(|(w, c)| c.last().map(|(seq, cid, wc)| (**w, (*seq, wc.time_ms, *cid)))).collect();
+    d.store.swap_in(ns, generation, &control, applied.clone()).map_err(|e| e.to_string())?;
+    d.ns_progress.lock().unwrap().remove(ns);
+    {
+        let mut e = arc.lock().unwrap();
+        e.control = Some(control);
+        e.applied = applied.into_iter().collect();
+        e.since_checkpoint += chains.values().map(Vec::len).sum::<usize>();
+        e.ops_since_checkpoint += chains.values().flatten().map(|(_, _, c)| c.ops.len()).sum::<usize>();
+        e.from_start = from_start;
+        e.reconcile = true;
+        e.named = None;
+    }
+    println!("library {ns}: rebuilt from its chains, {total} commit(s), in {:.1} s", began.elapsed().as_secs_f64());
+    drop(chains);
+    trim_memory();
+    Ok(())
+}
+
+/// Rebuilds library `ns` now, in its merging turn (see [`rebuild`]).
+fn rebuild_now(d: &Daemon, ns: &str) -> Result<(), String> {
+    let _turn = d.merging.enter(ns);
+    let arc = ns_entry(d, ns);
+    if arc.lock().unwrap().control.is_none() {
+        load_merge(d, ns, &arc)?;
+    }
+    rebuild(d, ns, &arc)
+}
+
+/// Cuts commits (given by their operation counts) into batches of at most
+/// `BATCH_COMMITS` commits and `BATCH_OPS` operations, one commit at least.
+fn batches(ops: impl Iterator<Item = usize>) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    let (mut start, mut n, mut in_batch) = (0, 0, 0);
+    for (i, len) in ops.enumerate() {
+        if i > start && (i - start >= BATCH_COMMITS || in_batch + len > BATCH_OPS) {
+            out.push(start..i);
+            start = i;
+            in_batch = 0;
+        }
+        in_batch += len;
+        n = i + 1;
+    }
+    if n > start {
+        out.push(start..n);
+    }
+    out
+}
+
+/// A commit not yet applied, as the walk found it: its operations kept
+/// when few enough, else read again when its batch comes.
+struct Pending {
+    writer: [u8; 32],
+    seq: u64,
+    cid: Cid,
+    time_ms: u64,
+    root: FileRef,
+    ops: usize,
+    commit: Option<Arc<WriterCommit>>,
+}
+
+/// What catching up did.
+#[derive(Default)]
+struct CaughtUp {
+    /// A commit is misdated, or brings a control operation older than data
+    /// already applied, or the state is damaged: rebuild from the chains.
+    rebuild: bool,
+    /// Some writer's new commits wait for a missing one.
+    held_back: bool,
+    /// Records a commit applied here set as the library's deletion word.
+    deleted_words: Vec<RecordId>,
+}
+
+/// Applies the commits after each writer's applied point, in batches
+/// (ADR-0042 §3): each batch one transaction that writes the records' state,
+/// their view and the change log. Only a batch's commits are in memory.
+/// Misdated commits and late control operations ask for a rebuild, as
+/// before: nothing of these commits is applied then.
+fn catch_up(d: &Daemon, ns: &str, arc: &Mutex<NsCache>) -> Result<CaughtUp, String> {
+    let (addr, _, heads) = chain_heads(d, ns)?;
+    let (applied, control) = {
+        let e = arc.lock().unwrap();
+        (e.applied.clone(), e.control.clone().expect("loaded"))
+    };
+    let now = now_ms();
+    let mut out = CaughtUp::default();
+    let mut pending: Vec<Pending> = Vec::new();
+    let mut new_control: Vec<(vork_core::ops::Stamp, Op)> = Vec::new();
+    let mut named = Vec::new();
+    let mut held = 0;
+    for (w, last) in heads {
+        let (done, last_time, at) = applied.get(&w).copied().unwrap_or((0, 0, Cid::of(b"")));
+        let stop = applied.contains_key(&w).then_some(at);
+        let mut walked: Vec<Pending> = Vec::new();
+        let mut control_here = Vec::new();
+        let complete = walk_back(d, &addr, last, stop, |c, cid, file| {
+            if c.seq <= done {
+                return;
+            }
+            for (i, op) in file.ops.iter().enumerate() {
+                if ops::is_control(op) {
+                    control_here.push(((c.time_ms, w, c.seq, i as u32), op.clone()));
+                }
+                if let Op::Checkpoint(f) = op {
+                    named.push((w, c.seq, *f));
+                }
+            }
+            let n = file.ops.len();
+            let keep = n == 0 || held + n <= BATCH_OPS;
+            if keep {
+                held += n;
+            }
+            let commit = keep.then(|| Arc::new(WriterCommit { seq: c.seq, time_ms: c.time_ms, ops: file.ops }));
+            walked.push(Pending { writer: w, seq: c.seq, cid, time_ms: c.time_ms, root: c.root, ops: n, commit });
+        });
+        {
+            let mut e = arc.lock().unwrap();
+            if complete {
+                e.gaps.remove(&w);
+            } else {
+                e.gaps.insert(w);
+            }
+        }
+        walked.reverse();
+        // Commits after a missing one wait for it: applying them would move
+        // this writer's mark past it, and it would never apply.
+        if walked.first().is_some_and(|p| p.seq != done + 1) {
+            out.held_back = true;
+            continue;
+        }
+        if walked.iter().any(|p| p.time_ms < last_time || p.time_ms > now + MAX_CLOCK_AHEAD_MS) {
+            out.rebuild = true;
+        }
+        new_control.extend(control_here);
+        pending.extend(walked);
+    }
+    if let Some(n) = arc.lock().unwrap().named.as_mut() {
+        n.extend(named);
+    }
+    if out.rebuild || pending.is_empty() {
+        return Ok(out);
+    }
+    // Control first, for all of them, as before: then batches can't meet a
+    // control operation newer than their data. (One already held came with
+    // a batch stopped early, or one a crash cut short.)
+    new_control.retain(|(s, _)| control.control().binary_search_by(|(x, _)| x.cmp(s)).is_err());
+    new_control.sort_by_key(|(s, _)| *s);
+    if new_control.first().is_some_and(|(s, _)| control.high().is_some_and(|h| h > *s)) {
+        out.rebuild = true;
+        return Ok(out);
+    }
+    let mut control = control;
+    for (s, op) in new_control {
+        control.add(s, op);
+    }
+    let total = pending.len() as u64;
+    let mut done = 0;
+    for range in batches(pending.iter().map(|p| p.ops)) {
+        if total > BATCH_COMMITS as u64 {
+            progress(d, ns, "Merging its changes", done, Some(total));
+        }
+        let mut batch = Vec::with_capacity(range.len());
+        let mut missing = false;
+        for p in &mut pending[range] {
+            let commit = match p.commit.take() {
+                Some(c) => c,
+                None => match local_ops(d, &p.root) {
+                    Some(ops) => Arc::new(WriterCommit { seq: p.seq, time_ms: p.time_ms, ops: ops.ops }),
+                    None => {
+                        // Gone since the walk (evicted): wait for it, as for a gap.
+                        arc.lock().unwrap().gaps.insert(p.writer);
+                        out.held_back = true;
+                        missing = true;
+                        break;
+                    }
+                },
+            };
+            batch.push((p.writer, commit, p.cid));
+        }
+        let mut rest = &batch[..];
+        while !rest.is_empty() {
+            let outcome = d.store.apply_batch(ns, &addr.writer, &mut control, rest);
+            let n = match outcome {
+                Ok(vork_store::BatchOutcome::Applied { changed, count, applied }) => {
+                    if changed > 0 {
+                        ns_changed_records(d, ns, count);
+                    }
+                    applied
+                }
+                Ok(vork_store::BatchOutcome::NeedsRebuild) => {
+                    out.rebuild = true;
+                    return Ok(out);
+                }
+                Ok(vork_store::BatchOutcome::Damaged { id }) => {
+                    println!("{ns}: damaged state at {}, rebuilding", hex(&id));
+                    out.rebuild = true;
+                    return Ok(out);
+                }
+                Err(e) => match damaged(&e) {
+                    Some(id) => {
+                        println!("{ns}: damaged state at {}, rebuilding", hex(&id));
+                        out.rebuild = true;
+                        return Ok(out);
+                    }
+                    None => return Err(e.to_string()),
+                },
+            };
+            let mut e = arc.lock().unwrap();
+            e.control = Some(control.clone());
+            for (w, c, cid) in &rest[..n] {
+                e.applied.insert(*w, (c.seq, c.time_ms, *cid));
+                for op in &c.ops {
+                    if let Op::Set(id, k, Value::Str(v)) = op
+                        && k == "type"
+                        && v == LIBRARY_DELETED
+                    {
+                        out.deleted_words.push(*id);
+                    }
+                }
+            }
+            e.since_checkpoint += n;
+            e.ops_since_checkpoint += rest[..n].iter().map(|(_, c, _)| c.ops.len()).sum::<usize>();
+            drop(e);
+            done += n as u64;
+            rest = &rest[n..];
+        }
+        if missing {
+            break;
+        }
+    }
+    if total > BATCH_COMMITS as u64 {
+        d.ns_progress.lock().unwrap().remove(ns);
+    }
+    Ok(out)
+}
+
+/// Whether one of records `ids` is library `ns`'s deletion word: its `type`
+/// is `vork.deleted`, set by a writer holding `grant` at the time, and the
+/// record is there (ADR-0034). Read from the merge state.
+fn library_deleted_word(d: &Daemon, ns: &str, ids: &[RecordId]) -> Result<bool, String> {
+    if ids.is_empty() {
+        return Ok(false);
+    }
+    let control = match ns_entry_get(d, ns).and_then(|e| e.lock().unwrap().control.clone()) {
+        Some(c) => c,
+        None => {
+            let addr = current_addr(d, ns)?;
+            let Some(meta) = d.store.merge_meta(ns).map_err(|e| e.to_string())? else { return Ok(false) };
+            Control::decode(&addr.writer, &meta.control).map_err(|e| format!("{ns}: its merge meta: {e}"))?
+        }
+    };
+    for id in ids {
+        let Some(r) = d.store.state_record(ns, id).map_err(|e| e.to_string())? else { continue };
+        let says = matches!(r.fields.get("type"), Some((s, Some(Value::Str(t)))) if t == LIBRARY_DELETED && control.has_grant(&s.1, s));
+        if says && r.visible(*id).is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The records of `ns`'s view whose `type` is the deletion word's.
+fn deletion_records(d: &Daemon, ns: &str) -> Result<Vec<RecordId>, String> {
+    let term = vork_store::Term::Eq("type".into(), Value::Str(LIBRARY_DELETED.into()));
+    Ok(d.store.query(ns, std::slice::from_ref(&term)).map_err(|e| e.to_string())?.into_iter().map(|r| r.id).collect())
+}
+
+/// Brings `ns`'s view in line with a state swapped in, in bounded steps.
+fn reconcile(d: &Daemon, ns: &str) -> Result<(), String> {
+    let mut steps = 0u64;
+    loop {
+        let n = d.store.reconcile_view(ns, BATCH_COMMITS).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        steps += n as u64;
+        progress(d, ns, "Bringing its records in line", steps, None);
+    }
+    if steps > 0 {
+        d.ns_progress.lock().unwrap().remove(ns);
+        ns_changed_records(d, ns, d.store.change_count(ns).map_err(|e| e.to_string())?);
+    }
+    Ok(())
+}
+
+/// Library `ns`'s state as a whole `State`, read from the store: for a
+/// checkpoint. Built, used and dropped.
+///
+/// ADR-0042 Task 6: a bridge; Task 6 streams `STATE` into the checkpoint.
+fn state_now(d: &Daemon, ns: &str, control: &Control) -> Result<State, vork_store::StoreError> {
+    let mut entries = Vec::new();
+    d.store.for_each_state(ns, |id, r| {
+        entries.push((id, r));
+        true
+    })?;
+    Ok(State::restore(control.creator(), control.control().to_vec(), control.high(), entries))
 }
 
 /// Stores the library's state as a checkpoint (ADR-0018): its records as a
@@ -7725,186 +8016,111 @@ fn save_checkpoint(d: &Daemon, ns: &str, state: &State, frontier: Vec<Frontier>)
     Ok(file)
 }
 
-/// Rebuilds a library's local view by merging every writer chain held here.
+/// Merges every writer chain held here into the library's state on disk
+/// (ADR-0042): the commits after each writer's applied point apply in
+/// batches, each writing the records' state and view in one transaction.
 /// The result's `records` is empty: the records are in the store's view
-/// (`d.store.records(ns)`), updated here from what changed.
+/// (`d.store.records(ns)`).
 fn materialize(d: &Daemon, ns: &str) -> Result<vork_core::ops::Merged, String> {
     let _turn = d.merging.enter(ns);
-    // Parked and nothing new: its metadata as it was, the state not loaded.
-    if let Some(arc) = ns_entry_get(d, ns) {
-        let mut e = arc.lock().unwrap();
-        if e.state.is_none() && e.parked.is_some() {
-            let heads = heads_now(d, ns)?;
-            if e.parked.as_ref().is_some_and(|(h, _)| *h == heads) {
-                return Ok(e.parked.as_ref().expect("checked").1.clone());
-            }
-            // Something new: back from the checkpoint, the view kept.
-            e.parked = None;
-            e.unparked = true;
+    let arc = ns_entry(d, ns);
+    if arc.lock().unwrap().control.is_none() {
+        load_merge(d, ns, &arc)?;
+    }
+    let needs_history = |d: &Daemon| -> Result<bool, String> { Ok(d.store.merge_meta(ns).map_err(|e| e.to_string())?.is_some_and(|m| m.needs_history)) };
+    let mut held_back = false;
+    let mut words = Vec::new();
+    // As it was, until sync brings the history (ADR-0042 §12).
+    if !needs_history(d)? {
+        let up = catch_up(d, ns, &arc)?;
+        held_back = up.held_back;
+        words = up.deleted_words;
+        if up.rebuild {
+            // ADR-0042 Task 5: damaged state is repaired by the rebuild
+            // bridge too (chains in memory; Task 5's repair streams them).
+            rebuild(d, ns, &arc)?;
         }
     }
-    resume(d, ns)?;
-    // (No checkpoint to come back from: the state is built from the chains
-    // and the view rewritten, as for any rebuild.)
-    if let Some(arc) = ns_entry_get(d, ns) {
-        arc.lock().unwrap().unparked = false;
+    let swapped = std::mem::take(&mut arc.lock().unwrap().reconcile);
+    if swapped {
+        reconcile(d, ns)?;
     }
+    // A granter's word that the library is deleted (ADR-0034): in the
+    // records just written, or any record after a new state.
+    let words = if swapped { deletion_records(d, ns)? } else { words };
+    let deleted = library_deleted_word(d, ns, &words)?;
+    // Marked deleted here, and the word is gone (a granter removed it): the
+    // deletion is called off, on every member alike.
+    let undeleted = !deleted && d.deleted.lock().unwrap().contains_key(ns) && !library_deleted_word(d, ns, &deletion_records(d, ns)?)?;
+    if deleted {
+        library_deleted(d, ns);
+    }
+    if undeleted {
+        library_undeleted(d, ns);
+    }
+    // A checkpoint, when due.
     let lazy = d.store.ns_lazy(ns).map_err(|e| e.to_string())?;
     let has_checkpoint = d.store.ns_checkpoint(ns).map_err(|e| e.to_string())?.is_some();
-    let usable_checkpoint = has_checkpoint && !ns_entry(d, ns).lock().unwrap().checkpoint_unusable;
-    let (addr, _, mut chains) = chains(d, ns, false)?;
-    park_for_room(d, ns);
-    let now = now_ms();
-    let mut checkpoint = None;
-    let merged = loop {
-        let arc = ns_entry(d, ns);
-        let mut cache = arc.lock().unwrap();
-        let entry = &mut *cache;
-        if entry.needs_history
-            && let Some(st) = &entry.state
-        {
-            break st.merged_meta(); // as it was, until sync brings the history
-        }
-        // Apply only the new commits, unless one is misdated or brings a
-        // control operation older than data already applied: then rebuild
-        // from every chain (whole, if resumed from a checkpoint).
-        let mut rebuild = entry.state.is_none();
-        let mut new = Vec::new();
-        let mut held_back = false;
-        if !rebuild {
-            for (w, chain) in &chains {
-                let (done, last_time, _) = entry.applied.get(w).copied().unwrap_or((0, 0, Cid::of(b"")));
-                // Commits after a missing one wait for it: applying them would
-                // move this writer's mark past it, and it would never apply.
-                if chain.iter().any(|(seq, _)| *seq > done) && !chain.iter().any(|(seq, _)| *seq == done + 1) {
-                    held_back = true;
-                    continue;
-                }
-                for (seq, c) in chain.iter().filter(|(seq, _)| *seq > done) {
-                    if c.time_ms < last_time || c.time_ms > now + MAX_CLOCK_AHEAD_MS {
-                        rebuild = true;
-                    }
-                    new.push((*w, *seq, c));
-                }
-            }
-            if !rebuild {
-                let commits: Vec<([u8; 32], &WriterCommit)> = new.iter().map(|(w, _, c)| (*w, &***c)).collect();
-                rebuild = !entry.state.as_mut().expect("checked").apply_commits(&commits);
-            }
-        }
-        if rebuild && !entry.floors.is_empty() {
-            // The history before the checkpoint is needed: walk the chains whole.
-            entry.state = None;
-            drop(cache);
-            chains = self::chains(d, ns, true)?.2;
-            continue;
-        }
-        let from_start = chains.values().all(|c| c.first().is_none_or(|(seq, _)| *seq == 1));
-        // (Once only: if the checkpoint doesn't load either, build from what's here.)
-        if rebuild && !from_start && !entry.needs_history && d.store.ns_checkpoint(ns).map_err(|e| e.to_string())?.is_some() {
-            // This node started from a checkpoint and doesn't hold the history
-            // before it: go back to the checkpoint until sync fetches it.
-            entry.state = None;
-            entry.needs_history = true;
-            drop(cache);
-            println!("library {ns}: a late grant or revoke needs the history before the checkpoint; fetching it");
-            resume(d, ns)?;
-            d.ns_wake.notify_one();
-            continue;
-        }
-        let cids: HashMap<[u8; 32], Cid> =
-            entry.chains.iter().filter_map(|(w, c)| c.last().map(|(_, cid, _)| (*w, *cid))).collect();
-        if rebuild || !new.is_empty() || entry.changed_at.is_none() {
-            entry.changed_at = Some(Instant::now());
-        }
-        if rebuild {
-            // A writer whose chain has a gap is left out until it's filled (its
-            // later commits alone would mark it applied past the missing ones).
-            let complete = |w: &[u8; 32]| !entry.gaps.contains(w);
-            let plain = chains
-                .iter()
-                .filter(|(w, _)| complete(w))
-                .map(|(w, c)| (*w, c.iter().map(|(_, c)| (**c).clone()).collect()))
-                .collect();
-            entry.state = Some(State::build(&addr.writer, &plain, now));
-            entry.view_built = false;
-            entry.applied = chains
-                .iter()
-                .filter(|(w, _)| complete(w))
-                .filter_map(|(w, c)| c.last().and_then(|(seq, wc)| cids.get(w).map(|cid| (*w, (*seq, wc.time_ms, *cid)))))
-                .collect();
-            entry.since_checkpoint += chains.values().map(Vec::len).sum::<usize>();
-            entry.ops_since_checkpoint += chains.values().flatten().map(|(_, c)| c.ops.len()).sum::<usize>();
+    // A lazily held library checkpoints only while it has none: then its
+    // state was built from every commit, so it's whole (else it moves to
+    // a grant holder's, `advance_lazy`). Without one, every commit since
+    // it joined was replayed on each start.
+    // (Its first one at once: a few commits can be many operations.)
+    // Not while a first sync still looks for a grant holder's checkpoint:
+    // one made from the join's own commit ended that search, and the
+    // creator's whole chain was then walked a commit at a time (music,
+    // 18,747 versions, on a tablet: hours at 0 records, 2026-11-28).
+    let seeking = d.ns_seeking.lock().unwrap().contains(ns);
+    let checkpoint = {
+        let mut e = arc.lock().unwrap();
+        let usable_checkpoint = has_checkpoint && !e.checkpoint_unusable;
+        let lazy_first = lazy && startup::lazy_checkpoints(usable_checkpoint, e.from_start, e.since_checkpoint, seeking);
+        let due = e.since_checkpoint >= CHECKPOINT_EVERY || e.ops_since_checkpoint >= CHECKPOINT_OPS;
+        if (due || lazy_first) && !held_back && e.gaps.is_empty() && (!lazy || lazy_first) && !needs_history(d)? {
+            e.since_checkpoint = 0;
+            e.ops_since_checkpoint = 0;
+            let frontier: Vec<Frontier> =
+                e.applied.iter().map(|(w, (seq, time_ms, commit))| Frontier { writer: *w, seq: *seq, time_ms: *time_ms, commit: *commit }).collect();
+            Some(frontier)
         } else {
-            entry.since_checkpoint += new.len();
-            entry.ops_since_checkpoint += new.iter().map(|(_, _, c)| c.ops.len()).sum::<usize>();
-            for (w, seq, c) in new {
-                // (No cached chain after an incomplete walk: keep the old commit;
-                // checkpoints wait until the gap is filled anyway.)
-                let cid = cids.get(&w).copied().or_else(|| entry.applied.get(&w).map(|a| a.2)).unwrap_or(Cid::of(b""));
-                entry.applied.insert(w, (seq, c.time_ms, cid));
-            }
+            None
         }
-        let state = entry.state.as_ref().expect("built above");
-        // A lazily held library checkpoints only while it has none: then its
-        // state was built from every commit, so it's whole (else it moves to
-        // a grant holder's, `advance_lazy`). Without one, every commit since
-        // it joined stayed in memory and was replayed on each resume.
-        // (Its first one at once: a few commits can be many operations.)
-        // Not while a first sync still looks for a grant holder's checkpoint:
-        // one made from the join's own commit ended that search, and the
-        // creator's whole chain was then walked a commit at a time (music,
-        // 18,747 versions, on a tablet: hours at 0 records, 2026-11-28).
-        let seeking = d.ns_seeking.lock().unwrap().contains(ns);
-        let lazy_first = lazy && startup::lazy_checkpoints(usable_checkpoint, from_start, entry.since_checkpoint, seeking);
-        let due = entry.since_checkpoint >= CHECKPOINT_EVERY || entry.ops_since_checkpoint >= CHECKPOINT_OPS;
-        if (due || lazy_first) && !held_back && entry.gaps.is_empty() && (!lazy || lazy_first) {
-            entry.since_checkpoint = 0;
-            entry.ops_since_checkpoint = 0;
-            let frontier: Vec<Frontier> = entry
-                .applied
-                .iter()
-                .map(|(w, (seq, time_ms, commit))| Frontier { writer: *w, seq: *seq, time_ms: *time_ms, commit: *commit })
-                .collect();
-            // The same tombstones the checkpoint leaves out go from memory too.
-            let reach: Vec<([u8; 32], u64, u64)> = entry.applied.iter().map(|(w, (seq, t, _))| (*w, *seq, *t)).collect();
-            let st = entry.state.as_mut().expect("built above");
-            let gone = st.prunable(&reach);
-            if !gone.is_empty() {
-                st.prune(&gone);
-                println!("library {ns}: pruned {} tombstone(s)", gone.len());
-            }
-            checkpoint = Some((st.clone(), frontier));
-            break st.merged_meta();
-        }
-        break state.merged_meta();
     };
-    // The view first: a checkpoint is never ahead of it (`resume` keeps the
-    // view after a restart on that).
-    apply_view(d, ns)?;
-    if let Some((state, frontier)) = checkpoint {
-        let reach: Vec<([u8; 32], u64, Cid)> = frontier.iter().map(|f| (f.writer, f.seq, f.commit)).collect();
-        match save_checkpoint(d, ns, &state, frontier) {
-            Ok(file) => {
-                println!("library {ns}: checkpoint {file}");
-                trim_memory();
-                // The commits it covers needn't stay in memory: chains are walked
-                // back only to it from now on, like after resuming from it, and
-                // a rebuild reads the history from the store.
-                let arc = ns_entry_get(d, ns);
-                if let Some(mut e) = arc.as_ref().map(|a| a.lock().unwrap()) {
-                    e.checkpoint_unusable = false;
-                    for (w, seq, commit) in &reach {
-                        e.floors.insert(*w, *commit);
-                        if let Some(c) = e.chains.get_mut(w) {
-                            c.retain(|(s, _, _)| s > seq);
-                        }
+    if let Some(frontier) = checkpoint {
+        // The same tombstones the checkpoint leaves out go from the state too.
+        let reach: Vec<([u8; 32], u64, u64)> = frontier.iter().map(|f| (f.writer, f.seq, f.time_ms)).collect();
+        let control = arc.lock().unwrap().control.clone().expect("loaded");
+        let made = d.store.prune_state(ns, &reach).and_then(|gone| {
+            if gone > 0 {
+                println!("library {ns}: pruned {gone} tombstone(s)");
+            }
+            state_now(d, ns, &control)
+        });
+        match made {
+            Ok(state) => match save_checkpoint(d, ns, &state, frontier) {
+                Ok(file) => {
+                    println!("library {ns}: checkpoint {file}");
+                    drop(state);
+                    trim_memory();
+                    arc.lock().unwrap().checkpoint_unusable = false;
+                }
+                Err(e) => println!("library {ns}: checkpoint failed: {e}"),
+            },
+            Err(e) => match damaged(&e) {
+                Some(id) => {
+                    // ADR-0042 Task 5: the repair, by the rebuild bridge.
+                    println!("{ns}: damaged state at {}, rebuilding", hex(&id));
+                    rebuild(d, ns, &arc)?;
+                    if std::mem::take(&mut arc.lock().unwrap().reconcile) {
+                        reconcile(d, ns)?;
                     }
                 }
-            }
-            Err(e) => println!("library {ns}: checkpoint failed: {e}"),
+                None => println!("library {ns}: checkpoint failed: {e}"),
+            },
         }
     }
+    let mut merged = arc.lock().unwrap().control.as_ref().expect("loaded").merged_meta();
+    merged.ignored_ops += d.store.merge_meta(ns).map_err(|e| e.to_string())?.map_or(0, |m| m.ignored_data as usize);
     // Rotated read keys wrapped to this node: take them, newest last.
     if let Some(identity) = d.store.ns_identity(ns).map_err(|e| e.to_string())? {
         let me: [u8; 32] = keywrap::public(&identity)[32..].try_into().unwrap();
@@ -7932,7 +8148,7 @@ fn versions(d: &Daemon, ns: &str, visit: impl FnMut(u64, u64, &State)) -> Result
     }
     let (addr, own, chains) = chains(d, ns, true)?;
     let plain: std::collections::BTreeMap<[u8; 32], Vec<WriterCommit>> =
-        chains.into_iter().map(|(w, c)| (w, c.into_iter().map(|(_, wc)| Arc::unwrap_or_clone(wc)).collect())).collect();
+        chains.into_iter().map(|(w, c)| (w, c.into_iter().map(|(_, _, wc)| Arc::unwrap_or_clone(wc)).collect())).collect();
     vork_core::ops::versions(&addr.writer, &plain, &own, now_ms(), visit);
     Ok(())
 }
@@ -9920,5 +10136,20 @@ mod change_count_tests {
         assert_eq!(counts.get("p"), Some(&6));
         raise_count(&mut counts, "p", 7);
         assert_eq!(counts.get("p"), Some(&7));
+    }
+}
+
+#[cfg(test)]
+mod merge_tests {
+    use super::*;
+
+    /// Batches end at `BATCH_COMMITS` commits or `BATCH_OPS` operations,
+    /// and always take one commit, however large.
+    #[test]
+    fn batches_are_bounded_by_commits_and_operations() {
+        assert!(batches(std::iter::empty()).is_empty());
+        assert_eq!(batches(std::iter::repeat_n(1, BATCH_COMMITS + 1)), vec![0..BATCH_COMMITS, BATCH_COMMITS..BATCH_COMMITS + 1]);
+        let half = BATCH_OPS / 2;
+        assert_eq!(batches([half, half, 1, BATCH_OPS * 3, 1].into_iter()), vec![0..2, 2..3, 3..4, 4..5]);
     }
 }
