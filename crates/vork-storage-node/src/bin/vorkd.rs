@@ -711,6 +711,8 @@ fn size(s: &str) -> u64 {
 mod settings;
 #[path = "vorkd/views.rs"]
 mod views;
+#[path = "vorkd/startup.rs"]
+mod startup;
 #[path = "vorkd/crashlog.rs"]
 mod crashlog;
 
@@ -1124,6 +1126,10 @@ fn close_store(mut store: Arc<SlabStore>) {
 }
 
 struct Daemon {
+    /// A library's merge, and its summary, made by one caller at a time:
+    /// others wait and find it done (each copy held its own history).
+    merging: startup::OneAtATime,
+    summaries: startup::OneAtATime,
     /// The owner's devices' storage nodes (and other services), by the
     /// device's name: from the vØrk node, which the devices tell.
     own_devices: Mutex<HashMap<PeerId, String>>,
@@ -2382,6 +2388,8 @@ async fn serve(store: Arc<SlabStore>, identity: node::IdentitySecret, endpoint: 
     let (keyring_tx, mut keyring_rx) = mpsc::channel::<(PeerId, [u8; 16])>(1024);
     libvork::set_starting(&args.store, "starting its services", None, now_ms());
     let daemon = Arc::new(Daemon {
+        merging: startup::OneAtATime::new("merging"),
+        summaries: startup::OneAtATime::new("summaries"),
         store: store.clone(),
         transport: VorkTransport::new(net.clone(), dest_hash),
         node_hex: destination_hex(&dest_hash),
@@ -4540,6 +4548,14 @@ impl Drop for ProgressDone<'_> {
 const NS_VIEW_FRESH: Duration = Duration::from_secs(5);
 
 fn ns_view(d: &Daemon, ns: &str) -> Result<NsView, String> {
+    // One made at a time: a caller that waited takes the one made meanwhile.
+    let asked = std::time::Instant::now();
+    let _turn = d.summaries.enter(ns);
+    if let Some((view, made)) = d.ns_views.lock().unwrap().get(ns).cloned()
+        && made >= asked
+    {
+        return Ok(view);
+    }
     let view = ns_view_made(d, ns)?;
     d.ns_views.lock().unwrap().insert(ns.to_string(), (view.clone(), std::time::Instant::now()));
     Ok(view)
@@ -7306,6 +7322,12 @@ struct NsCache {
     unparked: bool,
     /// When the state last changed: one idle for `PARK_AFTER` is parked.
     changed_at: Option<Instant>,
+    /// The checkpoint here didn't load (its chunks are gone): a lazily held
+    /// library makes a new one once it has replayed every chain.
+    checkpoint_unusable: bool,
+    /// Resumed with a view whose count differed from the checkpoint's: the
+    /// counts are compared again once the commits since have applied.
+    check_view: bool,
 }
 
 /// Every writer's head here, own chain included: what a parked state is
@@ -7476,9 +7498,9 @@ fn apply_view(d: &Daemon, ns: &str) -> Result<(), String> {
     let arc = ns_entry(d, ns);
     let mut cache = arc.lock().unwrap();
     let entry = &mut *cache;
-    let changed;
+    let mut changed = false;
     // The library's change count after writing, when anything was.
-    let count;
+    let mut count = 0;
     let dirty = entry.state.as_mut().map(|s| s.take_dirty()).unwrap_or_default();
     // A granter's word that the library is deleted (ADR-0034).
     let says_deleted = |st: &State, id: &RecordId| {
@@ -7506,7 +7528,16 @@ fn apply_view(d: &Daemon, ns: &str) -> Result<(), String> {
         }
         changed = !changes.is_empty();
         count = d.store.apply_records(ns, &changes).map_err(|e| e.to_string())?;
-    } else {
+        // Resumed with a count that differed: caught up now, it must match.
+        if std::mem::take(&mut entry.check_view) {
+            let view_count = d.store.record_count(ns).map_err(|e| e.to_string())?;
+            if view_count != st.record_count() {
+                println!("library {ns}: view rewritten: {view_count} record(s) there, {} in the state", st.record_count());
+                entry.view_built = false;
+            }
+        }
+    }
+    if !(entry.view_built && entry.state.is_some()) {
         // First time (or after a rebuild): the view is rewritten from the state.
         let records = entry.state.as_ref().map(|s| s.records()).unwrap_or_default();
         progress(d, ns, "Indexing its records", 0, Some(records.len() as u64));
@@ -7591,6 +7622,7 @@ fn resume(d: &Daemon, ns: &str) -> Result<(), String> {
         Ok(x) => x,
         Err(e) => {
             println!("library {ns}: checkpoint unusable ({e}); replaying the chains");
+            ns_entry(d, ns).lock().unwrap().checkpoint_unusable = true;
             return Ok(());
         }
     };
@@ -7601,7 +7633,7 @@ fn resume(d: &Daemon, ns: &str) -> Result<(), String> {
     // mark their records to compare. Otherwise it's rewritten whole.
     let view_count = d.store.record_count(ns).map_err(|e| e.to_string())?;
     let state_count = state.record_count();
-    let view_matches = view_count > 0 && view_count == state_count;
+    let lazy = d.store.ns_lazy(ns).map_err(|e| e.to_string())?;
     let arc = ns_entry(d, ns);
     let mut cache = arc.lock().unwrap();
     let entry = &mut *cache;
@@ -7609,7 +7641,10 @@ fn resume(d: &Daemon, ns: &str) -> Result<(), String> {
     entry.floors = cp.frontier.iter().map(|f| (f.writer, f.commit)).collect();
     entry.chains.clear();
     entry.state = Some(state);
-    entry.view_built = std::mem::take(&mut entry.unparked) || view_matches;
+    let unparked = std::mem::take(&mut entry.unparked);
+    entry.view_built = startup::view_stays(lazy, unparked, view_count, state_count);
+    entry.check_view = startup::check_after_catching_up(lazy, unparked, view_count, state_count);
+    entry.checkpoint_unusable = false;
     entry.since_checkpoint = 0;
     entry.ops_since_checkpoint = 0;
     let view = if entry.view_built { "view kept".to_string() } else { format!("view rewritten: {view_count} record(s) there, {state_count} in the state") };
@@ -7658,6 +7693,7 @@ fn save_checkpoint(d: &Daemon, ns: &str, state: &State, frontier: Vec<Frontier>)
 /// The result's `records` is empty: the records are in the store's view
 /// (`d.store.records(ns)`), updated here from what changed.
 fn materialize(d: &Daemon, ns: &str) -> Result<vork_core::ops::Merged, String> {
+    let _turn = d.merging.enter(ns);
     // Parked and nothing new: its metadata as it was, the state not loaded.
     if let Some(arc) = ns_entry_get(d, ns) {
         let mut e = arc.lock().unwrap();
@@ -7679,6 +7715,7 @@ fn materialize(d: &Daemon, ns: &str) -> Result<vork_core::ops::Merged, String> {
     }
     let lazy = d.store.ns_lazy(ns).map_err(|e| e.to_string())?;
     let has_checkpoint = d.store.ns_checkpoint(ns).map_err(|e| e.to_string())?.is_some();
+    let usable_checkpoint = has_checkpoint && !ns_entry(d, ns).lock().unwrap().checkpoint_unusable;
     let (addr, _, mut chains) = chains(d, ns, false)?;
     let now = now_ms();
     let mut checkpoint = None;
@@ -7782,7 +7819,7 @@ fn materialize(d: &Daemon, ns: &str) -> Result<vork_core::ops::Merged, String> {
         // creator's whole chain was then walked a commit at a time (music,
         // 18,747 versions, on a tablet: hours at 0 records, 2026-11-28).
         let seeking = d.ns_seeking.lock().unwrap().contains(ns);
-        let lazy_first = lazy && !has_checkpoint && from_start && entry.since_checkpoint > 0 && !seeking;
+        let lazy_first = lazy && startup::lazy_checkpoints(usable_checkpoint, from_start, entry.since_checkpoint, seeking);
         let due = entry.since_checkpoint >= CHECKPOINT_EVERY || entry.ops_since_checkpoint >= CHECKPOINT_OPS;
         if (due || lazy_first) && !held_back && entry.gaps.is_empty() && (!lazy || lazy_first) {
             entry.since_checkpoint = 0;
@@ -7819,6 +7856,7 @@ fn materialize(d: &Daemon, ns: &str) -> Result<vork_core::ops::Merged, String> {
                 // a rebuild reads the history from the store.
                 let arc = ns_entry_get(d, ns);
                 if let Some(mut e) = arc.as_ref().map(|a| a.lock().unwrap()) {
+                    e.checkpoint_unusable = false;
                     for (w, seq, commit) in &reach {
                         e.floors.insert(*w, *commit);
                         if let Some(c) = e.chains.get_mut(w) {
