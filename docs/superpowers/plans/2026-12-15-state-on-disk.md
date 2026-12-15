@@ -125,7 +125,7 @@
     - log the changed ids;
     - write `NS_MERGE` with the new applied points and `control.encode()`.
 
-    `pub enum BatchOutcome { Applied { changed: usize, count: u64 }, NeedsRebuild }`. `NeedsRebuild` (a control op older than `control.high()`) changes nothing.
+    `pub enum BatchOutcome { Applied { changed: usize, count: u64 }, NeedsRebuild, Damaged { id: RecordId } }`. `NeedsRebuild` (a control op older than `control.high()`) changes nothing. `Damaged` (a `STATE` entry that won't decode) changes nothing either; the caller repairs the library.
   - `pub fn begin_shadow(&self, ns: &str) -> Result<u32, StoreError>`, `pub fn apply_shadow_batch(&self, ns: &str, generation: u32, control: &mut Control, commits: &[…]) -> Result<(), StoreError>` (writes `STATE` of that generation only, no view, no log), `pub fn join_into_shadow(&self, ns: &str, generation: u32, entries: impl Iterator<Item = (RecordId, StampedRecord)>) -> Result<(), StoreError>`.
   - `pub fn swap_in(&self, ns: &str, generation: u32, control: &Control, applied: BTreeMap<WriterKey, (u64, u64, Cid)>) -> Result<(), StoreError>`: one transaction. It makes `generation` current. The old generation is deleted afterwards in batches.
   - `pub fn reconcile_view(&self, ns: &str, max: usize) -> Result<usize, StoreError>`: compares `STATE` (current) with `RECORDS` by id and writes up to `max` differing records per call, logging them. Returns how many it wrote. 0 means done.
@@ -142,6 +142,7 @@
   - `late_control_asks_for_a_rebuild_and_changes_nothing`: `NeedsRebuild`, and `records(ns)` and `change_count(ns)` are unchanged.
   - `a_shadow_is_invisible_until_swapped`: during `apply_shadow_batch`, `records(ns)` stays the old. After `swap_in` and `reconcile_view` until it returns 0, it equals the shadow's state, and the change log lists only the ids that differed.
   - `a_stray_shadow_is_dropped_at_open`.
+  - `a_damaged_entry_is_reported_not_applied`: overwrite one `STATE` entry with junk bytes. A batch touching that id returns `Damaged { id }`, and `records(ns)` and `change_count(ns)` are unchanged.
   - `joined_leaves_update_the_view`: `join_state` of an entry with a newer field changes the record and logs it; an older one changes nothing.
   - `memory_stays_bounded` (`#[ignore]`, run by hand in Task 7): 300 000 ops applied; peak resident memory under 300 MB where `/proc` tells it.
 - [ ] **Step 2: Run** `cargo test --release -p vork-store --test merge`. Expected: does not compile.
@@ -194,12 +195,16 @@
 
     It never runs for a lazily held library: there it sets nothing and leaves `advance_lazy` to bring a newer checkpoint (§12).
   - Where a rebuild needs history before the checkpoint that isn't held, `set_needs_history(ns, true)` and the view stays. Sync clears it after fetching the history and calls `rebuild(d, ns, false)`.
+  - Repair:
+    - `BatchOutcome::Damaged` makes vorkd log `"<ns>: damaged state at <id>, rebuilding"` and call `rebuild(d, ns, false)` (or `true` when the chains aren't whole).
+    - A new request `Request::LibraryRepair { ns }` (libvork) and the CLI `vork-storage library repair LIB` do the same on demand, answering when the swap is done.
   - The upgrade: at start, a library with no `merge_meta` gets `rebuild(d, ns, true)` (or `false` with no usable checkpoint). This happens before its first sync round and one library at a time (the `merging` turns). Apps meanwhile read the old view.
 
 - [ ] **Step 1: Write the failing tests** (vork-store, engine level):
   - `upgrade_builds_from_a_checkpoint_and_commits`: a store with only `RECORDS` (as today) plus a checkpoint plus 50 commits since; after a shadow build from both and a swap, `records(ns)` equals `State` of the full history. The change log lists only the 50 commits' ids.
   - `rebuild_with_missing_history_keeps_the_view`: `set_needs_history(true)` leaves `records(ns)` and `generation` untouched.
-- [ ] **Step 2: Run** `cargo test --release -p vork-store --test merge upgrade rebuild`. Expected: FAIL.
+  - `repair_rebuilds_a_damaged_library` (vork-store): after junk in one `STATE` entry, a shadow build from the chains plus a swap gives `records(ns)` equal to `State` of the history, and the junk entry is gone.
+- [ ] **Step 2: Run** `cargo test --release -p vork-store --test merge upgrade rebuild repair`. Expected: FAIL.
 - [ ] **Step 3: Implement** `rebuild`, the start-up upgrade, and switch `sync_ns`, `verify_checkpoint` and `restore_own` from `e.state = None` to `rebuild`.
 - [ ] **Step 4: Run** `cargo test --release --lib --bins --tests`. Expected: all pass.
 - [ ] **Step 5: Commit** `vorkd: rebuilds and the upgrade build a shadow and swap it in (ADR-0042)`.
@@ -215,11 +220,16 @@
 - Produces:
   - `save_checkpoint` streams `for_each_state` into `Checkpoint::save_streamed` after `prune_state` with the frontier's reach. Only a whole library (not lazy) does this, as today.
   - `install_checkpoint` (non-lazy) builds a shadow from the checkpoint and swaps it in. For a lazy library it joins `for_each_present` into `STATE` with `join_state`.
+  - A check against other nodes, in `startup.rs`: `pub fn checkpoints_disagree(own: &Checkpoint, theirs: &Checkpoint) -> bool`. It is true when both have the same frontier and different roots. When vorkd fetches a peer's checkpoint (`install_checkpoint`, `advance_lazy`) and it disagrees with the node's own checkpoint at that frontier, vorkd:
+    - logs `"<ns>: checkpoint differs from <peer>, rebuilding"`;
+    - rebuilds once from the chains;
+    - and, if its new checkpoint still differs, logs `"<ns>: still differs from <peer> after a rebuild"` and does not rebuild again for that peer and frontier (kept in memory, so a restart may check once more).
   - `fetch_paths`, `fill_lazy` and `advance_lazy` join the newly present leaves with `join_state` instead of dropping the state.
 
 - [ ] **Step 1: Write the failing tests:**
   - `checkpoint_from_state_matches_the_old_one`: for a history applied with `apply_batch`, `for_each_state` into `save_streamed` gives the same encoded checkpoint as `Checkpoint::save(State::build(...))` after the same pruning.
   - `late_leaves_join_without_losing_newer_fields`: a record changed by a commit, then its older leaf joined, keeps the commit's fields.
+  - In `startup.rs`: `checkpoints_disagree` is true for the same frontier with different roots, and false for the same root or for different frontiers.
 - [ ] **Step 2: Run** `cargo test --release -p vork-store --test merge checkpoint late_leaves`. Expected: FAIL.
 - [ ] **Step 3: Implement** the vorkd changes above.
 - [ ] **Step 4: Run** `cargo test --release --lib --bins --tests`. Expected: all pass.
