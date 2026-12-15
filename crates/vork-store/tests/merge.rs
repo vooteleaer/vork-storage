@@ -528,7 +528,7 @@ fn upgrade_builds_from_a_checkpoint_and_commits() {
     }
     assert_eq!(st.records("lib").unwrap(), checkpoint.records(), "the shadow is not visible");
     let accepted = BTreeMap::from([(WRITER, (3, T0 + 1))]);
-    let swap = vork_store::Swap { applied: applied_points(&all), accepted: accepted.clone(), from_start: true, replayed: false, keep_view: false, needs_history: false, refresh_held: false };
+    let swap = vork_store::Swap { applied: applied_points(&all), accepted: accepted.clone(), from_start: true, replayed: false, keep_view: false, needs_history: false, refresh_held: false, whole: true };
     st.swap_in_as("lib", generation, &control, swap).unwrap();
     let meta = st.merge_meta("lib").unwrap().unwrap();
     assert_eq!((meta.generation, meta.building), (generation, None));

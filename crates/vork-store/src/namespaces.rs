@@ -33,8 +33,12 @@ const NS_KEEP_MODE: TableDefinition<&str, u8> = TableDefinition::new("ns_keep_mo
 /// and may release when it no longer is.
 const NS_KEPT: TableDefinition<&[u8], &[u8]> = TableDefinition::new("ns_kept");
 /// Library name → 1 if this node holds only the part of its state it
-/// fetched on demand (a lazy member, ADR-0018).
+/// fetched on demand (a lazy member, ADR-0018); 2 while it is being made
+/// whole ([`SlabStore::begin_whole`]): not lazy to the code making it so,
+/// lazy still until a whole state is swapped in.
 const NS_LAZY: TableDefinition<&str, u8> = TableDefinition::new("ns_lazy");
+/// [`NS_LAZY`]'s value for a library being made whole.
+const BECOMING_WHOLE: u8 = 2;
 
 pub(crate) fn open_tables(w: &redb::WriteTransaction) -> Result<(), StoreError> {
     w.open_table(NS_INFO)?;
@@ -48,7 +52,26 @@ pub(crate) fn open_tables(w: &redb::WriteTransaction) -> Result<(), StoreError> 
     w.open_table(NS_CHECKPOINT_PUBLISHED)?;
     w.open_table(NS_KEEP_MODE)?;
     w.open_table(NS_KEPT)?;
-    w.open_table(NS_LAZY)?;
+    // A library left being made whole (a crash before its whole state was
+    // swapped in) is lazy again: its state is the lazy one.
+    let mut lazy = w.open_table(NS_LAZY)?;
+    let becoming: Vec<String> = lazy
+        .iter()?
+        .filter_map(|e| e.ok().filter(|(_, v)| v.value() == BECOMING_WHOLE).map(|(k, _)| k.value().to_string()))
+        .collect();
+    for ns in becoming {
+        lazy.insert(ns.as_str(), 1)?;
+    }
+    Ok(())
+}
+
+/// In write transaction `w` (the swap of a whole state into library `ns`):
+/// a library being made whole is whole from this transaction on.
+pub(crate) fn finish_whole(w: &redb::WriteTransaction, ns: &str) -> Result<(), StoreError> {
+    let mut lazy = w.open_table(NS_LAZY)?;
+    if lazy.get(ns)?.is_some_and(|v| v.value() == BECOMING_WHOLE) {
+        lazy.insert(ns, 0)?;
+    }
     Ok(())
 }
 
@@ -157,6 +180,25 @@ impl SlabStore {
     pub fn ns_lazy(&self, name: &str) -> Result<bool, StoreError> {
         let r = self.db.begin_read()?;
         Ok(r.open_table(NS_LAZY)?.get(name)?.is_some_and(|v| v.value() == 1))
+    }
+
+    /// Starts making lazily held library `name` whole: [`Self::ns_lazy`]
+    /// answers false from here, but it is whole only once a whole state is
+    /// swapped in ([`crate::Swap::whole`], in the swap's transaction).
+    /// Until then [`Self::ns_becoming_whole`] says so, and a restart finds it
+    /// lazy again (ADR-0042: a partial state is never taken for a whole one).
+    pub fn begin_whole(&self, name: &str) -> Result<(), StoreError> {
+        let w = self.write()?;
+        w.open_table(NS_LAZY)?.insert(name, BECOMING_WHOLE)?;
+        w.commit()?;
+        Ok(())
+    }
+
+    /// Whether library `name` is being made whole ([`Self::begin_whole`]),
+    /// its whole state not swapped in yet.
+    pub fn ns_becoming_whole(&self, name: &str) -> Result<bool, StoreError> {
+        let r = self.db.begin_read()?;
+        Ok(r.open_table(NS_LAZY)?.get(name)?.is_some_and(|v| v.value() == BECOMING_WHOLE))
     }
 
     pub fn set_ns_lazy(&self, name: &str, lazy: bool) -> Result<(), StoreError> {

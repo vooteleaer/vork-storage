@@ -4866,7 +4866,7 @@ async fn hold_records_if_small(d: &Daemon, ns: &str) -> Result<(), String> {
         }
         return Ok(());
     }
-    d.store.set_ns_lazy(ns, false).map_err(|e| e.to_string())?;
+    begin_holding_whole(d, ns)?;
     let link = match d.store.ns_peers(ns).map_err(|e| e.to_string())?.first() {
         Some(p) => d.link_to(p).await.ok().map(|l| (*p, l)),
         None => None,
@@ -4889,6 +4889,16 @@ async fn hold_records_if_small(d: &Daemon, ns: &str) -> Result<(), String> {
     );
     d.ns_wake.notify_one();
     Ok(())
+}
+
+/// The first step of making lazily held library `ns` whole: from here its
+/// checkpoint is installed as a whole library's, its state built aside from
+/// the checkpoint's whole tree and swapped in.
+/// It is whole only from that swap on (in the swap's transaction): until
+/// then it isn't checkpointed, and a restart finds it lazy again (review
+/// C1: a crash in between left a partial state taken for a whole one).
+fn begin_holding_whole(d: &Daemon, ns: &str) -> Result<(), String> {
+    d.store.begin_whole(ns).map_err(|e| e.to_string())
 }
 
 /// This node's `vork.node` address.
@@ -6195,7 +6205,7 @@ async fn hold_whole(d: &Daemon, ns: &str) -> Result<(), String> {
     let Some(file) = d.store.ns_checkpoint(ns).map_err(|e| e.to_string())? else {
         return Err(format!("{ns} has no checkpoint here yet: try again after it's synced"));
     };
-    d.store.set_ns_lazy(ns, false).map_err(|e| e.to_string())?;
+    begin_holding_whole(d, ns)?;
     let mut last = "no peers known".to_string();
     for peer in d.store.ns_peers(ns).map_err(|e| e.to_string())? {
         let link = match d.link_to(&peer).await {
@@ -8418,6 +8428,9 @@ fn build(d: &Daemon, ns: &str, arc: &Mutex<NsCache>, turn: &mut startup::Turn<'_
         // records' view follows them (the rest of the view stays).
         refresh_held,
         needs_history: walk.partial,
+        // A whole library's state (the checkpoint's whole tree, or every
+        // chain): a library being made whole is whole from this swap.
+        whole: !lazy && !walk.partial,
     };
     d.store.swap_in_as(ns, generation, &control, swap).map_err(|e| e.to_string())?;
     {
@@ -9246,6 +9259,9 @@ fn merge(d: &Daemon, ns: &str, own_only: bool) -> Result<vork_core::ops::Merged,
     // creator's whole chain was then walked a commit at a time (music,
     // 18,747 versions, on a tablet: hours at 0 records, 2026-11-28).
     let seeking = d.ns_seeking.lock().unwrap().contains(ns);
+    // Being made whole, its whole state not swapped in yet: its state is
+    // still a lazily held library's, partial (review C1).
+    let becoming_whole = d.store.ns_becoming_whole(ns).map_err(|e| e.to_string())?;
     // A checkpoint takes a while on a big library: an own write waiting
     // goes first (ADR-0042 §14), as between batches; what it applied is in
     // the frontier read below.
@@ -9255,7 +9271,7 @@ fn merge(d: &Daemon, ns: &str, own_only: bool) -> Result<vork_core::ops::Merged,
         let usable_checkpoint = has_checkpoint && !e.checkpoint_unusable;
         let lazy_first = lazy && startup::lazy_checkpoints(usable_checkpoint, e.from_start, e.since_checkpoint, seeking);
         let due = e.since_checkpoint >= CHECKPOINT_EVERY || e.ops_since_checkpoint >= CHECKPOINT_OPS;
-        if !own_only && !e.rebuild_due && e.asked.is_none() && (due || lazy_first) && !held_back && e.gaps.is_empty() && (!lazy || lazy_first) && !needs_history(d)? {
+        if !own_only && !e.rebuild_due && e.asked.is_none() && (due || lazy_first) && !held_back && e.gaps.is_empty() && (!lazy || lazy_first) && !becoming_whole && !needs_history(d)? {
             e.since_checkpoint = 0;
             e.ops_since_checkpoint = 0;
             let frontier: Vec<Frontier> =
@@ -12076,6 +12092,108 @@ mod merge_tests {
         test_hooks::BEFORE_CHECKPOINT_SET.with(|h| *h.borrow_mut() = None);
         assert!(seen.get());
         assert_eq!(d.store.ns_checkpoint("lib").unwrap(), Some(file));
+    }
+
+    /// A lazily held library whose state lacks the records of one of its
+    /// checkpoint's leaves (the leaf isn't here): the library's checkpoint,
+    /// and every foreign record ID the checkpoint holds.
+    async fn partly_held(d: &Daemon) -> (FileRef, Vec<RecordId>) {
+        let seed = [0x42; 32];
+        checkpointed(d, seed, 5, 10).await;
+        let ids: Vec<RecordId> = (1..=5u64).flat_map(|seq| (0..10).map(move |i| foreign_id(seq * 10 + i))).collect();
+        let file = d.store.ns_checkpoint("lib").unwrap().unwrap();
+        let cp = local_checkpoint(d, "lib").unwrap().unwrap().unwrap();
+        let root = cp.state.unwrap();
+        let nodes = prolly::nodes(&*d.store, &root).unwrap();
+        assert!(nodes.len() > 2, "a tree of more than one leaf");
+        assert!(d.store.remove(&nodes.last().unwrap().0).unwrap());
+        d.store.set_ns_lazy("lib", true).unwrap();
+        assert_eq!(repair(d, "lib").unwrap(), Rebuilt::Built);
+        let unheld = ids.iter().filter(|id| d.store.state_record("lib", id).unwrap().is_none()).count();
+        assert!(unheld > 0, "the state lacks the records of the leaf not here");
+        (file, ids)
+    }
+
+    /// The records of `ids` the library's checkpoint lacks, if it isn't
+    /// `old` (that one holds them all, some in a leaf not here).
+    fn checkpoint_lacks(d: &Daemon, old: &FileRef, ids: &[RecordId]) -> Vec<RecordId> {
+        let file = d.store.ns_checkpoint("lib").unwrap().unwrap();
+        if file == *old {
+            return Vec::new();
+        }
+        let cp = local_checkpoint(d, "lib").unwrap().unwrap().unwrap();
+        let mut held = std::collections::BTreeSet::new();
+        cp.for_each(&*d.store, |id, _| {
+            held.insert(id);
+        })
+        .unwrap();
+        ids.iter().filter(|id| !held.contains(*id)).copied().collect()
+    }
+
+    /// A checkpoint is due on the next merge (a commit fetched, the count
+    /// past `CHECKPOINT_EVERY`).
+    async fn checkpoint_due(d: &Daemon) {
+        fetched(d, "lib", [0x42; 32], vec![vec![Op::Set(foreign_id(900), "v".into(), Value::Str("since".into()))]], 0).await;
+        let arc = ns_entry(d, "lib");
+        if arc.lock().unwrap().control.is_none() {
+            let mut turn = d.merging.enter("lib");
+            load_merge(d, "lib", &arc, &mut turn).unwrap();
+        }
+        arc.lock().unwrap().since_checkpoint = CHECKPOINT_EVERY;
+    }
+
+    /// Review C1: a lazily held library being made whole (`hold_whole`,
+    /// `hold_records_if_small`), its whole state not built and swapped in
+    /// yet, isn't checkpointed: its partial state would be taken for a
+    /// whole library's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_library_becoming_whole_is_not_checkpointed_before_its_state_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = test_daemon(dir.path()).await;
+        let (old, ids) = partly_held(&d).await;
+        begin_holding_whole(&d, "lib").unwrap();
+        checkpoint_due(&d).await;
+        materialize(&d, "lib").unwrap();
+        let lacks = checkpoint_lacks(&d, &old, &ids);
+        assert!(lacks.is_empty(), "a checkpoint without {} record(s) not held", lacks.len());
+    }
+
+    /// Review C1: a crash while a lazily held library is made whole (after
+    /// its first step, before its whole state is swapped in) leaves it lazy:
+    /// its partial state is never checkpointed as a whole library's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_crash_while_becoming_whole_leaves_the_library_lazy() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = test_daemon(dir.path()).await;
+        let (old, ids) = partly_held(&d).await;
+        begin_holding_whole(&d, "lib").unwrap();
+        // Killed here: the install never comes.
+        drop(d);
+        let d = test_daemon(dir.path()).await;
+        checkpoint_due(&d).await;
+        materialize(&d, "lib").unwrap();
+        let lacks = checkpoint_lacks(&d, &old, &ids);
+        assert!(lacks.is_empty(), "a checkpoint without {} record(s) not held", lacks.len());
+        assert!(d.store.ns_lazy("lib").unwrap(), "lazy again after the restart");
+    }
+
+    /// A lazily held library made whole: whole from the swap of the state
+    /// built from its checkpoint's whole tree, and still whole after a
+    /// restart.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_library_is_whole_once_its_whole_state_is_swapped_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = test_daemon(dir.path()).await;
+        checkpointed(&d, [0x42; 32], 5, 10).await;
+        d.store.set_ns_lazy("lib", true).unwrap();
+        let cp = local_checkpoint(&d, "lib").unwrap().unwrap().unwrap();
+        begin_holding_whole(&d, "lib").unwrap();
+        take_checkpoint(&d, "lib", &cp, None).unwrap();
+        assert!(!d.store.ns_lazy("lib").unwrap());
+        drop(d);
+        let d = test_daemon(dir.path()).await;
+        assert!(!d.store.ns_lazy("lib").unwrap(), "whole after a restart");
+        assert!(d.store.get_record("lib", &foreign_id(10)).unwrap().is_some());
     }
 
     /// Held spans kept while a catch-up wasn't clean go at the next clean

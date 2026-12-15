@@ -95,6 +95,10 @@ pub struct Swap {
     /// The library still lacks the history before its checkpoint (see
     /// [`MergeMeta::needs_history`]): false, the rebuild that waited for it.
     pub needs_history: bool,
+    /// The state is a whole library's (built from a checkpoint's whole tree
+    /// or the chains, not partial): a library being made whole
+    /// ([`SlabStore::begin_whole`]) is whole from this swap on.
+    pub whole: bool,
 }
 
 /// What [`SlabStore::apply_batch`] did.
@@ -647,6 +651,9 @@ impl SlabStore {
             meta.public.from_start = set.from_start;
             meta.public.replayed = set.replayed;
             meta.public.needs_history = set.needs_history;
+            if set.whole {
+                crate::namespaces::finish_whole(&w, ns)?;
+            }
         }
         write_meta(&w, ns, &meta)?;
         w.commit()?;
