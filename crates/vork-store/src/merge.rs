@@ -66,6 +66,11 @@ pub struct MergeMeta {
     /// A lazily held library's state was replayed from the chains here
     /// once, to learn whether it is whole (set by the caller).
     pub replayed: bool,
+    /// Each writer's last accepted commit (seq of the applied point it
+    /// belongs to, its time), where a rebuild found it: what the next commit
+    /// is checked against. Only this node's (checkpoints don't carry it);
+    /// set by the caller.
+    pub accepted: BTreeMap<WriterKey, (u64, u64)>,
 }
 
 /// What [`SlabStore::apply_batch`] did.
@@ -104,13 +109,14 @@ enum Walk {
     From(Option<RecordId>),
 }
 
-const META_VERSION: u8 = 3;
+const META_VERSION: u8 = 4;
 
 impl Meta {
     /// ```text
     /// 2 | creator? (flag, 32) | generation u32 | building? (flag, u32) | needs_history u8
     ///   | from_start u8 (from version 2) | replayed u8 (from version 3) | ignored_data u64 | building_ignored u64 | walk (0 idle | 1 from start | 2, id 16)
-    ///   | applied: count u32, { writer 32, seq u64, time u64, cid 33 }… | control (rest)
+    ///   | applied: count u32, { writer 32, seq u64, time u64, cid 33 }…
+    ///   | accepted (from version 4): count u32, { writer 32, seq u64, time u64 }… | control (rest)
     /// ```
     fn encode(&self) -> Vec<u8> {
         let m = &self.public;
@@ -144,6 +150,12 @@ impl Meta {
             out.extend_from_slice(&seq.to_be_bytes());
             out.extend_from_slice(&time.to_be_bytes());
             out.extend_from_slice(cid.as_bytes());
+        }
+        out.extend_from_slice(&(m.accepted.len() as u32).to_be_bytes());
+        for (w, (seq, time)) in &m.accepted {
+            out.extend_from_slice(w);
+            out.extend_from_slice(&seq.to_be_bytes());
+            out.extend_from_slice(&time.to_be_bytes());
         }
         out.extend_from_slice(&m.control);
         out
@@ -190,6 +202,15 @@ impl Meta {
             let time = u64::from_be_bytes(take(8)?.try_into().ok()?);
             let cid = Cid::from_bytes(take(33)?.try_into().ok()?)?;
             meta.public.applied.insert(w, (seq, time, cid));
+        }
+        if version >= 4 {
+            let n = u32::from_be_bytes(take(4)?.try_into().ok()?);
+            for _ in 0..n {
+                let w: WriterKey = take(32)?.try_into().ok()?;
+                let seq = u64::from_be_bytes(take(8)?.try_into().ok()?);
+                let time = u64::from_be_bytes(take(8)?.try_into().ok()?);
+                meta.public.accepted.insert(w, (seq, time));
+            }
         }
         meta.public.control = r.to_vec();
         Some(meta)
@@ -773,6 +794,16 @@ impl SlabStore {
         let w = self.write()?;
         let mut meta = meta_in(&w, ns)?.unwrap_or_default();
         meta.public.replayed = v;
+        write_meta(&w, ns, &meta)?;
+        w.commit()?;
+        Ok(())
+    }
+
+    /// Sets library `ns`'s last accepted commit times (see [`MergeMeta::accepted`]).
+    pub fn set_accepted(&self, ns: &str, accepted: BTreeMap<WriterKey, (u64, u64)>) -> Result<(), StoreError> {
+        let w = self.write()?;
+        let mut meta = meta_in(&w, ns)?.unwrap_or_default();
+        meta.public.accepted = accepted;
         write_meta(&w, ns, &meta)?;
         w.commit()?;
         Ok(())

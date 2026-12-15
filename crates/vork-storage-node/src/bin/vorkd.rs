@@ -6991,7 +6991,7 @@ async fn write_ops(d: &Daemon, ns: &str, mut ops: Vec<Op>) -> Result<u64, String
         let control_after = ns_entry_get(d, ns)
             .and_then(|e| e.lock().unwrap().control.as_ref().and_then(|c| c.control().last().map(|(s, _)| s.0 + 1)))
             .unwrap_or(0);
-        applied_after(d, ns).max(control_after)
+        applied_after(d, ns).max(control_after).min(stamp_limit())
     };
     // Only a change to keep tags or rules, or a deletion, can change what's
     // kept: own new content is kept anyway (deciding it read every record on
@@ -7372,6 +7372,10 @@ struct NsCache {
     /// How far each writer's chain is applied (sequence number, commit time,
     /// commit), as in the merge meta.
     applied: HashMap<[u8; 32], (u64, u64, Cid)>,
+    /// Each writer's last accepted commit (seq of the applied point, time)
+    /// where a rebuild passed over misdated commits, as in the merge meta:
+    /// see [`last_time`].
+    accepted: HashMap<[u8; 32], (u64, u64)>,
     /// How far other writers' chains were read past their applied point
     /// (by any merge's walk) with their control operations in `control`
     /// (sequence number, commit): an own write reads each commit for its
@@ -7557,9 +7561,28 @@ fn damaged(e: &vork_store::StoreError) -> Option<RecordId> {
 }
 
 /// The time after every commit applied in `ns` (0 if none): a new commit
-/// is never stamped before it (a hybrid logical clock, ADR-0017).
+/// is never stamped before it (a hybrid logical clock, ADR-0017). Each
+/// writer's counts by [`last_time`] (not a misdated commit's), and never
+/// more than a day ahead of this node's clock: a commit stamped later is
+/// dropped by every node.
 fn applied_after(d: &Daemon, ns: &str) -> u64 {
-    d.store.merge_meta(ns).ok().flatten().and_then(|m| m.applied.values().map(|(_, t, _)| t + 1).max()).unwrap_or(0)
+    let after = d.store.merge_meta(ns).ok().flatten().and_then(|m| m.applied.iter().map(|(w, a)| last_time(a, m.accepted.get(w)) + 1).max()).unwrap_or(0);
+    after.min(stamp_limit())
+}
+
+/// The latest time a new commit may be stamped with: later, every node
+/// drops it (`ops::accepted`).
+fn stamp_limit() -> u64 {
+    now_ms() + MAX_CLOCK_AHEAD_MS
+}
+
+/// The time a writer's next commit is checked against (misdated if before
+/// it): its applied point's, unless a rebuild passed over misdated commits
+/// at that point; then its last accepted commit's, as `ops::accepted`
+/// checks it. The applied point itself (the checkpoint frontier) keeps
+/// the last commit's own time, as every node has it.
+fn last_time(applied: &(u64, u64, Cid), accepted: Option<&(u64, u64)>) -> u64 {
+    accepted.filter(|(seq, _)| *seq == applied.0).map_or(applied.1, |(_, t)| *t)
 }
 
 /// First use of library `ns` in this process: its control part and applied
@@ -7600,6 +7623,7 @@ fn load_merge(d: &Daemon, ns: &str, arc: &Mutex<NsCache>) -> Result<(), String> 
         e.control = Some(control);
         e.scanned.clear();
         e.applied = meta.applied.into_iter().collect();
+        e.accepted = meta.accepted.into_iter().collect();
         e.from_start = meta.from_start;
         // A swap a crash interrupted is brought in line.
         e.reconcile = true;
@@ -7670,6 +7694,8 @@ fn reset_from_checkpoint(d: &Daemon, ns: &str, arc: &Mutex<NsCache>, cp: &Checkp
     // never claims it is).
     d.store.set_from_start(ns, false).map_err(|e| e.to_string())?;
     d.store.set_replayed(ns, false).map_err(|e| e.to_string())?;
+    // (The frontier's times are the last commits' own: no accepted times.)
+    d.store.set_accepted(ns, Default::default()).map_err(|e| e.to_string())?;
     if lazy {
         d.store.swap_in_keeping_view(ns, generation, &control, applied.clone()).map_err(|e| e.to_string())?;
     } else {
@@ -7680,6 +7706,7 @@ fn reset_from_checkpoint(d: &Daemon, ns: &str, arc: &Mutex<NsCache>, cp: &Checkp
         e.control = Some(control);
         e.scanned.clear();
         e.applied = applied.into_iter().collect();
+        e.accepted.clear();
         e.since_checkpoint = 0;
         e.ops_since_checkpoint = 0;
         e.from_start = false;
@@ -7731,13 +7758,13 @@ fn rebuild(d: &Daemon, ns: &str, arc: &Mutex<NsCache>) -> Result<(), String> {
     let complete: Vec<(&[u8; 32], &Vec<Walked>)> = chains.iter().filter(|(w, _)| !gaps.contains(*w)).collect();
     let mut control_ops = Vec::new();
     let mut commits: Vec<([u8; 32], Arc<WriterCommit>, Cid)> = Vec::new();
-    // Each writer's applied point: its last commit (the ones left out are
-    // passed over for good, as before), at the time of its last accepted
-    // one. The time is what the next commit is checked against: the last
-    // accepted one's, as `accepted` checks it. A misdated last commit's
-    // would make every later commit of its writer look misdated (a rebuild
-    // each time), and stamp own writes after it (dropped everywhere).
+    // Each writer's applied point: its last commit, at its own time (the
+    // ones left out are passed over for good), as every node has it in its
+    // checkpoint frontier. Beside it, where they differ, the last accepted
+    // commit's time: the next commit is checked against that, as
+    // `accepted` checks it (see `last_time`).
     let mut applied: std::collections::BTreeMap<[u8; 32], (u64, u64, Cid)> = std::collections::BTreeMap::new();
+    let mut accepted_at: std::collections::BTreeMap<[u8; 32], (u64, u64)> = std::collections::BTreeMap::new();
     for (w, chain) in &complete {
         // The commits that count, by the rule every node keeps (`accepted`).
         let dated: Vec<WriterCommit> = chain.iter().map(|(seq, _, c)| WriterCommit { seq: *seq, time_ms: c.time_ms, ops: Vec::new() }).collect();
@@ -7748,8 +7775,11 @@ fn rebuild(d: &Daemon, ns: &str, arc: &Mutex<NsCache>) -> Result<(), String> {
             control_ops.extend(c.ops.iter().enumerate().filter(|(_, op)| ops::is_control(op)).map(|(i, op)| ((c.time_ms, **w, *seq, i as u32), op.clone())));
             commits.push((**w, c.clone(), *cid));
         }
-        if let Some((seq, cid, _)) = chain.last() {
-            applied.insert(**w, (*seq, last_time, *cid));
+        if let Some((seq, cid, c)) = chain.last() {
+            applied.insert(**w, (*seq, c.time_ms, *cid));
+            if last_time != c.time_ms {
+                accepted_at.insert(**w, (*seq, last_time));
+            }
         }
     }
     let mut control = Control::new(&addr.writer, control_ops, None);
@@ -7767,7 +7797,11 @@ fn rebuild(d: &Daemon, ns: &str, arc: &Mutex<NsCache>) -> Result<(), String> {
     // Not whole until the swap: false before it, true (if so) only after,
     // so a crash between never claims a state whole that isn't.
     d.store.set_from_start(ns, false).map_err(|e| e.to_string())?;
+    // The same for the accepted times: none until the swap (a crash between
+    // falls back to the applied times, at worst one rebuild more).
+    d.store.set_accepted(ns, Default::default()).map_err(|e| e.to_string())?;
     d.store.swap_in(ns, generation, &control, applied.clone()).map_err(|e| e.to_string())?;
+    d.store.set_accepted(ns, accepted_at.clone()).map_err(|e| e.to_string())?;
     if from_start {
         d.store.set_from_start(ns, true).map_err(|e| e.to_string())?;
     }
@@ -7780,6 +7814,7 @@ fn rebuild(d: &Daemon, ns: &str, arc: &Mutex<NsCache>) -> Result<(), String> {
         e.scanned.clear();
         e.rebuild_due = false;
         e.applied = applied.into_iter().collect();
+        e.accepted = accepted_at.into_iter().collect();
         e.since_checkpoint += chains.values().map(Vec::len).sum::<usize>();
         e.ops_since_checkpoint += chains.values().flatten().map(|(_, _, c)| c.ops.len()).sum::<usize>();
         e.from_start = from_start;
@@ -7867,6 +7902,7 @@ fn catch_up(d: &Daemon, ns: &str, arc: &Mutex<NsCache>, turn: &mut startup::Turn
         let e = arc.lock().unwrap();
         (e.applied.clone(), e.scanned.clone(), e.control.clone().expect("loaded"))
     };
+    let accepted = arc.lock().unwrap().accepted.clone();
     let now = now_ms();
     let mut out = CaughtUp::default();
     let mut pending: Vec<Pending> = Vec::new();
@@ -7883,7 +7919,8 @@ fn catch_up(d: &Daemon, ns: &str, arc: &Mutex<NsCache>, turn: &mut startup::Turn
         // restart) reads each new commit once, in its turn (see
         // `control_scan_waits`); later writes read only what came since.
         let control_only = own_only && w != own;
-        let (mut done, last_time, at) = applied.get(&w).copied().unwrap_or((0, 0, Cid::of(b"")));
+        let (mut done, _, at) = applied.get(&w).copied().unwrap_or((0, 0, Cid::of(b"")));
+        let last_time = applied.get(&w).map_or(0, |a| last_time(a, accepted.get(&w)));
         let mut stop = applied.contains_key(&w).then_some(at);
         if control_only && let Some((seq, cid)) = scanned.get(&w).filter(|(seq, _)| *seq > done) {
             (done, stop) = (*seq, Some(*cid));
@@ -8323,7 +8360,7 @@ fn merge(d: &Daemon, ns: &str, own_only: bool) -> Result<vork_core::ops::Merged,
         let usable_checkpoint = has_checkpoint && !e.checkpoint_unusable;
         let lazy_first = lazy && startup::lazy_checkpoints(usable_checkpoint, e.from_start, e.since_checkpoint, seeking);
         let due = e.since_checkpoint >= CHECKPOINT_EVERY || e.ops_since_checkpoint >= CHECKPOINT_OPS;
-        if !own_only && (due || lazy_first) && !held_back && e.gaps.is_empty() && (!lazy || lazy_first) && !needs_history(d)? {
+        if !own_only && !e.rebuild_due && (due || lazy_first) && !held_back && e.gaps.is_empty() && (!lazy || lazy_first) && !needs_history(d)? {
             e.since_checkpoint = 0;
             e.ops_since_checkpoint = 0;
             let frontier: Vec<Frontier> =
@@ -10677,7 +10714,9 @@ mod merge_tests {
         assert_ne!(v, Some(Value::Str("ahead".into())), "the misdated commit doesn't count");
     }
 
-    /// After a rebuild that dropped a writer's misdated last commit, that
+    /// After a rebuild that dropped a writer's misdated last commit, its
+    /// applied point (the checkpoint frontier) is the last commit at its own
+    /// time, as before; the last accepted time is kept beside it, so that
     /// writer's next commit (dated normally) applies without another
     /// rebuild, and own writes aren't stamped after the misdated time.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -10692,11 +10731,13 @@ mod merge_tests {
         let one = d.store.merge_meta("lib").unwrap().unwrap().applied[&foreign].1;
         let ahead = now_ms() + 2 * MAX_CLOCK_AHEAD_MS;
         fetched(&d, "lib", seed, vec![set(2, "ahead")], ahead).await;
+        let head = d.store.writer_heads(&current_addr(&d, "lib").unwrap().ns_id()).unwrap().into_iter().find(|h| h.writer == foreign).unwrap().commit.0;
         let rebuilds = counts::get(&counts::REBUILDS);
         materialize(&d, "lib").unwrap();
         assert_eq!(counts::get(&counts::REBUILDS), rebuilds + 1, "the misdated commit rebuilt the library");
-        let a = d.store.merge_meta("lib").unwrap().unwrap().applied[&foreign];
-        assert_eq!((a.0, a.1), (2, one), "applied past the misdated commit, at the last accepted time");
+        let meta = d.store.merge_meta("lib").unwrap().unwrap();
+        assert_eq!(meta.applied[&foreign], (2, ahead, head), "the applied point is the last commit, at its own time, as before");
+        assert_eq!(meta.accepted.get(&foreign), Some(&(2, one)), "the last accepted time, kept beside it");
         assert!(d.store.get_record("lib", &foreign_id(2)).unwrap().is_none());
         fetched(&d, "lib", seed, vec![set(3, "three")], 0).await;
         materialize(&d, "lib").unwrap();
@@ -10707,6 +10748,72 @@ mod merge_tests {
         assert!(d.store.get_record("lib", &[0xe1; 16]).unwrap().is_some(), "the own write counts");
         let own = own_writer(&d, "lib").unwrap();
         assert!(d.store.merge_meta("lib").unwrap().unwrap().applied[&own].1 < ahead, "the own write isn't stamped after the misdated commit");
+    }
+
+    /// A checkpoint made after a rebuild that dropped a misdated last
+    /// commit is the one the in-memory path (`State::build`, frontier at
+    /// each chain's last commit and its time) makes for the same history,
+    /// byte for byte, and it checks against that history.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_checkpoint_after_a_misdated_commit_is_the_old_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = test_daemon(dir.path()).await;
+        let seed = [0x42; 32];
+        granted_writer(&d, seed).await;
+        let set = |n: u64, v: &str| vec![Op::Set(foreign_id(n), "v".into(), Value::Str(v.into()))];
+        fetched(&d, "lib", seed, vec![set(1, "one"), vec![Op::Delete(foreign_id(1))]], 0).await;
+        materialize(&d, "lib").unwrap();
+        fetched(&d, "lib", seed, vec![set(2, "ahead")], now_ms() + 2 * MAX_CLOCK_AHEAD_MS).await;
+        ns_entry(&d, "lib").lock().unwrap().since_checkpoint = CHECKPOINT_EVERY;
+        materialize(&d, "lib").unwrap();
+        let file = d.store.ns_checkpoint("lib").unwrap().expect("a checkpoint");
+        let made = manifest::read_all(&*d.store, &file).unwrap();
+        // The in-memory path, for the same history.
+        let addr = current_addr(&d, "lib").unwrap();
+        let (_, _, walked) = chains(&d, "lib", true).unwrap();
+        let frontier: Vec<Frontier> = walked
+            .iter()
+            .map(|(w, c)| {
+                let (seq, cid, wc) = c.last().unwrap();
+                Frontier { writer: *w, seq: *seq, time_ms: wc.time_ms, commit: *cid }
+            })
+            .collect();
+        let plain: std::collections::BTreeMap<[u8; 32], Vec<WriterCommit>> =
+            walked.iter().map(|(w, c)| (*w, c.iter().map(|(_, _, wc)| (**wc).clone()).collect())).collect();
+        let state = State::build(&addr.writer, &plain, now_ms());
+        let mut pinned = vork_store::TrackedPinned::new(&d.store);
+        let old = Checkpoint::save(&mut pinned, &state_secret(&addr.read_key), &state, frontier).unwrap();
+        assert!(made == old.encode(), "the checkpoint differs from the in-memory path's");
+        let (ok, said) = verify_checkpoint(&d, "lib").unwrap();
+        assert!(ok, "{said}");
+    }
+
+    /// A control operation fetched with a stamp older than data applied (a
+    /// late one, which needs a rebuild) and nothing that affects this
+    /// node's write: the own write leaves the rebuild to the next merge.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_own_write_leaves_a_late_control_rebuild_to_the_next_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = test_daemon(dir.path()).await;
+        let (seed_a, seed_b) = ([0x42; 32], [0x43; 32]);
+        granted_writer(&d, seed_a).await;
+        let b = ChannelKey::from_secrets(seed_b, current_addr(&d, "lib").unwrap().read_key).writer();
+        write_ops(&d, "lib", vec![Op::Grant(b, vec![Right::Write])]).await.unwrap();
+        // Data ten minutes ahead (a clock ahead, within a day): applied.
+        let ahead = now_ms() + 10 * 60_000;
+        fetched(&d, "lib", seed_a, vec![vec![Op::Set(foreign_id(1), "v".into(), Value::Str("ahead".into()))]], ahead).await;
+        materialize(&d, "lib").unwrap();
+        // B's control, stamped now: older than that data.
+        fetched(&d, "lib", seed_b, vec![vec![Op::Node([7; 16])]], 0).await;
+        let rebuilds = counts::get(&counts::REBUILDS);
+        write_ops(&d, "lib", vec![Op::Set([0xe1; 16], "title".into(), Value::Str("mine".into()))]).await.unwrap();
+        assert_eq!(counts::get(&counts::REBUILDS), rebuilds, "the own write rebuilt");
+        assert!(ns_entry(&d, "lib").lock().unwrap().rebuild_due, "left for the next merge");
+        assert!(d.store.get_record("lib", &[0xe1; 16]).unwrap().is_some(), "the own write is in the view");
+        let merged = materialize(&d, "lib").unwrap();
+        assert_eq!(counts::get(&counts::REBUILDS), rebuilds + 1, "the next merge rebuilt");
+        assert_eq!(merged.nodes.get(&b), Some(&[7; 16]), "B's control counts after it");
+        assert!(d.store.get_record("lib", &[0xe1; 16]).unwrap().is_some());
     }
 
     /// How long own writes wait with many small commits of another writer

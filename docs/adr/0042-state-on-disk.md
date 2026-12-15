@@ -82,8 +82,6 @@ These came up in a builder's read of this document.
     - control comes before data.
 
     The quirk where a commit dated too far ahead is never applied stays too. Fixing it is a separate decision.
-
-    One correction (Claude, 2026-12-15): after a rebuild, a writer's applied point is its last commit (those left out are passed over, as before) at the time of its last *accepted* commit. Before, it took the last commit's own time even when that commit was misdated. The next commit is checked against that time, as `accepted()` checks it. With a misdated time, every later commit of the writer looked misdated (a rebuild each time), a commit `accepted()` drops could be applied incrementally, and own writes were stamped after a time a day or more ahead, so every node dropped them. A checkpoint's frontier differs from an older node's only in this case.
 11. **No half-built library is ever visible.**
     - A rebuild (5) and the upgrade (8) build the new `STATE` under a shadow key (`ns ‖ generation`). When the shadow is whole, one transaction swaps it in.
     - The view is then reconciled against it in batches, writing only the records that differ. Readers see the old view until then, and the change log lists only real differences.

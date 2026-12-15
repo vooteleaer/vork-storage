@@ -468,6 +468,28 @@ fn replayed_is_kept() {
     assert!(!st.merge_meta("lib").unwrap().unwrap().replayed);
 }
 
+/// Each writer's last accepted commit time, kept beside the applied points
+/// (this node's own; checkpoints don't carry it).
+#[test]
+fn accepted_times_are_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let commits = history(9, 20, 10, 3, T0);
+    let accepted: BTreeMap<WriterKey, (u64, u64)> = BTreeMap::from([(WRITER, (7, T0 + 5))]);
+    {
+        let st = store(dir.path());
+        let mut control = new_control();
+        apply_all(&st, "lib", &mut control, &commits);
+        assert!(st.merge_meta("lib").unwrap().unwrap().accepted.is_empty());
+        st.set_accepted("lib", accepted.clone()).unwrap();
+    }
+    let st = store(dir.path());
+    let meta = st.merge_meta("lib").unwrap().unwrap();
+    assert_eq!(meta.accepted, accepted);
+    assert_eq!(meta.applied, applied_points(&commits), "the rest of the meta is intact");
+    st.set_accepted("lib", BTreeMap::new()).unwrap();
+    assert!(st.merge_meta("lib").unwrap().unwrap().accepted.is_empty());
+}
+
 #[test]
 fn needs_history_is_kept() {
     let dir = tempfile::tempdir().unwrap();
