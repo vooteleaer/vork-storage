@@ -94,6 +94,16 @@ These came up in a builder's read of this document.
 14. **`STATE` and `NS_MERGE` are in the same redb database as the view and the change log,** so one transaction covers them. A batch is also bounded in time: it commits after ~250 ms of work, whatever its size, so chunk writes during sync and the user's own writes wait at most that long.
 15. **History replay (`rec history`, `--at VERSION`) is left as it is,** in memory and on demand. Making it bounded (one record's history from its operations) is later work. Channel namespaces (`ch-…`) are out of scope: their view is written from snapshots, not from a merge.
 
+## Repair (the user, 2026-12-15)
+
+The chains are the journal and `STATE` is derived from them, so repair is a rebuild (Decision 11's shadow and swap). It is started in three ways:
+
+- **A `STATE` entry that won't decode.** The batch changes nothing, and vorkd rebuilds the library.
+- **A peer's checkpoint that disagrees.** When a checkpoint fetched from a peer has the same frontier as the node's own checkpoint and a different root, one of them is wrong. vorkd rebuilds once from the chains. If its checkpoint still differs, it logs the difference and does not try again for that peer and frontier.
+- **By hand:** `vork-storage library repair LIB`.
+
+The index file itself is protected by redb's checksums and quick repair.
+
 ## Consequences
 - Memory is bounded by a batch, not by libraries. Start is instant. A change to one record costs reading and writing that record, not loading the library.
 - More disk: field stamps are stored (~60 bytes a field). For photos (23 000 records with ~100 fields) that is ~140 MB, against a 3.2 GB index on the phone.
