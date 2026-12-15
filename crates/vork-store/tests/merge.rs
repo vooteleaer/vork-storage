@@ -780,6 +780,30 @@ fn a_lazy_swap_brings_held_records_in_line() {
     assert_eq!(logged, Some(vec![id(1), id(3)]));
 }
 
+/// A lazily held library's view within a held leaf's span (its first to
+/// its last ID) shows only what the state has: a record the leaf lacks
+/// (deleted and pruned) goes; one outside every span stays.
+#[test]
+fn the_view_without_state_goes_within_held_spans() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = store(dir.path());
+    let ops = (1..=5).map(|n| Op::Set(id(n), "a".into(), Value::Int(n as i64))).collect();
+    let mut control = new_control();
+    apply_all(&st, "lib", &mut control, &[(CREATOR, Arc::new(WriterCommit { seq: 1, time_ms: T0, ops }), Cid::of(b"1"))]);
+    // A new generation holding records 1 and 3 only, the view kept.
+    let held: Vec<(RecordId, StampedRecord)> = [1, 3].iter().map(|n| (id(*n), st.state_record("lib", &id(*n)).unwrap().unwrap())).collect();
+    let generation = st.begin_shadow("lib").unwrap();
+    st.join_into_shadow("lib", generation, held.into_iter()).unwrap();
+    st.swap_in_as("lib", generation, &control, vork_store::Swap { keep_view: true, refresh_held: true, ..Default::default() }).unwrap();
+    while st.reconcile_view("lib", 1000).unwrap() > 0 {}
+    assert_eq!(st.records("lib").unwrap().len(), 5, "the view is kept");
+    let count = st.change_count("lib").unwrap();
+    let after = st.drop_view_without_state("lib", &[(id(1), id(3))]).unwrap();
+    let ids: Vec<RecordId> = st.records("lib").unwrap().iter().map(|r| r.id).collect();
+    assert_eq!(ids, vec![id(1), id(3), id(4), id(5)], "record 2 is gone, 4 and 5 (outside) stay");
+    assert_eq!(st.changes_since("lib", count).unwrap(), (after, Some(vec![id(2)])));
+}
+
 #[test]
 fn needs_history_is_kept() {
     let dir = tempfile::tempdir().unwrap();

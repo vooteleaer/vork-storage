@@ -108,6 +108,21 @@ impl Checkpoint {
         })
     }
 
+    /// [`Checkpoint::for_each_present`] a leaf at a time: `f` gets each
+    /// held leaf's records whole (a record whose ID falls between a leaf's
+    /// first and last isn't in the state).
+    pub fn for_each_present_leaf<S: Store>(&self, store: &S, mut f: impl FnMut(Vec<(RecordId, StampedRecord)>)) -> Result<(), TreeError<S::Error>> {
+        let Some(root) = &self.state else { return Ok(()) };
+        prolly::for_each_present_leaf(store, root, &mut |entries: Vec<(RecordId, Vec<u8>)>| {
+            let mut out = Vec::with_capacity(entries.len());
+            for (id, bytes) in entries {
+                out.push((id, StampedRecord::decode(&bytes).map_err(|_| TreeError::Corrupt("stamped record"))?));
+            }
+            f(out);
+            Ok(())
+        })
+    }
+
     fn reach(frontier: &[Frontier]) -> Vec<(WriterKey, u64, u64)> {
         frontier.iter().map(|f| (f.writer, f.seq, f.time_ms)).collect()
     }

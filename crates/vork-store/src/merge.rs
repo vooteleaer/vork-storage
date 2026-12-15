@@ -136,12 +136,12 @@ enum Walk {
     Held(Option<RecordId>),
 }
 
-const META_VERSION: u8 = 4;
+const META_VERSION: u8 = 5;
 
 impl Meta {
     /// ```text
     /// 2 | creator? (flag, 32) | generation u32 | building? (flag, u32) | needs_history u8
-    ///   | from_start u8 (from version 2) | replayed u8 (from version 3) | ignored_data u64 | building_ignored u64 | walk (0 idle | 1 from start | 2, id 16 | 3 held from start | 4, id 16)
+    ///   | from_start u8 (from version 2) | replayed u8 (from version 3) | ignored_data u64 | building_ignored u64 | walk (0 idle | 1 from start | 2, id 16 | 3 held from start, 4, id 16: from version 5)
     ///   | applied: count u32, { writer 32, seq u64, time u64, cid 33 }…
     ///   | accepted (from version 4): count u32, { writer 32, seq u64, time u64 }… | control (rest)
     /// ```
@@ -840,6 +840,48 @@ impl SlabStore {
             }
         }
         Ok(())
+    }
+
+    /// Drops from library `ns`'s view the records within `spans` (each a
+    /// held leaf's first and last ID, inclusive) that have no entry in its
+    /// state: a lazily held library's leaf is whole, so a record in its span
+    /// that it lacks isn't in the state (deleted, its tombstone pruned). The
+    /// records dropped are logged as one change; its change count after.
+    pub fn drop_view_without_state(&self, ns: &str, spans: &[(RecordId, RecordId)]) -> Result<u64, StoreError> {
+        let w = self.write()?;
+        let generation = meta_in(&w, ns)?.map_or(0, |m| m.public.generation);
+        let rp = ns_prefix(ns);
+        let mut stale = Vec::new();
+        {
+            let state = w.open_table(STATE)?;
+            let records = w.open_table(RECORDS)?;
+            for (lo, hi) in spans {
+                let (lo, hi) = ([rp.as_slice(), lo].concat(), [rp.as_slice(), hi].concat());
+                for e in records.range(lo.as_slice()..=hi.as_slice())? {
+                    let (k, _) = e?;
+                    let id: RecordId = k.value()[rp.len()..].try_into().map_err(|_| invalid(format!("library {ns} has a malformed view key")))?;
+                    if state.get(state_key(ns, generation, &id).as_slice())?.is_none() {
+                        stale.push(id);
+                    }
+                }
+            }
+        }
+        let mut changed = Vec::new();
+        {
+            let mut records = w.open_table(RECORDS)?;
+            let mut attrs = w.open_table(ATTRS)?;
+            for id in stale {
+                if db::write_view(&mut records, &mut attrs, ns, &id, None)? {
+                    changed.push(id);
+                }
+            }
+        }
+        if !changed.is_empty() {
+            db::note_namespace(&w, ns)?;
+        }
+        let count = log(&w, ns, &changed)?;
+        w.commit()?;
+        Ok(count)
     }
 
     /// Gives `f` library `ns`'s current state as an iterator, tombstones

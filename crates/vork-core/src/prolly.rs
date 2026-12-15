@@ -366,6 +366,32 @@ pub fn for_each_present<S: Store, const K: usize>(
     walk(store, root, true, &mut f)
 }
 
+/// The leaves held here under `root`, each whole and in key order: `f`
+/// gets a leaf's entries at a time (subtrees not held are skipped).
+pub fn for_each_present_leaf<S: Store, const K: usize>(
+    store: &S,
+    root: &Root,
+    f: &mut impl FnMut(Vec<([u8; K], Vec<u8>)>) -> Result<(), TreeError<S::Error>>,
+) -> Result<(), TreeError<S::Error>> {
+    let Some(ct) = store.get(&root.0).map_err(TreeError::Store)? else { return Ok(()) };
+    let pt = open(&root.0, &root.1, &ct).map_err(|_| TreeError::Corrupt("doesn't open"))?;
+    match decode_node(&pt).map_err(|_| TreeError::Corrupt("malformed"))? {
+        Node::Leaf(entries) => {
+            let mut out = Vec::with_capacity(entries.len());
+            for (k, v) in entries {
+                out.push((k.as_slice().try_into().map_err(|_| TreeError::Corrupt("key length"))?, v));
+            }
+            f(out)?;
+        }
+        Node::Internal(children) => {
+            for (_, c) in children {
+                for_each_present_leaf(store, &c, f)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn walk<S: Store, const K: usize>(
     store: &S,
     root: &Root,

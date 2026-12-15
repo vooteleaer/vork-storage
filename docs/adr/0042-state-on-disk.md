@@ -93,7 +93,16 @@ These came up in a builder's read of this document.
     - **Exception (Claude, 2026-12-15):** a lazily held library with no usable checkpoint has nothing newer to wait for. It replays its chains once, streamed in batches like any rebuild, and its meta then records that it did (`replayed`), so it doesn't replay again.
     - While a rebuild waits for the history, the state built from what's here (or the checkpoint alone) is swapped in with the view left as it is: a view never loses records that only the missing history would explain. The rebuild after the history arrives brings the view in line once.
 13. **A fetched leaf or a newer checkpoint is merged into a lazy library's `STATE` entry by entry, field by field, by stamp.** This is the CRDT join of two `StampedRecord`s and moves into the shared rules beside `apply`. Tombstones the checkpoint pruned may remain in a lazy library's `STATE`. They are invisible and cost a little disk.
-    - **Only where a join is the same state (Claude, 2026-12-15).** A join gives what one state made under both control parts would hold only when the control operations each side lacks are no older than the other side's data. Otherwise (a late revoke, or a library waiting for a newer checkpoint because of one), the newer checkpoint's leaves held here become the state alone, built aside and swapped in. The view of those records is brought in line with them; the view of records whose leaves aren't held stays as it is.
+    - **Only where a join is the same state (Claude, 2026-12-15).** A newer checkpoint joins a lazy library's state only when two things hold:
+      - the library has applied every writer's commits up to the checkpoint's frontier, since a commit in between may have deleted a record whose tombstone the checkpoint pruned, and its leaves can't say so;
+      - the control operations each side lacks are no older than the other side's data.
+
+      Otherwise (behind the frontier, a late revoke, or a library waiting for a newer checkpoint), the newer checkpoint's leaves held here become the state alone, built aside and swapped in. The view then changes in two ways:
+      - The records in those leaves are brought in line with them.
+      - A record whose ID falls between a held leaf's first and last ID but which the leaf lacks leaves the view.
+
+      What stays as it was is the view of records outside every held leaf's span. That includes a record deleted and pruned whose ID falls between two leaves. It goes once a commit touches it or its leaf is fetched; until then it may show a record the checkpoint no longer has.
+    - A join lets the library's turn go between batches. If a merge meanwhile swaps another state in (a repair) or the library starts waiting for a newer checkpoint, the join stops and the library starts from the checkpoint instead.
     - A fetched leaf joins only the records below the nodes that were missing on its path, not every leaf held again.
 14. **`STATE` and `NS_MERGE` are in the same redb database as the view and the change log,** so one transaction covers them. A batch is also bounded in time: it commits after ~250 ms of work, whatever its size, so chunk writes during sync and the user's own writes wait at most that long.
     - **An own write merges only its own commits** (one batch). It takes in every fetched commit's control operations first, so a grant, revoke or rekey just fetched counts for it. What a sync fetched is the sync's merge to apply. A sync's catch-up lets the library's turn go before each batch, so an own write that comes meanwhile waits for one batch.
@@ -108,7 +117,9 @@ The chains are the journal and `STATE` is derived from them, so repair is a rebu
 
 - **A `STATE` entry that won't decode.** The batch changes nothing, and vorkd rebuilds the library.
 - **A peer's checkpoint that disagrees.** When a checkpoint fetched from a peer has the same frontier as the node's own checkpoint and a different root, one of them is wrong. vorkd rebuilds once from the chains. If its checkpoint still differs, it logs the difference and does not try again for that peer and frontier.
-  - The peer's checkpoint is not taken. The rebuild goes through the rebuilds asked for (so one under way doesn't lose it), and the next merge makes a checkpoint of its own at once, so the next fetch of the peer's compares against it. What was tried is kept in memory only: a restart may check once more.
+  - The peer's checkpoint is not taken.
+  - **A lazily held library only refuses it (the coordinator, 2026-12-15).** It logs "checkpoint differs from <peer>", once per peer and frontier, and neither rebuilds nor waits. Its own checkpoint is a grant holder's, and a rebuild would only make it wait for a newer one, its merges stopped meanwhile.
+  - For any other library, the rebuild goes through the rebuilds asked for (so one under way doesn't lose it), and the next merge makes a checkpoint of its own at once, so the next fetch of the peer's compares against it. What was tried is kept in memory only: a restart may check once more.
 - **By hand:** `vork-storage library repair LIB`.
 
 A repair starts from the local checkpoint and the commits since when the checkpoint loads and those commits go on from it (none misdated, no control operation older than its data), so the history before it needn't be fetched; otherwise from the chains. A lazily held library repaired from its checkpoint keeps its view and, if what came since needs the whole chains, waits for a newer checkpoint (§12). The answer to `library repair` comes once the new state is swapped in.
