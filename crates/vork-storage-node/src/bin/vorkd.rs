@@ -7825,12 +7825,12 @@ fn walk_places(
 ) -> (Vec<Placed>, bool, Vec<Named>) {
     let mut out = Vec::new();
     let mut named = Vec::new();
-    let mut seen = 0usize;
+    let mut held_since = Instant::now();
     let complete = walk_back(d, addr, last, stop, |c, cid, file| {
         // A long walk lets an own write in now and then (ADR-0042 §14).
-        seen += 1;
-        if seen.is_multiple_of(WALK_YIELD) {
+        if held_since.elapsed() >= vork_store::BATCH_TIME {
             let_in();
+            held_since = Instant::now();
         }
         if c.seq <= after {
             return;
@@ -7857,9 +7857,6 @@ fn walk_places(
 
 /// A checkpoint named in a commit: its writer, the commit's seq, the file.
 type Named = ([u8; 32], u64, FileRef);
-
-/// How many commits a rebuild's walk reads between letting waiters in.
-const WALK_YIELD: usize = 32;
 
 /// Lets anyone waiting for the library's turn go first, when `may`.
 fn let_in<'t, 'u>(turn: &'t mut startup::Turn<'u>, may: bool) -> impl FnMut() + use<'t, 'u> {
@@ -8006,10 +8003,17 @@ fn build(d: &Daemon, ns: &str, arc: &Mutex<NsCache>, turn: &mut startup::Turn<'_
     if let Some(cp) = base {
         let mut buf: Vec<(RecordId, vork_core::ops::StampedRecord)> = Vec::new();
         let mut joined: Result<(), String> = Ok(());
+        let mut held_since = Instant::now();
         let mut each = |id, r| {
             buf.push((id, r));
             if buf.len() >= JOIN_BATCH && joined.is_ok() {
                 joined = d.store.join_into_shadow(ns, generation, buf.drain(..)).map_err(|e| e.to_string());
+            }
+            // Reading and joining a big checkpoint takes a while: an own
+            // write goes first every BATCH_TIME or so (ADR-0042 §14).
+            if may_yield && held_since.elapsed() >= vork_store::BATCH_TIME {
+                turn.yield_to_waiters();
+                held_since = Instant::now();
             }
         };
         let read = if lazy { cp.for_each_present(&*d.store, &mut each) } else { cp.for_each(&*d.store, &mut each) };
@@ -8023,34 +8027,39 @@ fn build(d: &Daemon, ns: &str, arc: &Mutex<NsCache>, turn: &mut startup::Turn<'_
     let total = walk.commits.len() as u64;
     let mut done = 0;
     for range in batches(walk.commits.iter().map(|p| p.ops)) {
-        let mut batch = Vec::with_capacity(range.len());
-        for p in &walk.commits[range] {
-            let commit = match p.commit.clone() {
-                Some(c) => c,
-                None => match local_ops(d, &p.root) {
-                    Some(ops) => Arc::new(WriterCommit { seq: p.seq, time_ms: p.time_ms, ops: ops.ops }),
-                    None => {
-                        // Gone since the walk (evicted): the next full merge
-                        // rebuilds again, its walk finding the gap.
-                        arc.lock().unwrap().rebuild_due = true;
-                        return Err(format!("library {ns}: writer {}…'s version {} went missing during a rebuild; trying again", &hex(&p.writer)[..12], p.seq));
-                    }
-                },
-            };
-            batch.push((p.writer, commit, p.cid));
-        }
-        #[cfg(test)]
-        counts::peak(&counts::REBUILD_HELD, batch.iter().map(|(_, c, _)| c.ops.len() as u64).sum());
-        let mut rest = &batch[..];
-        while !rest.is_empty() {
+        // A batch's commits at most in memory; each hold of the turn loads
+        // and applies for about BATCH_TIME, then lets an own write in.
+        let mut loaded: Vec<([u8; 32], Arc<WriterCommit>, Cid)> = Vec::with_capacity(range.len());
+        let mut next = range.start;
+        while next < range.end || !loaded.is_empty() {
             if may_yield {
                 turn.yield_to_waiters();
             }
             if total > BATCH_COMMITS as u64 {
                 progress(d, ns, "Rebuilding its records", done, Some(total));
             }
-            let n = d.store.apply_shadow_until(ns, generation, &mut control, rest, Some(Instant::now() + vork_store::BATCH_TIME)).map_err(|e| e.to_string())?;
-            rest = &rest[n..];
+            let deadline = Instant::now() + vork_store::BATCH_TIME;
+            while next < range.end && (loaded.is_empty() || Instant::now() < deadline) {
+                let p = &walk.commits[next];
+                let commit = match p.commit.clone() {
+                    Some(c) => c,
+                    None => match local_ops(d, &p.root) {
+                        Some(ops) => Arc::new(WriterCommit { seq: p.seq, time_ms: p.time_ms, ops: ops.ops }),
+                        None => {
+                            // Gone since the walk (evicted): the next full
+                            // merge rebuilds again, its walk finding the gap.
+                            arc.lock().unwrap().rebuild_due = true;
+                            return Err(format!("library {ns}: writer {}…'s version {} went missing during a rebuild; trying again", &hex(&p.writer)[..12], p.seq));
+                        }
+                    },
+                };
+                loaded.push((p.writer, commit, p.cid));
+                next += 1;
+            }
+            #[cfg(test)]
+            counts::peak(&counts::REBUILD_HELD, loaded.iter().map(|(_, c, _)| c.ops.len() as u64).sum());
+            let n = d.store.apply_shadow_until(ns, generation, &mut control, &loaded, Some(deadline)).map_err(|e| e.to_string())?;
+            loaded.drain(..n);
             done += n as u64;
         }
     }
@@ -8093,14 +8102,27 @@ fn build(d: &Daemon, ns: &str, arc: &Mutex<NsCache>, turn: &mut startup::Turn<'_
     // view and change log with it, before the view is brought in line:
     // records written meanwhile don't flicker out and back.
     let up = catch_up(d, ns, arc, turn, false)?;
+    if up.rebuild && !up.damaged {
+        // Something fetched meanwhile needs a rebuild again: this node's
+        // own commits made meanwhile still go in now (as an own write's
+        // merge would take them), not only after it.
+        catch_up(d, ns, arc, turn, true)?;
+    }
     if up.rebuild || up.damaged {
         if lazy && base.is_some() {
             await_checkpoint(d, ns, arc);
         } else {
             arc.lock().unwrap().rebuild_due = true;
         }
+    } else {
+        // Every commit since the walk applied onto the new state: a
+        // rebuild asked for meanwhile (an own write leaving one for later,
+        // a repair asked while this ran) is done with it.
+        arc.lock().unwrap().rebuild_due = false;
     }
     reconcile(d, ns, "Rebuilding its records", turn)?;
+    // (Set until here: a merge after a failed step goes on with it.)
+    arc.lock().unwrap().reconcile = false;
     d.ns_progress.lock().unwrap().remove(ns);
     match base {
         Some(cp) => println!("library {ns}: state from checkpoint ({} writer(s)) and {total} commit(s) since, in {:.1} s", cp.frontier.len(), began.elapsed().as_secs_f64()),
@@ -8731,7 +8753,8 @@ fn merge(d: &Daemon, ns: &str, own_only: bool) -> Result<vork_core::ops::Merged,
     let mut words = Vec::new();
     // As it was, until sync brings the history, or (held lazily) a newer
     // checkpoint comes (ADR-0042 §12).
-    let awaiting = arc.lock().unwrap().awaiting_checkpoint;
+    // An own write still goes in (`catch_up` leaves what needs a rebuild).
+    let awaiting = !own_only && arc.lock().unwrap().awaiting_checkpoint;
     if !needs_history(d)? && !awaiting {
         // A rebuild an own write left for now (see `catch_up`): first, as
         // it takes in every commit.
@@ -8742,16 +8765,33 @@ fn merge(d: &Daemon, ns: &str, own_only: bool) -> Result<vork_core::ops::Merged,
         let up = catch_up(d, ns, &arc, &mut turn, own_only)?;
         held_back = up.held_back;
         words = up.deleted_words;
-        if up.damaged {
-            repair_in(d, ns, &arc, &mut turn)?;
+        let rebuilt = if up.damaged {
+            Some(repair_in(d, ns, &arc, &mut turn)?)
         } else if up.rebuild {
-            rebuild_in(d, ns, &arc, &mut turn, false)?;
+            Some(rebuild_in(d, ns, &arc, &mut turn, false)?)
+        } else {
+            None
+        };
+        if own_only && rebuilt == Some(Rebuilt::Deferred) {
+            // An own write that can't leave the rebuild for later (a revoke
+            // of this node, a rekey, its own misdated commit; ADR-0042 §14)
+            // came in while a rebuild let the turn go: it lets the turn back
+            // and waits outside it (the rebuild then doesn't let it in
+            // again) until that rebuild is done, then merges again, before
+            // publishing anything.
+            drop(turn);
+            while arc.lock().unwrap().building.is_some() {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            return merge(d, ns, own_only);
         }
         if up.deferred {
             arc.lock().unwrap().rebuild_due = true;
         }
     }
-    let swapped = std::mem::take(&mut arc.lock().unwrap().reconcile);
+    // Not an own write's to do: it would wait for the whole view (a
+    // rebuild that let it in reconciles after it).
+    let swapped = !own_only && std::mem::take(&mut arc.lock().unwrap().reconcile);
     if swapped {
         reconcile(d, ns, "Bringing its records in line", &mut turn)?;
     }
@@ -11347,6 +11387,76 @@ mod merge_tests {
         assert!(ns_entry(&d, "lib").lock().unwrap().awaiting_checkpoint, "it waits for a newer checkpoint");
     }
 
+    /// A lazily held library waiting for a newer checkpoint still takes
+    /// this node's own writes into its view (only full merges wait).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lazy_library_waiting_for_a_checkpoint_shows_own_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = test_daemon(dir.path()).await;
+        let seed = [0x42; 32];
+        checkpointed(&d, seed, 5, 10).await;
+        d.store.set_ns_lazy("lib", true).unwrap();
+        let ahead = now_ms() + 2 * MAX_CLOCK_AHEAD_MS;
+        fetched(&d, "lib", seed, vec![vec![Op::Set(foreign_id(1), "v".into(), Value::Str("ahead".into()))]], ahead).await;
+        materialize(&d, "lib").unwrap();
+        assert!(ns_entry(&d, "lib").lock().unwrap().awaiting_checkpoint);
+        write_ops(&d, "lib", vec![Op::Set([0xe1; 16], "title".into(), Value::Str("mine".into()))]).await.unwrap();
+        assert!(d.store.get_record("lib", &[0xe1; 16]).unwrap().is_some(), "the own write is in the view");
+    }
+
+    /// ADR-0042 §14 for a rebuild from a checkpoint: joining the
+    /// checkpoint's records and loading the commits since let an own write
+    /// in too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_own_write_waits_one_batch_of_a_rebuild_from_a_checkpoint() {
+        use std::time::Duration;
+        let _g = timed();
+        let dir = tempfile::tempdir().unwrap();
+        let d = test_daemon(dir.path()).await;
+        let seed = [0x42; 32];
+        let per = 1_000u64;
+        let n = 4 * BATCH_OPS as u64 / per;
+        checkpointed(&d, seed, n, per).await;
+        let before = d.store.ns_checkpoint("lib").unwrap();
+        // Commits since it, merged (fewer than make a checkpoint) but big:
+        // the rebuild loads them after joining the checkpoint's records.
+        let m = (CHECKPOINT_OPS as u64 - 1) / per;
+        let since = (n + 1..=n + m)
+            .map(|seq| (0..per).map(|i| Op::Set(foreign_id(seq * per + i), "v".into(), Value::Str("x".repeat(8_000)))).collect())
+            .collect();
+        fetched(&d, "lib", seed, since, 0).await;
+        materialize(&d, "lib").unwrap();
+        assert_eq!(d.store.ns_checkpoint("lib").unwrap(), before, "no newer checkpoint");
+        let rebuilding = {
+            let d = d.clone();
+            tokio::task::spawn_blocking(move || rebuild(&d, "lib", true).map(|_| ()))
+        };
+        while !d.merging.busy("lib") {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        d.merging.longest_wait("lib");
+        let (mut worst, mut turn_wait) = (Duration::ZERO, Duration::ZERO);
+        for i in 0..6u8 {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            if rebuilding.is_finished() {
+                break;
+            }
+            let began = Instant::now();
+            write_ops(&d, "lib", vec![Op::Set([0xe1, i, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "title".into(), Value::Str("mine".into()))]).await.unwrap();
+            worst = worst.max(began.elapsed());
+            turn_wait = turn_wait.max(d.merging.longest_wait("lib"));
+        }
+        // The promise (ADR-0042 §14) is about the library's turn: an own
+        // write waits for one step of the rebuild. The write as a whole
+        // (its publish and merges) is bounded loosely: other tests share
+        // the disk.
+        assert!(turn_wait <= vork_store::BATCH_TIME + Duration::from_secs(1), "an own write waited {turn_wait:?} for the turn");
+        assert!(worst <= Duration::from_secs(5), "an own write took {worst:?}");
+        rebuilding.await.unwrap().unwrap();
+        assert!(d.store.get_record("lib", &[0xe1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap().is_some(), "the own write is in the view after the swap");
+        assert!(d.store.get_record("lib", &foreign_id((n + m) * per)).unwrap().is_some());
+    }
+
     /// Repair (ADR-0042): a damaged state entry met by a merge rebuilds the
     /// library from its checkpoint and the commits since, not from every
     /// chain whole.
@@ -11515,10 +11625,14 @@ mod merge_tests {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
+        d.merging.longest_wait("lib");
         let began = Instant::now();
         write_ops(&d, "lib", vec![Op::Set([0xe1; 16], "title".into(), Value::Str("mine".into()))]).await.unwrap();
-        let waited = began.elapsed();
-        assert!(waited <= vork_store::BATCH_TIME + Duration::from_secs(1), "the own write waited {waited:?}");
+        let (took, waited) = (began.elapsed(), d.merging.longest_wait("lib"));
+        // The turn's wait is the promise (ADR-0042 §14); the write as a
+        // whole is bounded loosely (other tests share the disk).
+        assert!(waited <= vork_store::BATCH_TIME + Duration::from_secs(1), "the own write waited {waited:?} for the turn");
+        assert!(took <= Duration::from_secs(5), "the own write took {took:?}");
         assert!(!rebuilding.is_finished(), "the rebuild was over before the write");
         rebuilding.await.unwrap().unwrap();
         assert!(d.store.get_record("lib", &[0xe1; 16]).unwrap().is_some(), "the own write is in the view after the swap");
@@ -11528,6 +11642,108 @@ mod merge_tests {
         assert_eq!(meta.applied[&own], ns_entry(&d, "lib").lock().unwrap().applied[&own]);
         assert_eq!(meta.applied[&foreign].0, n);
         assert!(d.store.get_record("lib", &foreign_id(n * per)).unwrap().is_some());
+    }
+
+    /// A member library "lib" with another writer's chain that takes a while
+    /// to rebuild (its data dated ahead), this node granted `write`; then a
+    /// rebuild under way in the background, past its first batch. Returns this node's writer and the
+    /// rebuild's task.
+    async fn member_rebuilding(d: &Arc<Daemon>, read_key: [u8; 32]) -> ([u8; 32], tokio::task::JoinHandle<Result<(), String>>) {
+        use std::time::Duration;
+        let own = member_library(d, "lib", read_key).await;
+        let other_seed = [0x42; 32];
+        let other = ChannelKey::from_secrets(other_seed, read_key).writer();
+        fetched(d, "lib", CREATOR_SEED, vec![vec![Op::Grant(own, vec![Right::Write]), Op::Grant(other, vec![Right::Write])]], 0).await;
+        let per = 1_000u64;
+        let commits = (1..=3 * BATCH_OPS as u64 / per)
+            .map(|seq| (0..per).map(|i| Op::Set(foreign_id(seq * per + i), "v".into(), Value::Str("x".repeat(1_000)))).collect())
+            .collect();
+        // Another writer's data ten minutes ahead (a clock ahead, within a
+        // day): the creator's control stamped now is late, and needs a
+        // rebuild.
+        fetched(d, "lib", other_seed, commits, now_ms() + 10 * 60_000).await;
+        materialize(d, "lib").unwrap();
+        let rebuilding = {
+            let d = d.clone();
+            tokio::task::spawn_blocking(move || rebuild(&d, "lib", false).map(|_| ()))
+        };
+        while !d.merging.busy("lib") {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        (own, rebuilding)
+    }
+
+    /// ADR-0042 §14: a late revoke of this node (one that needs a rebuild)
+    /// fetched while a rebuild has let the turn go: the own write isn't
+    /// published under the old control.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_own_write_during_a_rebuild_is_refused_after_a_revoke() {
+        let _g = heavy();
+        let dir = tempfile::tempdir().unwrap();
+        let d = test_daemon(dir.path()).await;
+        let (own, rebuilding) = member_rebuilding(&d, [0x11; 32]).await;
+        fetched(&d, "lib", CREATOR_SEED, vec![vec![Op::Revoke(own)]], 0).await;
+        let before = d.store.writer_heads(&current_addr(&d, "lib").unwrap().ns_id()).unwrap().into_iter().find(|h| h.writer == own).map(|h| h.commit);
+        let r = write_ops(&d, "lib", vec![Op::Set([0xe1; 16], "title".into(), Value::Str("mine".into()))]).await;
+        assert!(r.is_err(), "{r:?}");
+        let after = d.store.writer_heads(&current_addr(&d, "lib").unwrap().ns_id()).unwrap().into_iter().find(|h| h.writer == own).map(|h| h.commit);
+        assert_eq!(before, after, "nothing published");
+        rebuilding.await.unwrap().unwrap();
+    }
+
+    /// An own write made after a rebuild's walk (while it let the turn go),
+    /// with late control that doesn't touch this node fetched after the
+    /// walk too: the write stays in the view through the swap and is in the
+    /// new state; the rebuild the late control needs is left for the next
+    /// merge. (The walk, then the write, then the build: in that order.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_own_write_during_a_rebuild_stays_in_the_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = test_daemon(dir.path()).await;
+        let own = member_library(&d, "lib", [0x11; 32]).await;
+        let other_seed = [0x42; 32];
+        let other = ChannelKey::from_secrets(other_seed, [0x11; 32]).writer();
+        fetched(&d, "lib", CREATOR_SEED, vec![vec![Op::Grant(own, vec![Right::Write]), Op::Grant(other, vec![Right::Write])]], 0).await;
+        fetched(&d, "lib", other_seed, vec![vec![Op::Set(foreign_id(1), "v".into(), Value::Str("ahead".into()))]], now_ms() + 10 * 60_000).await;
+        materialize(&d, "lib").unwrap();
+        let arc = ns_entry(&d, "lib");
+        let walk = {
+            let mut turn = d.merging.enter("lib");
+            walk_from_start(&d, "lib", &arc, &mut turn, true).unwrap()
+        };
+        write_ops(&d, "lib", vec![Op::Set([0xe1; 16], "title".into(), Value::Str("mine".into()))]).await.unwrap();
+        fetched(&d, "lib", CREATOR_SEED, vec![vec![Op::Node([7; 16])]], 0).await;
+        {
+            let mut turn = d.merging.enter("lib");
+            assert!(build(&d, "lib", &arc, &mut turn, None, walk).unwrap());
+        }
+        assert!(d.store.get_record("lib", &[0xe1; 16]).unwrap().is_some(), "the own write is in the view after the swap");
+        assert!(d.store.state_record("lib", &[0xe1; 16]).unwrap().is_some(), "and in the new state");
+        assert!(arc.lock().unwrap().rebuild_due, "the late control's rebuild is left for the next merge");
+    }
+
+    /// The same for a late rekey: the own write goes out under the new read
+    /// key, or not at all.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_own_write_during_a_rebuild_takes_a_rekey() {
+        let _g = heavy();
+        let dir = tempfile::tempdir().unwrap();
+        let d = test_daemon(dir.path()).await;
+        let old_key = [0x11; 32];
+        let (own, rebuilding) = member_rebuilding(&d, old_key).await;
+        let new_key = [0x22; 32];
+        let wrapped = keywrap::wrap(&keywrap::public(&MEMBER_IDENTITY), &new_key, [5; 32], [6; 16]);
+        fetched(&d, "lib", CREATOR_SEED, vec![vec![Op::Rekey(1, vec![(own, wrapped)])]], 0).await;
+        let ns_id = ChannelAddr { writer: ChannelKey::from_secrets(CREATOR_SEED, old_key).writer(), read_key: old_key }.ns_id();
+        let old_head = || d.store.key_head(&ns_id, &own, &vork_core::channel::key_id(&old_key)).unwrap();
+        let before = old_head();
+        if let Ok(seq) = write_ops(&d, "lib", vec![Op::Set([0xe1; 16], "title".into(), Value::Str("mine".into()))]).await {
+            let head = d.store.key_head(&ns_id, &own, &vork_core::channel::key_id(&new_key)).unwrap().map(|h| Head::decode(&h).unwrap().seq);
+            assert_eq!(head, Some(seq), "the write's head is under the new key");
+        }
+        assert_eq!(old_head(), before, "nothing published under the old key");
+        rebuilding.await.unwrap().unwrap();
     }
 
     fn foreign_id(n: u64) -> RecordId {

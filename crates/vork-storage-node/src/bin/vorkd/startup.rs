@@ -48,6 +48,10 @@ pub struct OneAtATime {
     name: &'static str,
     state: std::sync::Mutex<Turns>,
     done: std::sync::Condvar,
+    /// The longest wait for each key's turn (`enter`), for tests that
+    /// bound it (ADR-0042 §14).
+    #[cfg(test)]
+    longest: std::sync::Mutex<std::collections::HashMap<String, std::time::Duration>>,
 }
 
 /// Which keys' turns are taken, and how many callers wait for each.
@@ -71,7 +75,13 @@ thread_local! {
 
 impl OneAtATime {
     pub fn new(name: &'static str) -> Self {
-        OneAtATime { name, state: Default::default(), done: Default::default() }
+        OneAtATime {
+            name,
+            state: Default::default(),
+            done: Default::default(),
+            #[cfg(test)]
+            longest: Default::default(),
+        }
     }
 
     /// Waits for `key`'s turn; it ends when the returned turn is dropped.
@@ -79,8 +89,17 @@ impl OneAtATime {
         if HELD.with(|h| h.borrow().contains(&(self.name, key.to_string()))) {
             return Turn { owner: self, key: None };
         }
+        #[cfg(test)]
+        let began = std::time::Instant::now();
         let state = self.state.lock().unwrap();
         drop(self.take(state, key));
+        #[cfg(test)]
+        {
+            let waited = began.elapsed();
+            let mut l = self.longest.lock().unwrap();
+            let e = l.entry(key.to_string()).or_default();
+            *e = (*e).max(waited);
+        }
         HELD.with(|h| h.borrow_mut().insert((self.name, key.to_string())));
         Turn { owner: self, key: Some(key.to_string()) }
     }
@@ -105,6 +124,13 @@ impl OneAtATime {
     /// Whether `key`'s turn is taken now.
     pub fn busy(&self, key: &str) -> bool {
         self.state.lock().unwrap().busy.contains(key)
+    }
+
+    /// The longest any caller waited for `key`'s turn since the last call
+    /// (forgotten then).
+    #[cfg(test)]
+    pub fn longest_wait(&self, key: &str) -> std::time::Duration {
+        self.longest.lock().unwrap().remove(key).unwrap_or_default()
     }
 
     /// How many callers wait for `key`'s turn now.
