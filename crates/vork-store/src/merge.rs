@@ -85,8 +85,12 @@ pub struct Swap {
     /// Replayed from the chains here (see [`MergeMeta::replayed`]).
     pub replayed: bool,
     /// Leave the view as it is (a lazily held library, see
-    /// [`SlabStore::swap_in_keeping_view`]).
+    /// [`SlabStore::swap_in_keeping_view`]; a partial state kept while the
+    /// history comes).
     pub keep_view: bool,
+    /// The library still lacks the history before its checkpoint (see
+    /// [`MergeMeta::needs_history`]): false, the rebuild that waited for it.
+    pub needs_history: bool,
 }
 
 /// What [`SlabStore::apply_batch`] did.
@@ -516,6 +520,21 @@ impl SlabStore {
     /// no log. The caller gives the build's control operations first (as
     /// `State::build` does); one older than data already applied is an error.
     pub fn apply_shadow_batch(&self, ns: &str, generation: u32, control: &mut Control, commits: &[(WriterKey, Arc<WriterCommit>, Cid)]) -> Result<(), StoreError> {
+        self.apply_shadow_until(ns, generation, control, commits, None).map(|_| ())
+    }
+
+    /// [`Self::apply_shadow_batch`] that stops between commits once past
+    /// `deadline` (after one at least), as [`Self::apply_batch`] does at
+    /// [`BATCH_TIME`]: how many commits went in. The control operations of
+    /// all of them are in `control` after it; the rest are sent again.
+    pub fn apply_shadow_until(
+        &self,
+        ns: &str,
+        generation: u32,
+        control: &mut Control,
+        commits: &[(WriterKey, Arc<WriterCommit>, Cid)],
+        deadline: Option<Instant>,
+    ) -> Result<usize, StoreError> {
         let w = self.write()?;
         let mut meta = meta_in(&w, ns)?.unwrap_or_default();
         Self::building(&meta, ns, generation)?;
@@ -524,23 +543,30 @@ impl SlabStore {
         if !add_control(&mut c, ops) {
             return Err(invalid(format!("library {ns}'s rebuild met a control operation older than its data")));
         }
+        let mut applied = 0;
         {
             let mut state = w.open_table(STATE)?;
-            let done = match apply_data(&state, ns, generation, &mut c, commits)? {
-                Ok(d) => d,
-                Err(id) => return Err(StoreError::Damaged { ns: ns.to_string(), id }),
-            };
-            for (id, (r, touched)) in &done.touched {
-                if *touched {
-                    state.insert(state_key(ns, generation, id).as_slice(), r.encode().as_slice())?;
+            for commit in commits {
+                if applied > 0 && deadline.is_some_and(|d| Instant::now() >= d) {
+                    break;
                 }
+                let done = match apply_data(&state, ns, generation, &mut c, std::slice::from_ref(commit))? {
+                    Ok(d) => d,
+                    Err(id) => return Err(StoreError::Damaged { ns: ns.to_string(), id }),
+                };
+                for (id, (r, touched)) in &done.touched {
+                    if *touched {
+                        state.insert(state_key(ns, generation, id).as_slice(), r.encode().as_slice())?;
+                    }
+                }
+                meta.building_ignored += done.ignored;
+                applied += 1;
             }
-            meta.building_ignored += done.ignored;
         }
         write_meta(&w, ns, &meta)?;
         w.commit()?;
         *control = c;
-        Ok(())
+        Ok(applied)
     }
 
     /// Joins entries (a checkpoint's leaves) into the generation being
@@ -570,8 +596,8 @@ impl SlabStore {
     /// [`Self::swap_in`] (or, with `keep_view`, [`Self::swap_in_keeping_view`])
     /// that also sets, in the same transaction, what a rebuild knows of the
     /// new state: the last accepted times, whether it is from every chain's
-    /// start, whether it is a replay of the chains. It clears `needs_history`:
-    /// the state swapped in is the rebuild that waited for it. A crash
+    /// start, whether it is a replay of the chains, whether it still needs
+    /// the history before its checkpoint. A crash
     /// leaves either the old state with its meta or the new with its own.
     pub fn swap_in_as(&self, ns: &str, generation: u32, control: &Control, swap: Swap) -> Result<(), StoreError> {
         let walk = if swap.keep_view { Walk::Idle } else { Walk::From(None) };
@@ -602,7 +628,7 @@ impl SlabStore {
             meta.public.accepted = set.accepted;
             meta.public.from_start = set.from_start;
             meta.public.replayed = set.replayed;
-            meta.public.needs_history = false;
+            meta.public.needs_history = set.needs_history;
         }
         write_meta(&w, ns, &meta)?;
         w.commit()?;

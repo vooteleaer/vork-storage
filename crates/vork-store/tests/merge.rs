@@ -528,7 +528,7 @@ fn upgrade_builds_from_a_checkpoint_and_commits() {
     }
     assert_eq!(st.records("lib").unwrap(), checkpoint.records(), "the shadow is not visible");
     let accepted = BTreeMap::from([(WRITER, (3, T0 + 1))]);
-    let swap = vork_store::Swap { applied: applied_points(&all), accepted: accepted.clone(), from_start: true, replayed: false, keep_view: false };
+    let swap = vork_store::Swap { applied: applied_points(&all), accepted: accepted.clone(), from_start: true, replayed: false, keep_view: false, needs_history: false };
     st.swap_in_as("lib", generation, &control, swap).unwrap();
     let meta = st.merge_meta("lib").unwrap().unwrap();
     assert_eq!((meta.generation, meta.building), (generation, None));
@@ -623,6 +623,31 @@ fn repair_rebuilds_a_damaged_library() {
     let now = commits.iter().map(|(_, c, _)| c.time_ms).max().unwrap() + 1;
     assert_eq!(n, State::build(&CREATOR, &chains(&commits), now).stamped().len(), "only the new generation is left");
     assert!(st.merge_meta("lib").unwrap().unwrap().replayed);
+}
+
+/// A shadow batch stops at its deadline (ADR-0042 §14) after one commit at
+/// least, and what's sent again goes on from there: the same state.
+#[test]
+fn a_shadow_batch_stops_at_its_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = store(dir.path());
+    let commits = history(13, 300, 60, 4, T0);
+    let all: Vec<(WriterKey, &WriterCommit)> = commits.iter().map(|(w, c, _)| (*w, &**c)).collect();
+    let g = st.begin_shadow("lib").unwrap();
+    let mut control = Control::new(&CREATOR, vork_core::merge::split_commits(&all).0, None);
+    let mut rest = &commits[..];
+    let mut calls = 0;
+    while !rest.is_empty() {
+        // A deadline already past: one commit a call.
+        let n = st.apply_shadow_until("lib", g, &mut control, rest, Some(std::time::Instant::now())).unwrap();
+        assert_eq!(n, 1);
+        rest = &rest[n..];
+        calls += 1;
+    }
+    assert_eq!(calls, commits.len());
+    st.swap_in_as("lib", g, &control, vork_store::Swap { applied: applied_points(&commits), ..Default::default() }).unwrap();
+    while st.reconcile_view("lib", 1000).unwrap() > 0 {}
+    assert_eq!(st.records("lib").unwrap(), built(&commits));
 }
 
 #[test]
