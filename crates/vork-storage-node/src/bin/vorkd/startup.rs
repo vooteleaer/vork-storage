@@ -31,6 +31,14 @@ pub fn rebuild_plan(from_start: bool, needs_history: bool, has_checkpoint: bool,
     RebuildPlan { fetch_history, build: !(fetch_history && state_kept) }
 }
 
+/// Whether a lazily held library without a usable checkpoint replays its
+/// chains on load: only while its meta says neither that its state is
+/// whole (`from_start`), nor that it waits for the history, nor that it
+/// was replayed already (`replayed`: once, whatever it found).
+pub fn replay_on_load(lazy: bool, from_start: bool, needs_history: bool, replayed: bool) -> bool {
+    lazy && !from_start && !needs_history && !replayed
+}
+
 /// One at a time per library: a second caller for the same library waits
 /// for the first to finish (it then finds the work done), callers for other
 /// libraries don't wait. The storage app asked for each library's summary
@@ -228,6 +236,18 @@ mod tests {
         assert!(waited <= BATCH_TIME + Duration::from_secs(1), "the own write waited {waited:?}");
         assert!(store.get_record("lib", &[0xee; 16]).unwrap().is_some(), "the own write is in the view");
         assert!(store.get_record("lib", &id(per)).unwrap().is_some(), "the batch's first commit is in the view");
+    }
+
+    /// A lazily held library with no usable checkpoint replays its chains
+    /// on load once; the meta then says so, whatever the replay found
+    /// (chains whose start is evicted here stay not from the start).
+    #[test]
+    fn a_lazy_library_replays_once() {
+        assert!(replay_on_load(true, false, false, false));
+        assert!(!replay_on_load(true, false, false, true), "replayed once already, from_start still false");
+        assert!(!replay_on_load(true, true, false, false), "known whole");
+        assert!(!replay_on_load(true, false, true, false), "waits for the history");
+        assert!(!replay_on_load(false, false, false, false), "held whole: its state is the chains'");
     }
 
     #[test]

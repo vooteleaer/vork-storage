@@ -150,6 +150,17 @@ impl Net {
                 }
             }
         };
+        Self::with(endpoint, client, events)
+    }
+
+    /// Over any byte stream to a node (tests, a node in the same process).
+    /// If it goes away, it is not reconnected (there's no endpoint to).
+    pub async fn over<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static>(conn: S) -> io::Result<(Net, mpsc::UnboundedReceiver<NetEvent>)> {
+        let (client, events) = Client::over(conn).await?;
+        Ok(Self::with("", client, events))
+    }
+
+    fn with(endpoint: &str, client: Client, events: mpsc::UnboundedReceiver<Event>) -> (Net, mpsc::UnboundedReceiver<NetEvent>) {
         let net = Net(Arc::new(Inner {
             endpoint: endpoint.to_string(),
             client: RwLock::new(client),
@@ -181,6 +192,9 @@ impl Net {
                 }
             }
             // The node went away: wait for it, then register everything again.
+            if self.0.endpoint.is_empty() {
+                return; // (one given as a stream: nowhere to reconnect to)
+            }
             eprintln!("the vØrk node went away; waiting for it");
             let (client, ev) = loop {
                 tokio::time::sleep(Duration::from_secs(2)).await;

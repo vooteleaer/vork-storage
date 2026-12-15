@@ -727,8 +727,9 @@ mod haiku_mounts;
 #[path = "vorkd/linux_mounts.rs"]
 mod linux_mounts;
 
-fn args() -> Args {
-    let mut a = Args {
+/// The settings when none are given.
+fn default_args() -> Args {
+    Args {
         store: libvork::default_store_dir(),
         public: false,
         put: Vec::new(),
@@ -756,7 +757,11 @@ fn args() -> Args {
         mounts: None,
         app_socket: None,
         crash_library: CRASH_LIBRARY.into(),
-    };
+    }
+}
+
+fn args() -> Args {
+    let mut a = default_args();
     // The store's settings file first, then the command line: a flag given
     // there overrides the file (the last value of a flag counts).
     let cli: Vec<String> = std::env::args().skip(1).collect();
@@ -2337,58 +2342,9 @@ impl Daemon {
     }
 }
 
-async fn serve(store: Arc<SlabStore>, identity: node::IdentitySecret, endpoint: String, args: Args) {
-    let identity_bytes: [u8; 64] = identity;
-    // On the machine's vØrk node (ADR-0022), waited for if it isn't running yet.
-    libvork::set_starting(&args.store, "joining vØrk", None, now_ms());
-    let api_endpoint = libvork::node_socket("VORK_API", "api.sock").unwrap_or_else(vork_api::default_endpoint);
-    let wait_store = args.store.clone();
-    let mut said = false;
-    let (net, mut net_events) = Net::connect(&api_endpoint, move |why| {
-        if !said {
-            eprintln!("{why}; waiting for it");
-            said = true;
-        }
-        libvork::set_starting(&wait_store, "waiting for the vØrk node", None, now_ms());
-    })
-    .await;
-    let dest_hash = net.register(identity, node::NODE_NAME).await.expect("registering vork.node");
-    let lib_hash = net.register(identity, node::LIBRARY_NAME).await.expect("registering vork.library");
-    let keyring_hash = net.register(identity, node::KEYRING_NAME).await.expect("registering vork.keyring");
-    let _ = net.announce(
-        dest_hash,
-        &vork_core::announce::node_app_data(args.announce_s, args.site.as_deref().map(vork_core::announce::site_tag), args.hold_limit != Some(0)),
-    );
-    let _ = net.subscribe();
-    if let Some(site) = &args.site {
-        println!("site: {site} (one copy of this node's files is kept at another site)");
-    }
-    // Receipts are signed with the node identity and checked against the node's
-    // address, so the identity layout must be RNS's (X25519 ‖ Ed25519).
-    if node_destination(&lease::identity_public(&identity_bytes)) != *dest_hash.as_bytes() {
-        eprintln!("warning: node identity layout differs from RNS; receipts from this node won't verify");
-    }
-    let (api_tx, api_rx) = mpsc::unbounded_channel::<ApiCall>();
-    let (invite_tx, invite_rx) = mpsc::unbounded_channel::<InviteCall>();
-    let shared = Arc::new(Shared {
-        store: store.clone(),
-        identity: identity_bytes,
-        hold_limit: args.hold_limit,
-        pull_wake: Notify::new(),
-        stamp_cost: args.stamp_cost,
-        shedding: Default::default(),
-        api: api_tx,
-        invites: invite_tx,
-    });
-    // Announces from the whole network arrive here: bounded, and an announce
-    // dropped when it's full is harmless (nodes announce again). An unbounded
-    // queue grew without limit on a busy transport node while passes waited
-    // on the network (found by the overnight soak test).
-    let (heard_tx, mut heard_rx) = mpsc::channel::<(PeerId, u8, vork_core::announce::NodeAnnounce)>(4096);
-    let (lib_tx, mut lib_rx) = mpsc::channel::<(PeerId, u8, u32, Option<vork_core::announce::LibraryAnnounce>)>(1024);
-    let (keyring_tx, mut keyring_rx) = mpsc::channel::<(PeerId, [u8; 16])>(1024);
-    libvork::set_starting(&args.store, "starting its services", None, now_ms());
-    let daemon = Arc::new(Daemon {
+/// The daemon's shared state, before any of its tasks start.
+fn new_daemon(store: Arc<SlabStore>, net: Net, dest_hash: vork_storage_net::node::DestinationHash, identity_bytes: &[u8; 64], args: &Args) -> Daemon {
+    Daemon {
         merging: startup::OneAtATime::new("merging"),
         summaries: startup::OneAtATime::new("summaries"),
         store: store.clone(),
@@ -2401,7 +2357,7 @@ async fn serve(store: Arc<SlabStore>, identity: node::IdentitySecret, endpoint: 
         lanes: Mutex::new(HashMap::new()),
         private_requests: args.private_requests,
         node_id: *dest_hash.as_bytes(),
-        identity_hash: <sha2::Sha256 as sha2::Digest>::digest(lease::identity_public(&identity_bytes))[..16].try_into().unwrap(),
+        identity_hash: <sha2::Sha256 as sha2::Digest>::digest(lease::identity_public(identity_bytes))[..16].try_into().unwrap(),
         identified: Mutex::new(std::collections::HashSet::new()),
         indexed: Mutex::new(HashMap::new()),
         publishing: tokio::sync::Mutex::new(()),
@@ -2454,7 +2410,61 @@ async fn serve(store: Arc<SlabStore>, identity: node::IdentitySecret, endpoint: 
                 .filter_map(|l| l.split_once('\t').and_then(|(n, t)| Some((n.to_string(), t.trim().parse().ok()?))))
                 .collect(),
         ),
+    }
+}
+
+async fn serve(store: Arc<SlabStore>, identity: node::IdentitySecret, endpoint: String, args: Args) {
+    let identity_bytes: [u8; 64] = identity;
+    // On the machine's vØrk node (ADR-0022), waited for if it isn't running yet.
+    libvork::set_starting(&args.store, "joining vØrk", None, now_ms());
+    let api_endpoint = libvork::node_socket("VORK_API", "api.sock").unwrap_or_else(vork_api::default_endpoint);
+    let wait_store = args.store.clone();
+    let mut said = false;
+    let (net, mut net_events) = Net::connect(&api_endpoint, move |why| {
+        if !said {
+            eprintln!("{why}; waiting for it");
+            said = true;
+        }
+        libvork::set_starting(&wait_store, "waiting for the vØrk node", None, now_ms());
+    })
+    .await;
+    let dest_hash = net.register(identity, node::NODE_NAME).await.expect("registering vork.node");
+    let lib_hash = net.register(identity, node::LIBRARY_NAME).await.expect("registering vork.library");
+    let keyring_hash = net.register(identity, node::KEYRING_NAME).await.expect("registering vork.keyring");
+    let _ = net.announce(
+        dest_hash,
+        &vork_core::announce::node_app_data(args.announce_s, args.site.as_deref().map(vork_core::announce::site_tag), args.hold_limit != Some(0)),
+    );
+    let _ = net.subscribe();
+    if let Some(site) = &args.site {
+        println!("site: {site} (one copy of this node's files is kept at another site)");
+    }
+    // Receipts are signed with the node identity and checked against the node's
+    // address, so the identity layout must be RNS's (X25519 ‖ Ed25519).
+    if node_destination(&lease::identity_public(&identity_bytes)) != *dest_hash.as_bytes() {
+        eprintln!("warning: node identity layout differs from RNS; receipts from this node won't verify");
+    }
+    let (api_tx, api_rx) = mpsc::unbounded_channel::<ApiCall>();
+    let (invite_tx, invite_rx) = mpsc::unbounded_channel::<InviteCall>();
+    let shared = Arc::new(Shared {
+        store: store.clone(),
+        identity: identity_bytes,
+        hold_limit: args.hold_limit,
+        pull_wake: Notify::new(),
+        stamp_cost: args.stamp_cost,
+        shedding: Default::default(),
+        api: api_tx,
+        invites: invite_tx,
     });
+    // Announces from the whole network arrive here: bounded, and an announce
+    // dropped when it's full is harmless (nodes announce again). An unbounded
+    // queue grew without limit on a busy transport node while passes waited
+    // on the network (found by the overnight soak test).
+    let (heard_tx, mut heard_rx) = mpsc::channel::<(PeerId, u8, vork_core::announce::NodeAnnounce)>(4096);
+    let (lib_tx, mut lib_rx) = mpsc::channel::<(PeerId, u8, u32, Option<vork_core::announce::LibraryAnnounce>)>(1024);
+    let (keyring_tx, mut keyring_rx) = mpsc::channel::<(PeerId, [u8; 16])>(1024);
+    libvork::set_starting(&args.store, "starting its services", None, now_ms());
+    let daemon = Arc::new(new_daemon(store.clone(), net.clone(), dest_hash, &identity_bytes, &args));
     println!("attached to the vØrk node <{}> at {api_endpoint}", hex(&net.node_address()));
     // What the node passes on: announces heard, requests to our destinations,
     // its return after a restart. Answered on a thread of its own.
@@ -6933,16 +6943,22 @@ async fn write_ops(d: &Daemon, ns: &str, mut ops: Vec<Op>) -> Result<u64, String
     // already merged here. Otherwise a writer whose clock is behind the granter's
     // would stamp its first writes before its own grant, and every reader
     // would ignore them.
-    // While a catch-up holds the library (a sync's), the own write merges
-    // only its own commits in between its batches.
-    let own_only = |d: &Daemon| d.merging.busy(ns).then(|| own_writer(d, ns)).transpose();
+    // An own write merges only its own commits (ADR-0042 §14): what a sync
+    // fetched is the sync's to merge. Its rights are checked against the
+    // control part held (a catch-up adds every new commit's control before
+    // its first batch); merged first only when they don't allow the write,
+    // in case its grant has just arrived.
     let not_before = if new {
         0
     } else {
-        let merged = merge(d, ns, own_only(d)?)?;
+        let held = ns_entry_get(d, ns).and_then(|e| e.lock().unwrap().control.as_ref().map(Control::merged_meta));
+        let own = own_writer(d, ns)?;
+        let merged = match held {
+            Some(m) if m.writers.get(&own).is_some_and(|r| r.contains(&Right::Write)) => m,
+            _ => merge(d, ns, true)?,
+        };
         // Writes before this node's grant has arrived would never count (they'd
         // be stamped before it): refuse them clearly instead of losing them.
-        let own = own_writer(d, ns)?;
         let writes_data = ops.iter().any(|op| matches!(op, Op::Set(..) | Op::Unset(..) | Op::Blocks(..) | Op::Delete(_)));
         if writes_data && merged.writers.get(&own).is_some_and(|r| !r.contains(&Right::Write)) {
             return Err(format!("this node reads {ns} (a member invited to read): it may not write to it"));
@@ -6965,7 +6981,7 @@ async fn write_ops(d: &Daemon, ns: &str, mut ops: Vec<Op>) -> Result<u64, String
         _ => false,
     });
     let (seq, _) = publish_channel(d, &ns_channel(ns), OpsFile { ops }.encode(), false, not_before).await?;
-    merge(d, ns, own_only(d)?)?;
+    merge(d, ns, true)?;
     if keep_may_change {
         apply_keep(d, ns, &d.store.records(ns).map_err(|e| e.to_string())?)?;
     }
@@ -7559,9 +7575,10 @@ fn load_merge(d: &Daemon, ns: &str, arc: &Mutex<NsCache>) -> Result<(), String> 
     // A lazily held library checkpoints only a state built from every
     // chain's start (kept in the merge meta). One without a usable
     // checkpoint whose state isn't known to be so replays its chains once
-    // to find out: the result is kept, so a restart loads only the meta.
+    // to find out: that it did is kept (`replayed`), so a restart loads
+    // only the meta, even when the chains' start isn't here.
     // ADR-0042 Task 5: that replay is the rebuild bridge (chains in memory).
-    let replay_once = lazy && !meta.from_start && !meta.needs_history;
+    let replay_once = startup::replay_on_load(lazy, meta.from_start, meta.needs_history, meta.replayed);
     match checkpoint {
         None if replay_once => rebuild(d, ns, arc)?,
         Some(Err(e)) => {
@@ -7616,9 +7633,11 @@ fn reset_from_checkpoint(d: &Daemon, ns: &str, arc: &Mutex<NsCache>, cp: &Checkp
     d.store.join_into_shadow(ns, generation, buf.into_iter()).map_err(|e| e.to_string())?;
     let control = Control::new(&addr.writer, cp.control.clone(), cp.high);
     let applied: std::collections::BTreeMap<[u8; 32], (u64, u64, Cid)> = cp.frontier.iter().map(|f| (f.writer, (f.seq, f.time_ms, f.commit))).collect();
-    // A state from a checkpoint isn't one from every chain's start (marked
-    // before the swap, so a crash between never claims it is).
+    // A state from a checkpoint isn't one from every chain's start, nor a
+    // replay of the chains (marked before the swap, so a crash between
+    // never claims it is).
     d.store.set_from_start(ns, false).map_err(|e| e.to_string())?;
+    d.store.set_replayed(ns, false).map_err(|e| e.to_string())?;
     if lazy {
         d.store.swap_in_keeping_view(ns, generation, &control, applied.clone()).map_err(|e| e.to_string())?;
     } else {
@@ -7700,10 +7719,15 @@ fn rebuild(d: &Daemon, ns: &str, arc: &Mutex<NsCache>) -> Result<(), String> {
     }
     let applied: std::collections::BTreeMap<[u8; 32], (u64, u64, Cid)> =
         complete.iter().filter_map(|(w, c)| c.last().map(|(seq, cid, wc)| (**w, (*seq, wc.time_ms, *cid)))).collect();
+    // Not whole until the swap: false before it, true (if so) only after,
+    // so a crash between never claims a state whole that isn't.
+    d.store.set_from_start(ns, false).map_err(|e| e.to_string())?;
     d.store.swap_in(ns, generation, &control, applied.clone()).map_err(|e| e.to_string())?;
-    // (After the swap: a crash before it leaves the mark as it was, never
-    // claiming a state from a checkpoint whole.)
-    d.store.set_from_start(ns, from_start).map_err(|e| e.to_string())?;
+    if from_start {
+        d.store.set_from_start(ns, true).map_err(|e| e.to_string())?;
+    }
+    // Replayed once: a lazily held library doesn't replay on each start.
+    d.store.set_replayed(ns, true).map_err(|e| e.to_string())?;
     d.ns_progress.lock().unwrap().remove(ns);
     {
         let mut e = arc.lock().unwrap();
@@ -7780,14 +7804,14 @@ struct CaughtUp {
 /// their view and the change log. Only a batch's commits are in memory.
 /// Misdated commits and late control operations ask for a rebuild, as
 /// before: nothing of these commits is applied then. `turn` is the
-/// library's merging turn: it is let go between batches to anyone waiting
-/// (an own write waits one batch, not the whole catch-up). `only` limits it
-/// to one writer's chain (the node's own, right after it wrote).
-fn catch_up(d: &Daemon, ns: &str, arc: &Mutex<NsCache>, turn: &mut startup::Turn<'_>, only: Option<[u8; 32]>) -> Result<CaughtUp, String> {
-    let (addr, _, mut heads) = chain_heads(d, ns)?;
-    if let Some(w) = only {
-        heads.retain(|(h, _)| *h == w);
-    }
+/// library's merging turn: it is let go before each batch to anyone
+/// waiting (an own write waits one batch, not the whole catch-up).
+/// `own_only`: this node's own new commits alone, one batch at most (an
+/// own write); the rest is left for the next merge. The control operations
+/// of every writer's new commits are added all the same, so the own data
+/// applied can't make any of them late.
+fn catch_up(d: &Daemon, ns: &str, arc: &Mutex<NsCache>, turn: &mut startup::Turn<'_>, own_only: bool) -> Result<CaughtUp, String> {
+    let (addr, own, heads) = chain_heads(d, ns)?;
     let (applied, control) = {
         let e = arc.lock().unwrap();
         (e.applied.clone(), e.control.clone().expect("loaded"))
@@ -7842,7 +7866,9 @@ fn catch_up(d: &Daemon, ns: &str, arc: &Mutex<NsCache>, turn: &mut startup::Turn
             out.rebuild = true;
         }
         new_control.extend(control_here);
-        pending.extend(walked);
+        if !own_only || w == own {
+            pending.extend(walked);
+        }
     }
     if let Some(n) = arc.lock().unwrap().named.as_mut() {
         n.extend(named);
@@ -7886,7 +7912,8 @@ fn catch_up(d: &Daemon, ns: &str, arc: &Mutex<NsCache>, turn: &mut startup::Turn
             progress(d, ns, "Merging its changes", done, Some(total));
         }
     };
-    apply_pending(&d.store, ns, &addr.writer, turn, arc, pending, read, on_batch, &mut out)?;
+    let limit = own_only.then_some(1);
+    apply_pending(&d.store, ns, &addr.writer, turn, arc, pending, limit, read, on_batch, &mut out)?;
     if total > BATCH_COMMITS as u64 {
         d.ns_progress.lock().unwrap().remove(ns);
     }
@@ -7894,8 +7921,10 @@ fn catch_up(d: &Daemon, ns: &str, arc: &Mutex<NsCache>, turn: &mut startup::Turn
 }
 
 /// Applies `pending` (in each writer's order) through the store's merge
-/// engine, a batch at a time, and keeps `arc`'s control and applied points
-/// in step. Between batches the turn goes to anyone waiting for it; what
+/// engine, a batch at a time (at most `limit` batches), and keeps `arc`'s
+/// control and applied points in step. Before each batch the turn goes to
+/// anyone waiting for it (one waiting through the walk before the first
+/// batch, too); what
 /// they applied meanwhile is read back from `arc` before the next batch:
 /// commits applied already are dropped, and a writer whose next commit no
 /// longer follows its applied point (a rebuild or reset in between) waits
@@ -7910,16 +7939,14 @@ fn apply_pending(
     turn: &mut startup::Turn<'_>,
     arc: &Mutex<NsCache>,
     mut pending: Vec<Pending>,
+    limit: Option<usize>,
     read: impl Fn(&Pending) -> Option<Arc<WriterCommit>>,
     mut on_batch: impl FnMut(&[([u8; 32], Arc<WriterCommit>, Cid)], Option<u64>),
     out: &mut CaughtUp,
 ) -> Result<(), String> {
-    let mut first = true;
-    while !pending.is_empty() {
-        if !first {
-            turn.yield_to_waiters();
-        }
-        first = false;
+    let mut applied_batches = 0;
+    while !pending.is_empty() && limit.is_none_or(|l| applied_batches < l) {
+        turn.yield_to_waiters();
         let mut control = {
             let e = arc.lock().unwrap();
             let Some(control) = e.control.clone() else { return Ok(()) };
@@ -7959,6 +7986,7 @@ fn apply_pending(
         if batch.is_empty() {
             continue;
         }
+        applied_batches += 1;
         let (changed, count, n) = match store.apply_batch(ns, creator, &mut control, &batch) {
             Ok(vork_store::BatchOutcome::Applied { changed, count, applied }) => (changed, count, applied),
             Ok(vork_store::BatchOutcome::NeedsRebuild) => {
@@ -8110,13 +8138,14 @@ fn save_checkpoint(d: &Daemon, ns: &str, state: &State, frontier: Vec<Frontier>)
 /// The result's `records` is empty: the records are in the store's view
 /// (`d.store.records(ns)`).
 fn materialize(d: &Daemon, ns: &str) -> Result<vork_core::ops::Merged, String> {
-    merge(d, ns, None)
+    merge(d, ns, false)
 }
 
-/// [`materialize`], or with `only` its new commits of that writer alone
-/// and no checkpoint: an own write while a catch-up is under way waits for
-/// one of its batches, not for the rest of it (ADR-0042 §14).
-fn merge(d: &Daemon, ns: &str, only: Option<[u8; 32]>) -> Result<vork_core::ops::Merged, String> {
+/// [`materialize`], or with `own_only` this node's own new commits alone
+/// (one batch at most; every writer's control operations still) and no
+/// checkpoint: an own write waits for a batch of its own, not for what a
+/// sync fetched (ADR-0042 §14).
+fn merge(d: &Daemon, ns: &str, own_only: bool) -> Result<vork_core::ops::Merged, String> {
     let mut turn = d.merging.enter(ns);
     let arc = ns_entry(d, ns);
     if arc.lock().unwrap().control.is_none() {
@@ -8127,7 +8156,7 @@ fn merge(d: &Daemon, ns: &str, only: Option<[u8; 32]>) -> Result<vork_core::ops:
     let mut words = Vec::new();
     // As it was, until sync brings the history (ADR-0042 §12).
     if !needs_history(d)? {
-        let up = catch_up(d, ns, &arc, &mut turn, only)?;
+        let up = catch_up(d, ns, &arc, &mut turn, own_only)?;
         held_back = up.held_back;
         words = up.deleted_words;
         if up.rebuild {
@@ -8171,7 +8200,7 @@ fn merge(d: &Daemon, ns: &str, only: Option<[u8; 32]>) -> Result<vork_core::ops:
         let usable_checkpoint = has_checkpoint && !e.checkpoint_unusable;
         let lazy_first = lazy && startup::lazy_checkpoints(usable_checkpoint, e.from_start, e.since_checkpoint, seeking);
         let due = e.since_checkpoint >= CHECKPOINT_EVERY || e.ops_since_checkpoint >= CHECKPOINT_OPS;
-        if only.is_none() && (due || lazy_first) && !held_back && e.gaps.is_empty() && (!lazy || lazy_first) && !needs_history(d)? {
+        if !own_only && (due || lazy_first) && !held_back && e.gaps.is_empty() && (!lazy || lazy_first) && !needs_history(d)? {
             e.since_checkpoint = 0;
             e.ops_since_checkpoint = 0;
             let frontier: Vec<Frontier> =
@@ -10286,7 +10315,7 @@ mod merge_tests {
             std::thread::spawn(move || {
                 let mut turn = merging.enter("lib");
                 let mut out = CaughtUp::default();
-                apply_pending(&store, "lib", &CREATOR, &mut turn, &cache, long, read, |_, _| {}, &mut out).unwrap();
+                apply_pending(&store, "lib", &CREATOR, &mut turn, &cache, long, None, read, |_, _| {}, &mut out).unwrap();
                 out
             })
         };
@@ -10297,7 +10326,7 @@ mod merge_tests {
         let began = Instant::now();
         let mut turn = merging.enter("lib");
         let mut out = CaughtUp::default();
-        apply_pending(&store, "lib", &CREATOR, &mut turn, &cache, own, read, |_, _| {}, &mut out).unwrap();
+        apply_pending(&store, "lib", &CREATOR, &mut turn, &cache, own, None, read, |_, _| {}, &mut out).unwrap();
         drop(turn);
         let waited = began.elapsed();
         let synced = sync.join().unwrap();
@@ -10310,5 +10339,92 @@ mod merge_tests {
         let meta = store.merge_meta("lib").unwrap().unwrap();
         assert_eq!(meta.applied.get(&CREATOR).map(|a| a.0), Some(total));
         assert!(store.get_record("lib", &id(total * per)).unwrap().is_some(), "the last commit is in the view");
+    }
+
+    /// A daemon on a store in `dir`, on a stand-in for the vØrk node that
+    /// greets and then answers nothing (merging and writing need no network).
+    async fn test_daemon(dir: &std::path::Path) -> Arc<Daemon> {
+        let (ours, theirs) = tokio::io::duplex(1 << 16);
+        tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(theirs);
+            let hello = vork_api::FromNode::Hello { version: vork_api::VERSION, address: [1; 16] }.encode();
+            vork_api::write_frame(&mut w, &hello).await.unwrap();
+            while vork_api::read_frame(&mut r).await.is_ok() {}
+            drop(w);
+        });
+        let (net, _) = Net::over(ours).await.unwrap();
+        let store = Arc::new(SlabStore::open(dir).unwrap());
+        let args = Args { store: dir.to_path_buf(), device: "test".into(), ..default_args() };
+        Arc::new(new_daemon(store, net, vork_storage_net::node::DestinationHash::new([1; 16]), &[3; 64], &args))
+    }
+
+    /// Publishes `n` commits of another writer (granted `write`) into `ns`'s
+    /// chains without merging them, as a sync's fetch leaves them.
+    async fn foreign_chain(d: &Daemon, ns: &str, seed: [u8; 32], n: u64, per: u64) {
+        let addr = current_addr(d, ns).unwrap();
+        let name = "foreign-test";
+        d.store.create_channel(name, seed, addr.read_key).unwrap();
+        d.store.set_member_channel(name, &addr.ns_id()).unwrap();
+        let not_before = applied_after(d, ns);
+        for seq in 1..=n {
+            let ops = (0..per).map(|i| Op::Set(foreign_id(seq * per + i), "v".into(), Value::Str("x".repeat(1_000)))).collect();
+            publish_channel(d, name, OpsFile { ops }.encode(), false, not_before).await.unwrap();
+        }
+        let c = d.store.own_channel(name).unwrap().unwrap();
+        let writer = ChannelKey::from_secrets(seed, addr.read_key).writer();
+        d.store.set_writer_head(&addr.ns_id(), &vork_store::WriterHead { writer, head: c.head.clone(), commit: c.last.unwrap() }).unwrap();
+        d.store.remove_own_channel(name).unwrap();
+    }
+
+    fn foreign_id(n: u64) -> RecordId {
+        [&n.to_be_bytes()[..], &[0x5a; 8]].concat().try_into().unwrap()
+    }
+
+    /// ADR-0042 §14 at `write_ops`: with a long chain fetched by a sync and
+    /// not yet merged, an own write merges at most one batch of it, whether
+    /// the library's turn is free (the sync still fetching) or held by the
+    /// sync's catch-up; the rest is merged after.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_own_write_merges_one_batch_of_a_sync() {
+        use std::time::Duration;
+        let bound = vork_store::BATCH_TIME + Duration::from_secs(1);
+        let dir = tempfile::tempdir().unwrap();
+        let d = test_daemon(dir.path()).await;
+        write_ops(&d, "lib", vec![Op::Set([0xe0; 16], "title".into(), Value::Str("first".into()))]).await.unwrap();
+        let seed = [0x42; 32];
+        let foreign = ChannelKey::from_secrets(seed, current_addr(&d, "lib").unwrap().read_key).writer();
+        write_ops(&d, "lib", vec![Op::Grant(foreign, vec![Right::Write])]).await.unwrap();
+        // Three batches' worth: commits of 1,000 operations, 20 to a batch.
+        let per = 1_000u64;
+        let n = 3 * BATCH_OPS as u64 / per;
+        foreign_chain(&d, "lib", seed, n, per).await;
+        let foreign_applied = |d: &Daemon| d.store.merge_meta("lib").unwrap().unwrap().applied.get(&foreign).map_or(0, |a| a.0);
+
+        // The turn free: the sync has fetched, not merged yet.
+        let began = Instant::now();
+        write_ops(&d, "lib", vec![Op::Set([0xe1; 16], "title".into(), Value::Str("mine".into()))]).await.unwrap();
+        let waited = began.elapsed();
+        assert!(d.store.get_record("lib", &[0xe1; 16]).unwrap().is_some(), "the own write is in the view");
+        assert!(waited <= bound, "the own write waited {waited:?} (the turn free)");
+        assert!(foreign_applied(&d) < n, "the rest is left for the sync's merge");
+
+        // The turn held by the sync's catch-up.
+        let sync = {
+            let d = d.clone();
+            tokio::task::spawn_blocking(move || materialize(&d, "lib").map(|_| ()))
+        };
+        while !d.merging.busy("lib") {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let began = Instant::now();
+        write_ops(&d, "lib", vec![Op::Set([0xe2; 16], "title".into(), Value::Str("mine too".into()))]).await.unwrap();
+        let waited = began.elapsed();
+        assert!(d.store.get_record("lib", &[0xe2; 16]).unwrap().is_some(), "the second own write is in the view");
+        assert!(waited <= bound, "the own write waited {waited:?} (a catch-up under way)");
+        sync.await.unwrap().unwrap();
+        materialize(&d, "lib").unwrap();
+        assert_eq!(foreign_applied(&d), n, "the sync's chain is merged whole in the end");
+        assert!(d.store.get_record("lib", &foreign_id(n * per)).unwrap().is_some());
     }
 }

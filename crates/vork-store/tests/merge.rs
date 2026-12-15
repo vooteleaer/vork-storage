@@ -447,6 +447,27 @@ fn from_start_is_kept() {
     assert!(!st.merge_meta("lib").unwrap().unwrap().from_start);
 }
 
+/// A lazily held library's replay of its chains is noted, and the note is
+/// kept across restarts: it isn't replayed again on every start.
+#[test]
+fn replayed_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let commits = history(9, 20, 10, 3, T0);
+    {
+        let st = store(dir.path());
+        let mut control = new_control();
+        apply_all(&st, "lib", &mut control, &commits);
+        assert!(!st.merge_meta("lib").unwrap().unwrap().replayed);
+        st.set_replayed("lib", true).unwrap();
+    }
+    let st = store(dir.path());
+    let meta = st.merge_meta("lib").unwrap().unwrap();
+    assert!(meta.replayed && !meta.from_start);
+    assert_eq!(meta.applied, applied_points(&commits), "the rest of the meta is intact");
+    st.set_replayed("lib", false).unwrap();
+    assert!(!st.merge_meta("lib").unwrap().unwrap().replayed);
+}
+
 #[test]
 fn needs_history_is_kept() {
     let dir = tempfile::tempdir().unwrap();
