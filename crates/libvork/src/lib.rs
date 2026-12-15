@@ -399,6 +399,10 @@ pub enum Request {
     /// Fetches the library's whole history and checks the checkpoint this
     /// node started from against it (ADR-0018).
     NsVerify { ns: String },
+    /// Rebuilds the library's merge state from its checkpoint and chains
+    /// here (ADR-0042, "Repair"), aside, and swaps it in; answers
+    /// (`Verified`) once it is in.
+    LibraryRepair { ns: String },
     /// Makes a new library `name` a share of `source` (ADR-0021): the
     /// records matching `terms` (or the records `ids`), without the
     /// attributes `omit` names (`exif:gps*` for a prefix), kept up to date by

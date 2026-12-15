@@ -105,6 +105,8 @@ The chains are the journal and `STATE` is derived from them, so repair is a rebu
 - **A peer's checkpoint that disagrees.** When a checkpoint fetched from a peer has the same frontier as the node's own checkpoint and a different root, one of them is wrong. vorkd rebuilds once from the chains. If its checkpoint still differs, it logs the difference and does not try again for that peer and frontier.
 - **By hand:** `vork-storage library repair LIB`.
 
+A repair starts from the local checkpoint and the commits since when the checkpoint loads and those commits go on from it (none misdated, no control operation older than its data), so the history before it needn't be fetched; otherwise from the chains. A lazily held library repaired from its checkpoint keeps its view and, if what came since needs the whole chains, waits for a newer checkpoint (§12). The answer to `library repair` comes once the new state is swapped in.
+
 The index file itself is protected by redb's checksums and quick repair.
 
 ## Consequences

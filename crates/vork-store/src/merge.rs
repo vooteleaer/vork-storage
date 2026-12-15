@@ -73,6 +73,22 @@ pub struct MergeMeta {
     pub accepted: BTreeMap<WriterKey, (u64, u64)>,
 }
 
+/// What [`SlabStore::swap_in_as`] sets beside the state it swaps in.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Swap {
+    /// Each writer's applied point (see [`MergeMeta::applied`]).
+    pub applied: BTreeMap<WriterKey, (u64, u64, Cid)>,
+    /// Each writer's last accepted commit, where it differs (see [`MergeMeta::accepted`]).
+    pub accepted: BTreeMap<WriterKey, (u64, u64)>,
+    /// Built from every chain's start (see [`MergeMeta::from_start`]).
+    pub from_start: bool,
+    /// Replayed from the chains here (see [`MergeMeta::replayed`]).
+    pub replayed: bool,
+    /// Leave the view as it is (a lazily held library, see
+    /// [`SlabStore::swap_in_keeping_view`]).
+    pub keep_view: bool,
+}
+
 /// What [`SlabStore::apply_batch`] did.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BatchOutcome {
@@ -548,7 +564,19 @@ impl SlabStore {
     /// is brought in line after it by [`Self::reconcile_view`], which also
     /// drops the old generation.
     pub fn swap_in(&self, ns: &str, generation: u32, control: &Control, applied: BTreeMap<WriterKey, (u64, u64, Cid)>) -> Result<(), StoreError> {
-        self.swap(ns, generation, control, applied, Walk::From(None))
+        self.swap(ns, generation, control, applied, Walk::From(None), None)
+    }
+
+    /// [`Self::swap_in`] (or, with `keep_view`, [`Self::swap_in_keeping_view`])
+    /// that also sets, in the same transaction, what a rebuild knows of the
+    /// new state: the last accepted times, whether it is from every chain's
+    /// start, whether it is a replay of the chains. It clears `needs_history`:
+    /// the state swapped in is the rebuild that waited for it. A crash
+    /// leaves either the old state with its meta or the new with its own.
+    pub fn swap_in_as(&self, ns: &str, generation: u32, control: &Control, swap: Swap) -> Result<(), StoreError> {
+        let walk = if swap.keep_view { Walk::Idle } else { Walk::From(None) };
+        let applied = swap.applied.clone();
+        self.swap(ns, generation, control, applied, walk, Some(swap))
     }
 
     /// [`Self::swap_in`] for a lazily held library, whose view keeps records
@@ -556,10 +584,10 @@ impl SlabStore {
     /// left as it is, and [`Self::reconcile_view`] only drops the old
     /// generation. The records later commits touch are written as usual.
     pub fn swap_in_keeping_view(&self, ns: &str, generation: u32, control: &Control, applied: BTreeMap<WriterKey, (u64, u64, Cid)>) -> Result<(), StoreError> {
-        self.swap(ns, generation, control, applied, Walk::Idle)
+        self.swap(ns, generation, control, applied, Walk::Idle, None)
     }
 
-    fn swap(&self, ns: &str, generation: u32, control: &Control, applied: BTreeMap<WriterKey, (u64, u64, Cid)>, walk: Walk) -> Result<(), StoreError> {
+    fn swap(&self, ns: &str, generation: u32, control: &Control, applied: BTreeMap<WriterKey, (u64, u64, Cid)>, walk: Walk, set: Option<Swap>) -> Result<(), StoreError> {
         let w = self.write()?;
         let mut meta = meta_in(&w, ns)?.unwrap_or_default();
         Self::building(&meta, ns, generation)?;
@@ -570,6 +598,12 @@ impl SlabStore {
         meta.public.ignored_data = std::mem::take(&mut meta.building_ignored);
         meta.creator = Some(*control.creator());
         meta.walk = walk;
+        if let Some(set) = set {
+            meta.public.accepted = set.accepted;
+            meta.public.from_start = set.from_start;
+            meta.public.replayed = set.replayed;
+            meta.public.needs_history = false;
+        }
         write_meta(&w, ns, &meta)?;
         w.commit()?;
         Ok(())
@@ -805,6 +839,27 @@ impl SlabStore {
         let mut meta = meta_in(&w, ns)?.unwrap_or_default();
         meta.public.accepted = accepted;
         write_meta(&w, ns, &meta)?;
+        w.commit()?;
+        Ok(())
+    }
+
+    /// Drops library `ns`'s merge state and meta, keeping its view: the
+    /// library as a store from before ADR-0042 holds it (the upgrade builds
+    /// the state again).
+    pub fn drop_merge_state(&self, ns: &str) -> Result<(), StoreError> {
+        let w = self.write()?;
+        drop_state_of(&w, ns)?;
+        w.commit()?;
+        Ok(())
+    }
+
+    /// For tests of repair: junk in record `id`'s entry of library `ns`'s
+    /// current generation, as a damaged disk leaves it.
+    #[doc(hidden)]
+    pub fn damage_state_entry(&self, ns: &str, id: &RecordId) -> Result<(), StoreError> {
+        let w = self.write()?;
+        let generation = meta_in(&w, ns)?.map_or(0, |m| m.public.generation);
+        w.open_table(STATE)?.insert(state_key(ns, generation, id).as_slice(), b"\xffjunk".as_slice())?;
         w.commit()?;
         Ok(())
     }

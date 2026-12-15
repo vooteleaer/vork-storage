@@ -4023,6 +4023,20 @@ async fn handle(d: &Daemon, req: Request) -> Result<Response, String> {
             Ok(Response::Verified { ok, detail })
         }
 
+        Request::LibraryRepair { ns } => {
+            // ADR-0042, "Repair": rebuilt aside and swapped in; the answer
+            // comes once it's in.
+            if ns.starts_with("ch-") || d.store.ns_info(&ns).map_err(|e| e.to_string())?.is_none() {
+                return Err(format!("no library {ns}"));
+            }
+            let (ok, detail) = match repair(d, &ns)? {
+                Rebuilt::Built => (true, format!("{ns}: rebuilt, {} record(s)", d.store.record_count(&ns).map_err(|e| e.to_string())?)),
+                Rebuilt::NeedsHistory => (false, format!("{ns}: needs the history before its checkpoint, which isn't here; fetching it, then rebuilding")),
+                Rebuilt::AwaitsCheckpoint => (false, format!("{ns}: held lazily; it waits for a grant holder's newer checkpoint")),
+            };
+            Ok(Response::Verified { ok, detail })
+        }
+
         Request::NsKeep { ns, mode } => {
             let by_rules = match mode.as_str() {
                 "all" => false,
@@ -4742,6 +4756,7 @@ async fn ns_sync_one(d: Arc<Daemon>, running: NsRunning, ns: String) {
 }
 
 async fn ns_round(d: &Daemon, ns: &str) {
+    upgrade(d, ns);
     // A storage-less node's own chain after a restart: back from the
     // nodes holding its files first. Until then, nothing is merged
     // (or checkpointed) from the part of it that is here.
@@ -5089,11 +5104,12 @@ async fn sync_ns(d: &Daemon, ns: &str) -> Result<(), String> {
         if let Some(e) = ns_entry_get(d, ns) {
             e.lock().unwrap().fetch_whole = false;
         }
-        if needs_history {
-            // ADR-0042 Task 5: by the rebuild bridge (chains in memory).
-            d.store.set_needs_history(ns, false).map_err(|e| e.to_string())?;
-            if !rebuilt {
-                rebuild_now(d, ns)?;
+        if needs_history && !rebuilt {
+            // Still marked, so a history that didn't come (peers lack it)
+            // builds from what's here rather than asking again; the swap
+            // clears the mark (ADR-0042 §12).
+            if rebuild(d, ns, false)? != Rebuilt::Built {
+                d.store.set_needs_history(ns, false).map_err(|e| e.to_string())?;
             }
         }
         changed = true;
@@ -5177,8 +5193,7 @@ fn verify_checkpoint(d: &Daemon, ns: &str) -> Result<(bool, String), String> {
         Some(p) => {
             // Don't use it: rebuild from the history, and make a checkpoint of our own.
             d.store.remove_ns_checkpoint(ns).map_err(|e| e.to_string())?;
-            // ADR-0042 Task 5: by the rebuild bridge (chains in memory).
-            rebuild_now(d, ns)?;
+            rebuild(d, ns, false)?;
             Ok((false, format!("checkpoint {file} does NOT match the history ({p}); dropped, rebuilding from the history")))
         }
     }
@@ -5333,9 +5348,14 @@ mod counts {
     thread_local! {
         pub static OPS_READS: Cell<u64> = const { Cell::new(0) };
         pub static REBUILDS: Cell<u64> = const { Cell::new(0) };
+        /// The most operations a rebuild held in memory at once.
+        pub static REBUILD_HELD: Cell<u64> = const { Cell::new(0) };
     }
     pub fn bump(c: &'static std::thread::LocalKey<Cell<u64>>) {
         c.with(|c| c.set(c.get() + 1));
+    }
+    pub fn peak(c: &'static std::thread::LocalKey<Cell<u64>>, n: u64) {
+        c.with(|c| c.set(c.get().max(n)));
     }
     pub fn get(c: &'static std::thread::LocalKey<Cell<u64>>) -> u64 {
         c.with(Cell::get)
@@ -5435,9 +5455,15 @@ async fn advance_lazy(d: &Daemon, ns: &str, link: LinkId) -> Result<Option<FileR
     let addr = current_addr(d, ns)?;
     let merged = materialize(d, ns)?;
     // The commits applied since the checkpoint.
-    let applied = ns_entry(d, ns).lock().unwrap().applied.clone();
+    let (applied, awaiting) = {
+        let e = ns_entry(d, ns);
+        let e = e.lock().unwrap();
+        (e.applied.clone(), e.awaiting_checkpoint)
+    };
     let at = |frontier: &[Frontier], w: &[u8; 32]| frontier.iter().find(|f| f.writer == *w).map_or(0, |f| f.seq);
-    if applied.iter().map(|(w, (seq, _, _))| seq.saturating_sub(at(&old_frontier, w))).sum::<u64>() < CHECKPOINT_EVERY as u64 {
+    // One that waits for a newer checkpoint (ADR-0042 §12) applies nothing
+    // meanwhile: any newer one will do.
+    if !awaiting && applied.iter().map(|(w, (seq, _, _))| seq.saturating_sub(at(&old_frontier, w))).sum::<u64>() < CHECKPOINT_EVERY as u64 {
         return Ok(None);
     }
     let holds_grant = |w: &[u8; 32]| *w == addr.writer || merged.writers.get(w).is_some_and(|r| r.contains(&Right::Grant));
@@ -7405,6 +7431,9 @@ struct NsCache {
     /// Checkpoints grant holders named in commits after the local
     /// checkpoint (writer, sequence number, file); None until looked for.
     named: Option<Vec<([u8; 32], u64, FileRef)>>,
+    /// A lazily held library needed a rebuild (ADR-0042 §12): it keeps what
+    /// it has and waits for a grant holder's newer checkpoint.
+    awaiting_checkpoint: bool,
 }
 
 /// A checkpoint is written after this many new commits (ADR-0018), or
@@ -7596,26 +7625,23 @@ fn load_merge(d: &Daemon, ns: &str, arc: &Mutex<NsCache>) -> Result<(), String> 
         arc.lock().unwrap().checkpoint_unusable = true;
     };
     let Some(meta) = d.store.merge_meta(ns).map_err(|e| e.to_string())? else {
-        // ADR-0042 Task 5: the upgrade (no merge state yet) starts from the
-        // local checkpoint, else rebuilds from the chains, with these
-        // bridges; Task 5 builds it as one shadow with the commits since.
-        match &checkpoint {
-            Some(Ok(cp)) => {
-                if reset_from_checkpoint(d, ns, arc, cp)? {
-                    return Ok(());
-                }
-                unusable("its state doesn't load");
-            }
-            Some(Err(e)) => unusable(e),
-            None => {}
+        // The upgrade (ADR-0042 §8): a library from before the merge state
+        // builds it once, aside, from the local checkpoint and the commits
+        // since (else from the chains), and swaps it in. Apps read the view
+        // as it was meanwhile.
+        if let Some(Err(e)) = &checkpoint {
+            unusable(e);
         }
-        return rebuild(d, ns, arc);
+        println!("library {ns}: building its merge state (once)");
+        rebuild_in(d, ns, arc, matches!(checkpoint, Some(Ok(_))))?;
+        return Ok(());
     };
     let control = match Control::decode(&addr.writer, &meta.control) {
         Ok(c) => c,
         Err(e) => {
             println!("{ns}: damaged merge meta ({e}), rebuilding");
-            return rebuild(d, ns, arc);
+            repair_in(d, ns, arc)?;
+            return Ok(());
         }
     };
     {
@@ -7631,16 +7657,19 @@ fn load_merge(d: &Daemon, ns: &str, arc: &Mutex<NsCache>) -> Result<(), String> 
     // A lazily held library checkpoints only a state built from every
     // chain's start (kept in the merge meta). One without a usable
     // checkpoint whose state isn't known to be so replays its chains once
-    // to find out: that it did is kept (`replayed`), so a restart loads
-    // only the meta, even when the chains' start isn't here.
-    // ADR-0042 Task 5: that replay is the rebuild bridge (chains in memory).
+    // to find out (streamed, as every rebuild): that it did is kept
+    // (`replayed`), so a restart loads only the meta, even when the chains'
+    // start isn't here. With no usable checkpoint there is none newer to
+    // wait for (ADR-0042 §12): the chains are all it has.
     let replay_once = startup::replay_on_load(lazy, meta.from_start, meta.needs_history, meta.replayed);
     match checkpoint {
-        None if replay_once => rebuild(d, ns, arc)?,
+        None if replay_once => {
+            rebuild_in(d, ns, arc, false)?;
+        }
         Some(Err(e)) => {
             unusable(&e);
             if replay_once {
-                rebuild(d, ns, arc)?;
+                rebuild_in(d, ns, arc, false)?;
             }
         }
         // A checkpoint ahead of the state (one installed just before a
@@ -7649,7 +7678,7 @@ fn load_merge(d: &Daemon, ns: &str, arc: &Mutex<NsCache>) -> Result<(), String> 
             let applied = arc.lock().unwrap().applied.clone();
             if cp.frontier.iter().any(|f| applied.get(&f.writer).is_none_or(|a| a.0 < f.seq)) && !reset_from_checkpoint(d, ns, arc, &cp)? {
                 unusable("its state doesn't load");
-                rebuild(d, ns, arc)?;
+                rebuild_in(d, ns, arc, false)?;
             }
         }
         None => {}
@@ -7657,84 +7686,373 @@ fn load_merge(d: &Daemon, ns: &str, arc: &Mutex<NsCache>) -> Result<(), String> 
     Ok(())
 }
 
+/// The upgrade at start (ADR-0042 §8): a library with no merge state yet
+/// builds it now, before its first sync round, one library at a time.
+fn upgrade(d: &Daemon, ns: &str) {
+    static ONE: Mutex<()> = Mutex::new(());
+    if ns.starts_with("ch-") || !matches!(d.store.merge_meta(ns), Ok(None)) || !matches!(d.store.ns_info(ns), Ok(Some(_))) {
+        return;
+    }
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    if !matches!(d.store.merge_meta(ns), Ok(None)) {
+        return; // built meanwhile (a reader's merge)
+    }
+    if let Err(e) = materialize(d, ns) {
+        eprintln!("library {ns}: building its merge state: {e}");
+    }
+}
+
 /// How many checkpoint entries go into the store at a time.
 const JOIN_BATCH: usize = 1_000;
 
-/// Makes checkpoint `cp` library `ns`'s state: its records (those of the
-/// leaves held here, for a lazily held library) are built aside and swapped
-/// in, with its control part and frontier. The commits after it apply on
-/// the next merge. False, changing nothing, if its state doesn't load.
-///
-/// ADR-0042 Task 5: a bridge; Task 5's rebuild adds the commits since the
-/// checkpoint to the shadow before swapping it in.
-fn reset_from_checkpoint(d: &Daemon, ns: &str, arc: &Mutex<NsCache>, cp: &Checkpoint) -> Result<bool, String> {
+/// What a rebuild did.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Rebuilt {
+    /// A new state is swapped in and the view is in line with it.
+    Built,
+    /// The history before the checkpoint isn't here: the state stays as it
+    /// is, and sync fetches the history, then rebuilds (ADR-0042 §12).
+    NeedsHistory,
+    /// A lazily held library: it keeps what it has and waits for a grant
+    /// holder's newer checkpoint (ADR-0042 §12).
+    AwaitsCheckpoint,
+}
+
+/// A rebuild's commits as its walk found them (ADR-0042 §5): where each
+/// counted commit is and how many operations it has, not the operations
+/// (read again a batch at a time), and the control operations of the
+/// commits that count (few and small: they go first).
+#[derive(Default)]
+struct RebuildWalk {
+    /// The commits that count, each writer's oldest first; `commit` is
+    /// kept only for those with no operations (declared lost, or empty).
+    commits: Vec<Pending>,
+    control: Vec<(vork_core::ops::Stamp, Op)>,
+    /// Each writer's applied point after it: its last commit, at its own
+    /// time (as every node has it in its checkpoint frontier).
+    applied: std::collections::BTreeMap<[u8; 32], (u64, u64, Cid)>,
+    /// Where they differ, the last accepted commit's time (see `last_time`).
+    accepted: std::collections::BTreeMap<[u8; 32], (u64, u64)>,
+    /// Every chain walked reaches back to its start.
+    from_start: bool,
+    /// Commits walked, and their operations (towards the next checkpoint).
+    walked: usize,
+    ops: usize,
+    /// Checkpoints named in the commits after the checkpoint built from.
+    named: Option<Vec<([u8; 32], u64, FileRef)>>,
+}
+
+/// One commit as a rebuild's walk keeps it: its place, and its control
+/// operations.
+type Placed = (Pending, Vec<(vork_core::ops::Stamp, Op)>);
+
+/// Writer `w`'s commits after seq `after`, back from `last` to `stop`,
+/// oldest first (see [`walk_back`]): places only, and each commit's control
+/// operations and the checkpoints it names. Whether the walk is complete.
+fn walk_places(d: &Daemon, addr: &ChannelAddr, w: [u8; 32], last: Option<CommitRef>, stop: Option<Cid>, after: u64) -> (Vec<Placed>, bool, Vec<([u8; 32], u64, FileRef)>) {
+    let mut out = Vec::new();
+    let mut named = Vec::new();
+    let complete = walk_back(d, addr, last, stop, |c, cid, file| {
+        if c.seq <= after {
+            return;
+        }
+        let mut control = Vec::new();
+        for (i, op) in file.ops.iter().enumerate() {
+            if ops::is_control(op) {
+                control.push(((c.time_ms, w, c.seq, i as u32), op.clone()));
+            }
+            if let Op::Checkpoint(f) = op {
+                named.push((w, c.seq, *f));
+            }
+        }
+        let n = file.ops.len();
+        // Nothing to read again for a commit with no operations (one
+        // declared lost has no operations file to read).
+        let commit = (n == 0).then(|| Arc::new(WriterCommit { seq: c.seq, time_ms: c.time_ms, ops: Vec::new() }));
+        out.push((Pending { writer: w, seq: c.seq, cid, time_ms: c.time_ms, root: c.root, ops: n, commit }, control));
+    });
+    out.reverse();
+    named.reverse();
+    (out, complete, named)
+}
+
+/// Notes which writers' chains here have a gap (walked incomplete).
+fn note_gaps(arc: &Mutex<NsCache>, walks: Vec<([u8; 32], bool)>) {
+    let mut e = arc.lock().unwrap();
+    for (w, complete) in walks {
+        if complete {
+            e.gaps.remove(&w);
+        } else {
+            e.gaps.insert(w);
+        }
+    }
+}
+
+/// Every writer chain held here, from its start, for a rebuild: the
+/// commits that count by the rule every node keeps (`ops::accepted`), and
+/// each writer's applied point at its last commit. A writer whose chain has
+/// a gap is left out until it's filled (its later commits alone would mark
+/// it applied past the missing ones).
+fn walk_from_start(d: &Daemon, ns: &str, arc: &Mutex<NsCache>) -> Result<RebuildWalk, String> {
+    let (addr, _, heads) = chain_heads(d, ns)?;
+    let now = now_ms();
+    let mut out = RebuildWalk { from_start: true, ..Default::default() };
+    let mut walks = Vec::new();
+    for (w, last) in heads {
+        let (walked, complete, _) = walk_places(d, &addr, w, last, None, 0);
+        walks.push((w, complete));
+        out.walked += walked.len();
+        out.ops += walked.iter().map(|(p, _)| p.ops).sum::<usize>();
+        if walked.first().is_some_and(|(p, _)| p.seq != 1) {
+            out.from_start = false;
+        }
+        if !complete {
+            continue;
+        }
+        let dated: Vec<WriterCommit> = walked.iter().map(|(p, _)| WriterCommit { seq: p.seq, time_ms: p.time_ms, ops: Vec::new() }).collect();
+        let accepted = ops::accepted(&dated, now);
+        let last_time = accepted.last().map_or(0, |c| c.time_ms);
+        let counted: std::collections::HashSet<u64> = accepted.iter().map(|c| c.seq).collect();
+        if let Some((p, _)) = walked.last() {
+            out.applied.insert(w, (p.seq, p.time_ms, p.cid));
+            if last_time != p.time_ms {
+                out.accepted.insert(w, (p.seq, last_time));
+            }
+        }
+        for (p, control) in walked {
+            if counted.contains(&p.seq) {
+                out.control.extend(control);
+                out.commits.push(p);
+            }
+        }
+    }
+    note_gaps(arc, walks);
+    Ok(out)
+}
+
+/// The commits after checkpoint `cp`'s frontier, for a rebuild from it.
+/// None when they can't go on from it as they did when they applied: a
+/// commit dated before its writer's last one or more than a day ahead, or a
+/// control operation older than the checkpoint's data (those rebuild from
+/// the chains, as before). A writer whose chain here has a gap stays at the
+/// frontier.
+fn walk_since(d: &Daemon, ns: &str, arc: &Mutex<NsCache>, cp: &Checkpoint) -> Result<Option<RebuildWalk>, String> {
+    let (addr, _, heads) = chain_heads(d, ns)?;
+    let now = now_ms();
+    let floors: HashMap<[u8; 32], &Frontier> = cp.frontier.iter().map(|f| (f.writer, f)).collect();
+    let mut out = RebuildWalk { applied: cp.frontier.iter().map(|f| (f.writer, (f.seq, f.time_ms, f.commit))).collect(), named: Some(Vec::new()), ..Default::default() };
+    let mut walks = Vec::new();
+    let mut since_ok = true;
+    for (w, last) in heads {
+        let floor = floors.get(&w);
+        let after = floor.map_or(0, |f| f.seq);
+        let (walked, complete, named) = walk_places(d, &addr, w, last, floor.map(|f| f.commit), after);
+        walks.push((w, complete));
+        out.named.get_or_insert_default().extend(named);
+        if !complete || walked.first().is_some_and(|(p, _)| p.seq != after + 1) {
+            continue;
+        }
+        let mut prev = floor.map_or(0, |f| f.time_ms);
+        for (p, _) in &walked {
+            if p.time_ms < prev || p.time_ms > now + MAX_CLOCK_AHEAD_MS {
+                since_ok = false;
+            }
+            prev = p.time_ms;
+        }
+        if let Some((p, _)) = walked.last() {
+            out.applied.insert(w, (p.seq, p.time_ms, p.cid));
+        }
+        out.walked += walked.len();
+        out.ops += walked.iter().map(|(p, _)| p.ops).sum::<usize>();
+        for (p, control) in walked {
+            out.control.extend(control);
+            out.commits.push(p);
+        }
+    }
+    note_gaps(arc, walks);
+    if !since_ok || out.control.iter().any(|(s, _)| cp.high.is_some_and(|h| h > *s)) {
+        return Ok(None);
+    }
+    Ok(Some(out))
+}
+
+/// Builds library `ns`'s state aside (a new generation, ADR-0042 §11) from
+/// checkpoint `base`'s records (those of the leaves held here, for a lazily
+/// held library), if any, and `walk`'s commits, control first as
+/// `State::build` does, a batch at a time; swaps it in with its meta in one
+/// transaction, then brings the view in line in bounded steps. Readers see
+/// the old state and view until then. False, changing nothing, if `base`'s
+/// state doesn't load.
+fn build(d: &Daemon, ns: &str, arc: &Mutex<NsCache>, base: Option<&Checkpoint>, walk: RebuildWalk) -> Result<bool, String> {
     let addr = current_addr(d, ns)?;
     let lazy = d.store.ns_lazy(ns).map_err(|e| e.to_string())?;
     let began = Instant::now();
     let generation = d.store.begin_shadow(ns).map_err(|e| e.to_string())?;
-    let mut buf: Vec<(RecordId, vork_core::ops::StampedRecord)> = Vec::new();
-    let mut joined: Result<(), String> = Ok(());
-    let mut each = |id, r| {
-        buf.push((id, r));
-        if buf.len() >= JOIN_BATCH && joined.is_ok() {
-            joined = d.store.join_into_shadow(ns, generation, buf.drain(..)).map_err(|e| e.to_string());
-        }
+    let mut control = match base {
+        Some(cp) => Control::new(&addr.writer, cp.control.iter().cloned().chain(walk.control).collect(), cp.high),
+        None => Control::new(&addr.writer, walk.control, None),
     };
-    let read = if lazy { cp.for_each_present(&*d.store, &mut each) } else { cp.for_each(&*d.store, &mut each) };
-    if let Err(e) = read {
-        println!("library {ns}: checkpoint doesn't load: {e}");
-        return Ok(false); // the shadow is dropped by the next one, or at start
+    if let Some(cp) = base {
+        let mut buf: Vec<(RecordId, vork_core::ops::StampedRecord)> = Vec::new();
+        let mut joined: Result<(), String> = Ok(());
+        let mut each = |id, r| {
+            buf.push((id, r));
+            if buf.len() >= JOIN_BATCH && joined.is_ok() {
+                joined = d.store.join_into_shadow(ns, generation, buf.drain(..)).map_err(|e| e.to_string());
+            }
+        };
+        let read = if lazy { cp.for_each_present(&*d.store, &mut each) } else { cp.for_each(&*d.store, &mut each) };
+        if let Err(e) = read {
+            println!("library {ns}: checkpoint doesn't load: {e}");
+            return Ok(false); // the shadow is dropped by the next one, or at start
+        }
+        joined?;
+        d.store.join_into_shadow(ns, generation, buf.into_iter()).map_err(|e| e.to_string())?;
     }
-    joined?;
-    d.store.join_into_shadow(ns, generation, buf.into_iter()).map_err(|e| e.to_string())?;
-    let control = Control::new(&addr.writer, cp.control.clone(), cp.high);
-    let applied: std::collections::BTreeMap<[u8; 32], (u64, u64, Cid)> = cp.frontier.iter().map(|f| (f.writer, (f.seq, f.time_ms, f.commit))).collect();
-    // A state from a checkpoint isn't one from every chain's start, nor a
-    // replay of the chains (marked before the swap, so a crash between
-    // never claims it is).
-    d.store.set_from_start(ns, false).map_err(|e| e.to_string())?;
-    d.store.set_replayed(ns, false).map_err(|e| e.to_string())?;
-    // (The frontier's times are the last commits' own: no accepted times.)
-    d.store.set_accepted(ns, Default::default()).map_err(|e| e.to_string())?;
-    if lazy {
-        d.store.swap_in_keeping_view(ns, generation, &control, applied.clone()).map_err(|e| e.to_string())?;
-    } else {
-        d.store.swap_in(ns, generation, &control, applied.clone()).map_err(|e| e.to_string())?;
+    let total = walk.commits.len() as u64;
+    let mut done = 0;
+    for range in batches(walk.commits.iter().map(|p| p.ops)) {
+        let mut batch = Vec::with_capacity(range.len());
+        for p in &walk.commits[range] {
+            let commit = match p.commit.clone() {
+                Some(c) => c,
+                None => match local_ops(d, &p.root) {
+                    Some(ops) => Arc::new(WriterCommit { seq: p.seq, time_ms: p.time_ms, ops: ops.ops }),
+                    None => {
+                        // Gone since the walk (evicted): the next full merge
+                        // rebuilds again, its walk finding the gap.
+                        arc.lock().unwrap().rebuild_due = true;
+                        return Err(format!("library {ns}: writer {}…'s version {} went missing during a rebuild; trying again", &hex(&p.writer)[..12], p.seq));
+                    }
+                },
+            };
+            batch.push((p.writer, commit, p.cid));
+        }
+        #[cfg(test)]
+        counts::peak(&counts::REBUILD_HELD, batch.iter().map(|(_, c, _)| c.ops.len() as u64).sum());
+        if total > BATCH_COMMITS as u64 {
+            progress(d, ns, "Rebuilding its records", done, Some(total));
+        }
+        d.store.apply_shadow_batch(ns, generation, &mut control, &batch).map_err(|e| e.to_string())?;
+        done += batch.len() as u64;
     }
+    // In with its meta in one transaction: from the start only if built so,
+    // a replay only if from the chains, the last accepted times; a crash
+    // leaves the old state with its own meta.
+    let swap = vork_store::Swap {
+        applied: walk.applied.clone(),
+        accepted: walk.accepted.clone(),
+        from_start: base.is_none() && walk.from_start,
+        replayed: base.is_none(),
+        keep_view: lazy && base.is_some(),
+    };
+    d.store.swap_in_as(ns, generation, &control, swap).map_err(|e| e.to_string())?;
     {
         let mut e = arc.lock().unwrap();
         e.control = Some(control);
         e.scanned.clear();
-        e.applied = applied.into_iter().collect();
-        e.accepted.clear();
-        e.since_checkpoint = 0;
-        e.ops_since_checkpoint = 0;
-        e.from_start = false;
-        e.checkpoint_unusable = false;
+        e.rebuild_due = false;
+        e.awaiting_checkpoint = false;
+        e.applied = walk.applied.into_iter().collect();
+        e.accepted = walk.accepted.into_iter().collect();
+        if base.is_some() {
+            e.since_checkpoint = walk.walked;
+            e.ops_since_checkpoint = walk.ops;
+            e.checkpoint_unusable = false;
+        } else {
+            e.since_checkpoint += walk.walked;
+            e.ops_since_checkpoint += walk.ops;
+        }
+        e.from_start = base.is_none() && walk.from_start;
         e.reconcile = true;
-        e.named = None;
+        e.named = if base.is_some() { walk.named } else { None };
     }
-    println!("library {ns}: state from checkpoint ({} writer(s)) in {:.1} s", cp.frontier.len(), began.elapsed().as_secs_f64());
+    reconcile(d, ns, "Rebuilding its records")?;
+    d.ns_progress.lock().unwrap().remove(ns);
+    match base {
+        Some(cp) => println!("library {ns}: state from checkpoint ({} writer(s)) and {total} commit(s) since, in {:.1} s", cp.frontier.len(), began.elapsed().as_secs_f64()),
+        None => println!("library {ns}: rebuilt from its chains, {total} commit(s), in {:.1} s", began.elapsed().as_secs_f64()),
+    }
     trim_memory();
     Ok(true)
 }
 
-/// Rebuilds library `ns`'s state from every writer chain held here (a late
-/// grant or revoke, a misdated commit, damaged state): built aside, control
-/// first as `State::build` does, then swapped in; the view is brought in
-/// line on the next merge. When the history before the checkpoint isn't
-/// here, the state stays as it is and the library is marked as needing it.
-///
-/// ADR-0042 Task 5: a bridge; the chains are read whole into memory (as
-/// before), where Task 5 streams them a batch at a time.
-fn rebuild(d: &Daemon, ns: &str, arc: &Mutex<NsCache>) -> Result<(), String> {
+/// Makes checkpoint `cp` library `ns`'s state, alone (see [`build`]): the
+/// commits after it apply on the next merge. False, changing nothing, if
+/// its state doesn't load.
+fn reset_from_checkpoint(d: &Daemon, ns: &str, arc: &Mutex<NsCache>, cp: &Checkpoint) -> Result<bool, String> {
+    let walk = RebuildWalk { applied: cp.frontier.iter().map(|f| (f.writer, (f.seq, f.time_ms, f.commit))).collect(), ..Default::default() };
+    build(d, ns, arc, Some(cp), walk)
+}
+
+/// A lazily held library that needed a rebuild keeps what it has and waits
+/// for a grant holder's newer checkpoint (ADR-0042 §12).
+fn await_checkpoint(d: &Daemon, ns: &str, arc: &Mutex<NsCache>) -> Rebuilt {
+    if !std::mem::replace(&mut arc.lock().unwrap().awaiting_checkpoint, true) {
+        println!("library {ns}: held lazily, it needs a newer checkpoint (a late grant or revoke, or a misdated commit); waiting for a grant holder's");
+        d.ns_wake.notify_one();
+    }
+    Rebuilt::AwaitsCheckpoint
+}
+
+/// Rebuilds library `ns`'s state (a late grant or revoke, a misdated
+/// commit, damaged state, the upgrade): built aside and swapped in (see
+/// [`build`]). `from_checkpoint`: from the local checkpoint and the commits
+/// since, if it loads and they go on from it (else from the chains).
+/// From the chains: when the history before the checkpoint isn't here, the
+/// state stays as it is and the library is marked as needing it. A lazily
+/// held library is never replayed to a whole state while it has a usable
+/// checkpoint: it waits for a newer one (ADR-0042 §12).
+fn rebuild_in(d: &Daemon, ns: &str, arc: &Mutex<NsCache>, from_checkpoint: bool) -> Result<Rebuilt, String> {
     #[cfg(test)]
     counts::bump(&counts::REBUILDS);
-    let (addr, _, chains) = chains(d, ns, true)?;
-    let from_start = chains.values().all(|c| c.first().is_none_or(|(seq, _, _)| *seq == 1));
-    let (loaded, unusable, gaps) = {
+    let lazy = d.store.ns_lazy(ns).map_err(|e| e.to_string())?;
+    let unusable = arc.lock().unwrap().checkpoint_unusable;
+    let checkpoint = match local_checkpoint(d, ns)? {
+        Some(Ok(cp)) if !unusable => Some(cp),
+        _ => None,
+    };
+    if lazy && checkpoint.is_some() && !from_checkpoint {
+        return Ok(await_checkpoint(d, ns, arc));
+    }
+    if from_checkpoint && let Some(cp) = &checkpoint {
+        match walk_since(d, ns, arc, cp)? {
+            Some(walk) => {
+                if build(d, ns, arc, Some(cp), walk)? {
+                    return Ok(Rebuilt::Built);
+                }
+                println!("library {ns}: checkpoint unusable (its state doesn't load); rebuilding from the chains");
+                arc.lock().unwrap().checkpoint_unusable = true;
+            }
+            None if lazy => {
+                // What came since needs the chains whole, which a lazily held
+                // library doesn't replay: the checkpoint alone, and a newer
+                // one brings the rest.
+                if reset_from_checkpoint(d, ns, arc, cp)? {
+                    return Ok(await_checkpoint(d, ns, arc));
+                }
+                println!("library {ns}: checkpoint unusable (its state doesn't load); rebuilding from the chains");
+                arc.lock().unwrap().checkpoint_unusable = true;
+            }
+            None => {} // from the chains, as before
+        }
+    }
+    let walk = walk_from_start(d, ns, arc)?;
+    // From the checkpoint it couldn't be (a misdated commit or late control
+    // since it), and the history before it isn't here: the checkpoint alone
+    // first, a clean state to keep while sync fetches that history (an
+    // upgrade has none yet; a damaged one isn't worth keeping).
+    if from_checkpoint
+        && !walk.from_start
+        && let Some(cp) = &checkpoint
+        && !arc.lock().unwrap().checkpoint_unusable
+        && !reset_from_checkpoint(d, ns, arc, cp)?
+    {
+        arc.lock().unwrap().checkpoint_unusable = true;
+    }
+    let (loaded, unusable) = {
         let e = arc.lock().unwrap();
-        (e.control.is_some(), e.checkpoint_unusable, e.gaps.clone())
+        (e.control.is_some(), e.checkpoint_unusable)
     };
     let needs_history = d.store.merge_meta(ns).map_err(|e| e.to_string())?.is_some_and(|m| m.needs_history);
     let has_checkpoint = d.store.ns_checkpoint(ns).map_err(|e| e.to_string())?.is_some();
@@ -7742,99 +8060,45 @@ fn rebuild(d: &Daemon, ns: &str, arc: &Mutex<NsCache>) -> Result<(), String> {
     // before it: sync fetches it. A usable state stays as it is until then;
     // without one, the library is built from what's here meanwhile.
     // (Once only: if the history doesn't come either, build from what's here.)
-    let plan = startup::rebuild_plan(from_start, needs_history, has_checkpoint, loaded && !unusable);
+    let plan = startup::rebuild_plan(walk.from_start, needs_history, has_checkpoint, loaded && !unusable);
     if plan.fetch_history {
         d.store.set_needs_history(ns, true).map_err(|e| e.to_string())?;
         println!("library {ns}: a rebuild needs the history before the checkpoint; fetching it");
         d.ns_wake.notify_one();
     }
     if !plan.build {
-        return Ok(());
+        return Ok(Rebuilt::NeedsHistory);
     }
-    let now = now_ms();
-    let began = Instant::now();
-    // A writer whose chain has a gap is left out until it's filled (its
-    // later commits alone would mark it applied past the missing ones).
-    let complete: Vec<(&[u8; 32], &Vec<Walked>)> = chains.iter().filter(|(w, _)| !gaps.contains(*w)).collect();
-    let mut control_ops = Vec::new();
-    let mut commits: Vec<([u8; 32], Arc<WriterCommit>, Cid)> = Vec::new();
-    // Each writer's applied point: its last commit, at its own time (the
-    // ones left out are passed over for good), as every node has it in its
-    // checkpoint frontier. Beside it, where they differ, the last accepted
-    // commit's time: the next commit is checked against that, as
-    // `accepted` checks it (see `last_time`).
-    let mut applied: std::collections::BTreeMap<[u8; 32], (u64, u64, Cid)> = std::collections::BTreeMap::new();
-    let mut accepted_at: std::collections::BTreeMap<[u8; 32], (u64, u64)> = std::collections::BTreeMap::new();
-    for (w, chain) in &complete {
-        // The commits that count, by the rule every node keeps (`accepted`).
-        let dated: Vec<WriterCommit> = chain.iter().map(|(seq, _, c)| WriterCommit { seq: *seq, time_ms: c.time_ms, ops: Vec::new() }).collect();
-        let accepted = ops::accepted(&dated, now);
-        let last_time = accepted.last().map_or(0, |c| c.time_ms);
-        let counted: std::collections::HashSet<u64> = accepted.iter().map(|c| c.seq).collect();
-        for (seq, cid, c) in chain.iter().filter(|(seq, _, _)| counted.contains(seq)) {
-            control_ops.extend(c.ops.iter().enumerate().filter(|(_, op)| ops::is_control(op)).map(|(i, op)| ((c.time_ms, **w, *seq, i as u32), op.clone())));
-            commits.push((**w, c.clone(), *cid));
-        }
-        if let Some((seq, cid, c)) = chain.last() {
-            applied.insert(**w, (*seq, c.time_ms, *cid));
-            if last_time != c.time_ms {
-                accepted_at.insert(**w, (*seq, last_time));
-            }
-        }
-    }
-    let mut control = Control::new(&addr.writer, control_ops, None);
-    let generation = d.store.begin_shadow(ns).map_err(|e| e.to_string())?;
-    let total = commits.len() as u64;
-    let mut done = 0;
-    for batch in batches(commits.iter().map(|(_, c, _)| c.ops.len())) {
-        let batch = &commits[batch];
-        if total > BATCH_COMMITS as u64 {
-            progress(d, ns, "Rebuilding its records", done, Some(total));
-        }
-        d.store.apply_shadow_batch(ns, generation, &mut control, batch).map_err(|e| e.to_string())?;
-        done += batch.len() as u64;
-    }
-    // Not whole until the swap: false before it, true (if so) only after,
-    // so a crash between never claims a state whole that isn't.
-    d.store.set_from_start(ns, false).map_err(|e| e.to_string())?;
-    // The same for the accepted times: none until the swap (a crash between
-    // falls back to the applied times, at worst one rebuild more).
-    d.store.set_accepted(ns, Default::default()).map_err(|e| e.to_string())?;
-    d.store.swap_in(ns, generation, &control, applied.clone()).map_err(|e| e.to_string())?;
-    d.store.set_accepted(ns, accepted_at.clone()).map_err(|e| e.to_string())?;
-    if from_start {
-        d.store.set_from_start(ns, true).map_err(|e| e.to_string())?;
-    }
-    // Replayed once: a lazily held library doesn't replay on each start.
-    d.store.set_replayed(ns, true).map_err(|e| e.to_string())?;
-    d.ns_progress.lock().unwrap().remove(ns);
-    {
-        let mut e = arc.lock().unwrap();
-        e.control = Some(control);
-        e.scanned.clear();
-        e.rebuild_due = false;
-        e.applied = applied.into_iter().collect();
-        e.accepted = accepted_at.into_iter().collect();
-        e.since_checkpoint += chains.values().map(Vec::len).sum::<usize>();
-        e.ops_since_checkpoint += chains.values().flatten().map(|(_, _, c)| c.ops.len()).sum::<usize>();
-        e.from_start = from_start;
-        e.reconcile = true;
-        e.named = None;
-    }
-    println!("library {ns}: rebuilt from its chains, {total} commit(s), in {:.1} s", began.elapsed().as_secs_f64());
-    drop(chains);
-    trim_memory();
-    Ok(())
+    build(d, ns, arc, None, walk)?;
+    Ok(Rebuilt::Built)
 }
 
-/// Rebuilds library `ns` now, in its merging turn (see [`rebuild`]).
-fn rebuild_now(d: &Daemon, ns: &str) -> Result<(), String> {
+/// Repairs library `ns` (ADR-0042, "Repair"): a rebuild, from the local
+/// checkpoint and the commits since when it has a usable one (the history
+/// before it needn't be fetched), else from the chains.
+fn repair_in(d: &Daemon, ns: &str, arc: &Mutex<NsCache>) -> Result<Rebuilt, String> {
+    let usable = matches!(local_checkpoint(d, ns)?, Some(Ok(_))) && !arc.lock().unwrap().checkpoint_unusable;
+    rebuild_in(d, ns, arc, usable)
+}
+
+/// Rebuilds library `ns` now, in its merging turn (see [`rebuild_in`]).
+fn rebuild(d: &Daemon, ns: &str, from_checkpoint: bool) -> Result<Rebuilt, String> {
     let _turn = d.merging.enter(ns);
     let arc = ns_entry(d, ns);
     if arc.lock().unwrap().control.is_none() {
         load_merge(d, ns, &arc)?;
     }
-    rebuild(d, ns, &arc)
+    rebuild_in(d, ns, &arc, from_checkpoint)
+}
+
+/// Repairs library `ns` now, in its merging turn (see [`repair_in`]).
+fn repair(d: &Daemon, ns: &str) -> Result<Rebuilt, String> {
+    let _turn = d.merging.enter(ns);
+    let arc = ns_entry(d, ns);
+    if arc.lock().unwrap().control.is_none() {
+        load_merge(d, ns, &arc)?;
+    }
+    repair_in(d, ns, &arc)
 }
 
 /// Cuts commits (given by their operation counts) into batches of at most
@@ -7877,6 +8141,9 @@ struct CaughtUp {
     rebuild: bool,
     /// Some writer's new commits wait for a missing one.
     held_back: bool,
+    /// The state is damaged (an entry won't decode): repair, not only
+    /// rebuild (`rebuild` is set too).
+    damaged: bool,
     /// An own write's merge needed a rebuild and left it to the next full
     /// merge (see [`catch_up`]).
     deferred: bool,
@@ -7983,7 +8250,13 @@ fn catch_up(d: &Daemon, ns: &str, arc: &Mutex<NsCache>, turn: &mut startup::Turn
         }
     }
     if let Some(n) = arc.lock().unwrap().named.as_mut() {
-        n.extend(named);
+        // (Not twice: commits held back, or left for a rebuild, are walked
+        // again on the next merge.)
+        for x in named {
+            if !n.contains(&x) {
+                n.push(x);
+            }
+        }
     }
     if out.rebuild && !own_only {
         return Ok(out);
@@ -8146,13 +8419,13 @@ fn apply_pending(
             }
             Ok(vork_store::BatchOutcome::Damaged { id }) => {
                 println!("{ns}: damaged state at {}, rebuilding", hex(&id));
-                out.rebuild = true;
+                (out.rebuild, out.damaged) = (true, true);
                 return Ok(());
             }
             Err(e) => match damaged(&e) {
                 Some(id) => {
                     println!("{ns}: damaged state at {}, rebuilding", hex(&id));
-                    out.rebuild = true;
+                    (out.rebuild, out.damaged) = (true, true);
                     return Ok(());
                 }
                 None => return Err(e.to_string()),
@@ -8217,8 +8490,9 @@ fn deletion_records(d: &Daemon, ns: &str) -> Result<Vec<RecordId>, String> {
     Ok(d.store.query(ns, std::slice::from_ref(&term)).map_err(|e| e.to_string())?.into_iter().map(|r| r.id).collect())
 }
 
-/// Brings `ns`'s view in line with a state swapped in, in bounded steps.
-fn reconcile(d: &Daemon, ns: &str) -> Result<(), String> {
+/// Brings `ns`'s view in line with a state swapped in, in bounded steps,
+/// showing progress as `step`.
+fn reconcile(d: &Daemon, ns: &str, step: &str) -> Result<(), String> {
     let mut steps = 0u64;
     loop {
         let n = d.store.reconcile_view(ns, BATCH_COMMITS).map_err(|e| e.to_string())?;
@@ -8226,7 +8500,7 @@ fn reconcile(d: &Daemon, ns: &str) -> Result<(), String> {
             break;
         }
         steps += n as u64;
-        progress(d, ns, "Bringing its records in line", steps, None);
+        progress(d, ns, step, steps, None);
     }
     if steps > 0 {
         d.ns_progress.lock().unwrap().remove(ns);
@@ -8311,15 +8585,15 @@ fn merge(d: &Daemon, ns: &str, own_only: bool) -> Result<vork_core::ops::Merged,
         // it takes in every commit.
         let due = !own_only && std::mem::take(&mut arc.lock().unwrap().rebuild_due);
         if due {
-            rebuild(d, ns, &arc)?;
+            rebuild_in(d, ns, &arc, false)?;
         }
         let up = catch_up(d, ns, &arc, &mut turn, own_only)?;
         held_back = up.held_back;
         words = up.deleted_words;
-        if up.rebuild {
-            // ADR-0042 Task 5: damaged state is repaired by the rebuild
-            // bridge too (chains in memory; Task 5's repair streams them).
-            rebuild(d, ns, &arc)?;
+        if up.damaged {
+            repair_in(d, ns, &arc)?;
+        } else if up.rebuild {
+            rebuild_in(d, ns, &arc, false)?;
         }
         if up.deferred {
             arc.lock().unwrap().rebuild_due = true;
@@ -8327,7 +8601,7 @@ fn merge(d: &Daemon, ns: &str, own_only: bool) -> Result<vork_core::ops::Merged,
     }
     let swapped = std::mem::take(&mut arc.lock().unwrap().reconcile);
     if swapped {
-        reconcile(d, ns)?;
+        reconcile(d, ns, "Bringing its records in line")?;
     }
     // A granter's word that the library is deleted (ADR-0034): in the
     // records just written, or any record after a new state.
@@ -8355,6 +8629,10 @@ fn merge(d: &Daemon, ns: &str, own_only: bool) -> Result<vork_core::ops::Merged,
     // creator's whole chain was then walked a commit at a time (music,
     // 18,747 versions, on a tablet: hours at 0 records, 2026-11-28).
     let seeking = d.ns_seeking.lock().unwrap().contains(ns);
+    // A checkpoint takes a while on a big library: an own write waiting
+    // goes first (ADR-0042 §14), as between batches; what it applied is in
+    // the frontier read below.
+    turn.yield_to_waiters();
     let checkpoint = {
         let mut e = arc.lock().unwrap();
         let usable_checkpoint = has_checkpoint && !e.checkpoint_unusable;
@@ -8392,12 +8670,10 @@ fn merge(d: &Daemon, ns: &str, own_only: bool) -> Result<vork_core::ops::Merged,
             },
             Err(e) => match damaged(&e) {
                 Some(id) => {
-                    // ADR-0042 Task 5: the repair, by the rebuild bridge.
+                    // Repaired (it reconciles the view as it swaps), and
+                    // checkpointed on a later merge.
                     println!("{ns}: damaged state at {}, rebuilding", hex(&id));
-                    rebuild(d, ns, &arc)?;
-                    if std::mem::take(&mut arc.lock().unwrap().reconcile) {
-                        reconcile(d, ns)?;
-                    }
+                    repair_in(d, ns, &arc)?;
                 }
                 None => println!("library {ns}: checkpoint failed: {e}"),
             },
@@ -10424,8 +10700,24 @@ mod change_count_tests {
 }
 
 #[cfg(test)]
+// The `TIMED` guards are held across awaits on purpose: they only keep
+// tests apart.
+#[allow(clippy::await_holding_lock)]
 mod merge_tests {
     use super::*;
+
+    /// Tests that measure a wait take this exclusively; tests that load the
+    /// disk and CPU for seconds take it shared: a wait measured beside them
+    /// measures them.
+    static TIMED: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+    fn timed() -> std::sync::RwLockWriteGuard<'static, ()> {
+        TIMED.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn heavy() -> std::sync::RwLockReadGuard<'static, ()> {
+        TIMED.read().unwrap_or_else(|e| e.into_inner())
+    }
 
     /// Batches end at `BATCH_COMMITS` commits or `BATCH_OPS` operations,
     /// and always take one commit, however large.
@@ -10442,6 +10734,7 @@ mod merge_tests {
     /// an own write that comes meanwhile waits for one batch, not the rest.
     #[test]
     fn own_write_waits_one_batch_of_a_catch_up() {
+        let _g = timed();
         use std::time::Duration;
         const CREATOR: [u8; 32] = [7; 32];
         const OWN: [u8; 32] = [9; 32];
@@ -10656,6 +10949,7 @@ mod merge_tests {
     /// already.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_own_write_rereads_nothing_a_sync_walked() {
+        let _g = heavy();
         use std::time::Duration;
         let dir = tempfile::tempdir().unwrap();
         let d = test_daemon(dir.path()).await;
@@ -10685,6 +10979,7 @@ mod merge_tests {
     /// merge does.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_own_write_leaves_a_rebuild_to_the_next_merge() {
+        let _g = timed();
         use std::time::Duration;
         let dir = tempfile::tempdir().unwrap();
         let d = test_daemon(dir.path()).await;
@@ -10841,6 +11136,142 @@ mod merge_tests {
         }
     }
 
+    /// ADR-0042 §5: a rebuild streams the chains, a batch at a time; it
+    /// never holds them whole (here three batches' worth of operations).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rebuild_holds_one_batch_at_a_time() {
+        let _g = heavy();
+        let dir = tempfile::tempdir().unwrap();
+        let d = test_daemon(dir.path()).await;
+        let seed = [0x42; 32];
+        let foreign = granted_writer(&d, seed).await;
+        let per = 1_000u64;
+        let n = 3 * BATCH_OPS as u64 / per;
+        foreign_chain(&d, "lib", seed, n, per).await;
+        materialize(&d, "lib").unwrap();
+        let ahead = now_ms() + 2 * MAX_CLOCK_AHEAD_MS;
+        fetched(&d, "lib", seed, vec![vec![Op::Set(foreign_id(per), "v".into(), Value::Str("ahead".into()))]], ahead).await;
+        let rebuilds = counts::get(&counts::REBUILDS);
+        counts::REBUILD_HELD.with(|c| c.set(0));
+        materialize(&d, "lib").unwrap();
+        assert_eq!(counts::get(&counts::REBUILDS), rebuilds + 1, "the misdated commit rebuilt the library");
+        let held = counts::get(&counts::REBUILD_HELD);
+        assert!(held > 0 && held <= BATCH_OPS as u64, "the rebuild held {held} operations at once");
+        assert_eq!(d.store.merge_meta("lib").unwrap().unwrap().applied[&foreign].0, n + 1);
+        assert!(d.store.get_record("lib", &foreign_id(n * per)).unwrap().is_some());
+        let v = d.store.get_record("lib", &foreign_id(per)).unwrap().unwrap().attrs.get("v").cloned();
+        assert_eq!(v, Some(Value::Str("x".repeat(1_000))), "the misdated commit doesn't count");
+    }
+
+    /// An own library "lib" with a granted writer (`seed`) whose `n`
+    /// commits of `per` operations are merged, and a checkpoint made of it.
+    async fn checkpointed(d: &Daemon, seed: [u8; 32], n: u64, per: u64) -> [u8; 32] {
+        let foreign = granted_writer(d, seed).await;
+        foreign_chain(d, "lib", seed, n, per).await;
+        ns_entry(d, "lib").lock().unwrap().since_checkpoint = CHECKPOINT_EVERY;
+        materialize(d, "lib").unwrap();
+        assert!(d.store.ns_checkpoint("lib").unwrap().is_some(), "a checkpoint");
+        foreign
+    }
+
+    /// ADR-0042 §12: a lazily held library never replays its chains to a
+    /// whole state. A misdated commit leaves it as it is, waiting for a
+    /// grant holder's newer checkpoint (`advance_lazy`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lazy_library_waits_for_a_newer_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = test_daemon(dir.path()).await;
+        let seed = [0x42; 32];
+        checkpointed(&d, seed, 5, 10).await;
+        d.store.set_ns_lazy("lib", true).unwrap();
+        let (records, meta) = (d.store.records("lib").unwrap(), d.store.merge_meta("lib").unwrap().unwrap());
+        let ahead = now_ms() + 2 * MAX_CLOCK_AHEAD_MS;
+        fetched(&d, "lib", seed, vec![vec![Op::Set(foreign_id(1), "v".into(), Value::Str("ahead".into()))]], ahead).await;
+        materialize(&d, "lib").unwrap();
+        let after = d.store.merge_meta("lib").unwrap().unwrap();
+        assert_eq!(after.generation, meta.generation, "the chains were replayed");
+        assert_eq!(after.applied, meta.applied, "the state is as it was");
+        assert_eq!(d.store.records("lib").unwrap(), records, "the view keeps what it has");
+        assert!(ns_entry(&d, "lib").lock().unwrap().awaiting_checkpoint, "it waits for a newer checkpoint");
+    }
+
+    /// Repair (ADR-0042): a damaged state entry met by a merge rebuilds the
+    /// library from its checkpoint and the commits since, not from every
+    /// chain whole.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_damaged_library_is_rebuilt_from_its_checkpoint() {
+        let _g = heavy();
+        let dir = tempfile::tempdir().unwrap();
+        let d = test_daemon(dir.path()).await;
+        let seed = [0x42; 32];
+        let n = 80;
+        let foreign = checkpointed(&d, seed, n, 10).await;
+        let victim = foreign_id(10 * 10);
+        d.store.damage_state_entry("lib", &victim).unwrap();
+        fetched(&d, "lib", seed, vec![vec![Op::Set(victim, "v".into(), Value::Str("new".into()))]], 0).await;
+        let reads = counts::get(&counts::OPS_READS);
+        materialize(&d, "lib").unwrap();
+        let read = counts::get(&counts::OPS_READS) - reads;
+        assert!(read <= 10, "the repair read {read} operations files (the chains whole: over {n})");
+        assert_eq!(d.store.state_record("lib", &victim).unwrap().map(|r| r.visible(victim).unwrap().attrs["v"].clone()), Some(Value::Str("new".into())));
+        assert_eq!(d.store.get_record("lib", &victim).unwrap().unwrap().attrs["v"], Value::Str("new".into()));
+        assert_eq!(d.store.record_count("lib").unwrap(), 10 * n as usize + 1);
+        assert_eq!(d.store.merge_meta("lib").unwrap().unwrap().applied[&foreign].0, n + 1);
+    }
+
+    /// `vork-storage library repair LIB`: the library is rebuilt on demand
+    /// and the answer comes once the new state is in.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn library_repair_rebuilds_on_demand() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = test_daemon(dir.path()).await;
+        let seed = [0x42; 32];
+        granted_writer(&d, seed).await;
+        fetched(&d, "lib", seed, vec![vec![Op::Set(foreign_id(1), "v".into(), Value::Str("one".into()))]], 0).await;
+        materialize(&d, "lib").unwrap();
+        let records = d.store.records("lib").unwrap();
+        d.store.damage_state_entry("lib", &foreign_id(1)).unwrap();
+        assert!(d.store.state_record("lib", &foreign_id(1)).is_err());
+        let r = handle(&d, Request::LibraryRepair { ns: "lib".into() }).await;
+        assert!(matches!(r, Ok(Response::Verified { ok: true, .. })), "{r:?}");
+        assert!(d.store.state_record("lib", &foreign_id(1)).unwrap().is_some(), "the entry is whole again");
+        assert_eq!(d.store.records("lib").unwrap(), records);
+        assert!(handle(&d, Request::LibraryRepair { ns: "nothing".into() }).await.is_err());
+    }
+
+    /// The upgrade (ADR-0042 §8): a library with a view and a checkpoint
+    /// but no merge state builds it from the checkpoint and the commits
+    /// since, once, at start; the view doesn't change.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_upgrade_builds_from_the_checkpoint_and_the_commits_since() {
+        let _g = heavy();
+        let dir = tempfile::tempdir().unwrap();
+        let d = test_daemon(dir.path()).await;
+        let seed = [0x42; 32];
+        let n = 80;
+        let foreign = checkpointed(&d, seed, n, 10).await;
+        fetched(&d, "lib", seed, vec![vec![Op::Set(foreign_id(1), "v".into(), Value::Str("since".into()))]], 0).await;
+        materialize(&d, "lib").unwrap();
+        let (records, count, meta) = (d.store.records("lib").unwrap(), d.store.change_count("lib").unwrap(), d.store.merge_meta("lib").unwrap().unwrap());
+        // A store from before ADR-0042, as a new process finds it.
+        d.store.drop_merge_state("lib").unwrap();
+        d.ns_cache.lock().unwrap().remove("lib");
+        let reads = counts::get(&counts::OPS_READS);
+        upgrade(&d, "lib");
+        let read = counts::get(&counts::OPS_READS) - reads;
+        assert!(read <= 10, "the upgrade read {read} operations files (the chains whole: over {n})");
+        let after = d.store.merge_meta("lib").unwrap().expect("a merge state");
+        assert_eq!(after.applied, meta.applied);
+        assert!(!after.from_start && !after.replayed);
+        assert_eq!(d.store.records("lib").unwrap(), records);
+        assert_eq!(d.store.change_count("lib").unwrap(), count, "nothing in the view changed");
+        assert_eq!(after.applied[&foreign].0, n + 1);
+        // Done once: a library with a merge state is left alone.
+        let generation = after.generation;
+        upgrade(&d, "lib");
+        assert_eq!(d.store.merge_meta("lib").unwrap().unwrap().generation, generation);
+    }
+
     fn foreign_id(n: u64) -> RecordId {
         [&n.to_be_bytes()[..], &[0x5a; 8]].concat().try_into().unwrap()
     }
@@ -10851,6 +11282,7 @@ mod merge_tests {
     /// sync's catch-up; the rest is merged after.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_own_write_merges_one_batch_of_a_sync() {
+        let _g = timed();
         use std::time::Duration;
         let bound = vork_store::BATCH_TIME + Duration::from_secs(1);
         let dir = tempfile::tempdir().unwrap();

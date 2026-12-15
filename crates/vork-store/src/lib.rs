@@ -44,7 +44,7 @@ mod placement;
 mod groups;
 mod views;
 mod wants;
-pub use merge::{BatchOutcome, MergeMeta, BATCH_COMMITS, BATCH_OPS, BATCH_TIME};
+pub use merge::{BatchOutcome, MergeMeta, Swap, BATCH_COMMITS, BATCH_OPS, BATCH_TIME};
 pub use leases::{Accept, BlindWants, HeldLease, OwnLease, ProofState, LEASE_CHUNK_ESTIMATE};
 pub use apps::App;
 pub use invites::MadeInvite;

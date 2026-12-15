@@ -79,7 +79,7 @@ fn usage() -> ! {
          vork [--store DIR] view LIB[,LIB] [--where TERM]... [--order \"K desc\"] [--keys K,K] [--from N] [--len N] [--follow]\n\
          vork [--store DIR] groups LIB[,LIB] --key K [--bucket value|year|month|day|…] [--where TERM]... [--order \"K desc\"] [--asc] [--from N] [--len N]\n\
          vork [--store DIR] rec get LIB ID | rec rm LIB ID | rec rm LIB - < IDS | rec history LIB ID | rec import LIB < LINES | rec copy LIB TO [TERM]... | query LIB[,LIB]... [--at VERSION] [TERM]... [--search NODE]\n\
-         vork [--store DIR] library address LIB | library info LIB | library paths LIB | library checkpoint LIB | library lost LIB | library search LIB | library verify LIB | library keep LIB all|rules | library copies LIB [N] | library join NAME ADDRESS [--from NODE]... [--lazy]\n\
+         vork [--store DIR] library address LIB | library info LIB | library paths LIB | library checkpoint LIB | library lost LIB | library search LIB | library verify LIB | library repair LIB | library keep LIB all|rules | library copies LIB [N] | library join NAME ADDRESS [--from NODE]... [--lazy]\n\
          vork [--store DIR] library announce LIB [off] [--name LABEL] [--about TEXT] | heard | library leave LIB [--mine] | library delete LIB --yes\n\
          vork [--store DIR] library grant LIB WRITER [--grant] [--from NODE]... | library revoke LIB WRITER\n\
          vork [--store DIR] share create NAME --from LIB [TERM]... [--id ID]... [--omit KEY]... [--keep KEY]... [--qr] | share list LIB | share rm LIB ID\n\
@@ -766,6 +766,8 @@ Covered ({}): {}", covered.len(), if covered.is_empty() { "none".into() } else {
                     return;
                 }
                 "verify" => libvork::Request::NsVerify { ns },
+                // Its merge state rebuilt from the checkpoint and chains here (ADR-0042).
+                "repair" => libvork::Request::LibraryRepair { ns },
                 "search" => libvork::Request::NsSearch { ns },
                 "link" => {
                     // A read link (ADR-0020): the address, this node to fetch from, a label, a query.

@@ -490,6 +490,141 @@ fn accepted_times_are_kept() {
     assert!(st.merge_meta("lib").unwrap().unwrap().accepted.is_empty());
 }
 
+/// The records whose view differs between two record lists, by id.
+fn differing(old: &[Record], new: &[Record]) -> Vec<RecordId> {
+    let old_map: BTreeMap<RecordId, &Record> = old.iter().map(|r| (r.id, r)).collect();
+    let new_map: BTreeMap<RecordId, &Record> = new.iter().map(|r| (r.id, r)).collect();
+    let ids: BTreeSet<RecordId> = old_map.keys().chain(new_map.keys()).copied().collect();
+    ids.into_iter().filter(|i| old_map.get(i) != new_map.get(i)).collect()
+}
+
+/// The upgrade (ADR-0042 §8): a store from before the merge state holds
+/// only the view (`RECORDS`). Its state is built aside from the local
+/// checkpoint's entries and the commits since, and swapped in with the
+/// meta a rebuild sets (applied points, last accepted times, whether it is
+/// from the start) in one transaction. The view then changes only where the
+/// commits since changed it.
+#[test]
+fn upgrade_builds_from_a_checkpoint_and_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = store(dir.path());
+    let all = history(10, 650, 120, 4, T0);
+    let (upto, since) = all.split_at(all.len() - 50);
+    // The checkpoint: the state as of `upto` (its control operations are all
+    // before the 50 commits since).
+    let now = upto.iter().map(|(_, c, _)| c.time_ms).max().unwrap() + 1;
+    let checkpoint = State::build(&CREATOR, &chains(upto), now);
+    st.replace_namespace("lib", &checkpoint.records()).unwrap();
+    assert_eq!(st.merge_meta("lib").unwrap(), None, "no merge state yet");
+    let count = st.change_count("lib").unwrap();
+
+    let generation = st.begin_shadow("lib").unwrap();
+    for part in checkpoint.stamped().chunks(100) {
+        st.join_into_shadow("lib", generation, part.iter().cloned()).unwrap();
+    }
+    let mut control = Control::new(&CREATOR, checkpoint.control().to_vec(), checkpoint.high());
+    for chunk in since.chunks(7) {
+        st.apply_shadow_batch("lib", generation, &mut control, chunk).unwrap();
+    }
+    assert_eq!(st.records("lib").unwrap(), checkpoint.records(), "the shadow is not visible");
+    let accepted = BTreeMap::from([(WRITER, (3, T0 + 1))]);
+    let swap = vork_store::Swap { applied: applied_points(&all), accepted: accepted.clone(), from_start: true, replayed: false, keep_view: false };
+    st.swap_in_as("lib", generation, &control, swap).unwrap();
+    let meta = st.merge_meta("lib").unwrap().unwrap();
+    assert_eq!((meta.generation, meta.building), (generation, None));
+    assert_eq!(meta.applied, applied_points(&all));
+    assert_eq!(meta.accepted, accepted, "the accepted times go in with the swap");
+    assert!(meta.from_start && !meta.replayed && !meta.needs_history);
+    while st.reconcile_view("lib", 1000).unwrap() > 0 {}
+    let want = built(&all);
+    assert_eq!(st.records("lib").unwrap(), want);
+
+    // Only records the 50 commits changed are logged.
+    let touched: BTreeSet<RecordId> = since
+        .iter()
+        .flat_map(|(_, c, _)| c.ops.iter())
+        .filter_map(|op| match op {
+            Op::Set(id, ..) | Op::Unset(id, _) | Op::Blocks(id, _) | Op::Delete(id) => Some(*id),
+            _ => None,
+        })
+        .collect();
+    let differ = differing(&checkpoint.records(), &want);
+    assert!(!differ.is_empty());
+    assert!(differ.iter().all(|id| touched.contains(id)));
+    let (_, logged) = st.changes_since("lib", count).unwrap();
+    assert_eq!(logged, Some(differ));
+}
+
+/// A rebuild that needs history not held here leaves the library as it is:
+/// marking it changes neither its view nor its generation.
+#[test]
+fn rebuild_with_missing_history_keeps_the_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = store(dir.path());
+    let commits = history(11, 300, 60, 4, T0);
+    let mut control = new_control();
+    apply_all(&st, "lib", &mut control, &commits);
+    let (records, count, generation) = (st.records("lib").unwrap(), st.change_count("lib").unwrap(), st.merge_meta("lib").unwrap().unwrap().generation);
+    st.set_needs_history("lib", true).unwrap();
+    let meta = st.merge_meta("lib").unwrap().unwrap();
+    assert!(meta.needs_history);
+    assert_eq!((meta.generation, meta.building), (generation, None));
+    assert_eq!(st.records("lib").unwrap(), records);
+    assert_eq!(st.change_count("lib").unwrap(), count);
+    // A swap ends the wait: the build it swaps in is the answer.
+    let g = st.begin_shadow("lib").unwrap();
+    let all: Vec<(WriterKey, &WriterCommit)> = commits.iter().map(|(w, c, _)| (*w, &**c)).collect();
+    let mut shadow = Control::new(&CREATOR, vork_core::merge::split_commits(&all).0, None);
+    st.apply_shadow_batch("lib", g, &mut shadow, &commits).unwrap();
+    st.swap_in_as("lib", g, &shadow, vork_store::Swap { applied: applied_points(&commits), ..Default::default() }).unwrap();
+    assert!(!st.merge_meta("lib").unwrap().unwrap().needs_history);
+}
+
+/// Repair (ADR-0042, "Repair"): junk in one `STATE` entry; the library is
+/// built aside from its chains and swapped in, and the junk is gone.
+#[test]
+fn repair_rebuilds_a_damaged_library() {
+    let dir = tempfile::tempdir().unwrap();
+    let commits = history(12, 400, 40, 4, T0);
+    let victim = {
+        let st = store(dir.path());
+        let mut control = new_control();
+        apply_all(&st, "lib", &mut control, &commits);
+        st.records("lib").unwrap()[3].id
+    };
+    {
+        let db = redb::Database::open(dir.path().join("index.redb")).unwrap();
+        let w = db.begin_write().unwrap();
+        {
+            let mut t = w.open_table(redb::TableDefinition::<&[u8], &[u8]>::new("merge_state")).unwrap();
+            t.insert(state_key("lib", 0, &victim).as_slice(), b"\xffjunk".as_slice()).unwrap();
+        }
+        w.commit().unwrap();
+    }
+    let st = store(dir.path());
+    assert!(st.state_record("lib", &victim).is_err(), "the entry is damaged");
+
+    let g = st.begin_shadow("lib").unwrap();
+    let all: Vec<(WriterKey, &WriterCommit)> = commits.iter().map(|(w, c, _)| (*w, &**c)).collect();
+    let mut control = Control::new(&CREATOR, vork_core::merge::split_commits(&all).0, None);
+    for chunk in commits.chunks(50) {
+        st.apply_shadow_batch("lib", g, &mut control, chunk).unwrap();
+    }
+    st.swap_in_as("lib", g, &control, vork_store::Swap { applied: applied_points(&commits), replayed: true, ..Default::default() }).unwrap();
+    while st.reconcile_view("lib", 1000).unwrap() > 0 {}
+    assert_eq!(st.records("lib").unwrap(), built(&commits));
+    assert!(st.state_record("lib", &victim).unwrap().is_some(), "the junk is gone");
+    let mut n = 0;
+    st.for_each_state("lib", |_, _| {
+        n += 1;
+        true
+    })
+    .unwrap();
+    let now = commits.iter().map(|(_, c, _)| c.time_ms).max().unwrap() + 1;
+    assert_eq!(n, State::build(&CREATOR, &chains(&commits), now).stamped().len(), "only the new generation is left");
+    assert!(st.merge_meta("lib").unwrap().unwrap().replayed);
+}
+
 #[test]
 fn needs_history_is_kept() {
     let dir = tempfile::tempdir().unwrap();
