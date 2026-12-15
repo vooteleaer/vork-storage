@@ -28,6 +28,25 @@ pub fn lazy_checkpoints(usable_checkpoint: bool, from_start: bool, since_checkpo
     !usable_checkpoint && from_start && since_checkpoint > 0 && !seeking
 }
 
+/// Whether this process uses more than its share of the device's memory
+/// (a quarter): then libraries not in use let their state go. A phone
+/// (5.5 GB) held every library's state at once after starting, past 3.5 GB.
+/// Unknown sizes (0) never count as short.
+pub fn memory_short(used_kb: u64, total_kb: u64) -> bool {
+    total_kb > 0 && used_kb.saturating_mul(4) > total_kb
+}
+
+/// This process's resident memory and the device's, in KiB, where the
+/// system tells them (Linux and Android).
+pub fn memory_now() -> Option<(u64, u64)> {
+    let pages: u64 = std::fs::read_to_string("/proc/self/statm").ok()?.split_whitespace().nth(1)?.parse().ok()?;
+    let total = std::fs::read_to_string("/proc/meminfo")
+        .ok()?
+        .lines()
+        .find_map(|l| l.strip_prefix("MemTotal:")?.trim().strip_suffix("kB")?.trim().parse().ok())?;
+    Some((pages * 4, total))
+}
+
 /// One at a time per library: a second caller for the same library waits
 /// for the first to finish (it then finds the work done), callers for other
 /// libraries don't wait. The storage app asked for each library's summary
@@ -111,6 +130,33 @@ mod tests {
             t.join().unwrap();
         }
         most.load(Ordering::SeqCst)
+    }
+
+    #[test]
+    fn the_phone_at_3_6_gb_is_short_of_memory() {
+        assert!(memory_short(3_700_000, 5_633_304));
+    }
+
+    #[test]
+    fn a_quarter_of_the_device_is_not_short() {
+        assert!(!memory_short(1_000_000, 5_633_304));
+        assert!(!memory_short(4_000_000, 30_732_040));
+    }
+
+    #[test]
+    fn unknown_sizes_are_never_short() {
+        assert!(!memory_short(3_700_000, 0));
+        assert!(!memory_short(0, 0));
+    }
+
+    #[test]
+    fn memory_is_read_where_the_system_tells_it() {
+        if cfg!(target_os = "linux") || cfg!(target_os = "android") {
+            let (used, total) = memory_now().expect("read from /proc");
+            assert!(used > 0 && total > used);
+        } else {
+            assert!(memory_now().is_none());
+        }
     }
 
     #[test]

@@ -7359,19 +7359,54 @@ fn park_idle(d: &Daemon, busy: &std::collections::HashSet<String>) {
         let Ok(heads) = heads_now(d, &ns) else { continue };
         let mut e = arc.lock().unwrap();
         let idle = e.changed_at.is_none_or(|t| t.elapsed() > PARK_AFTER);
-        if !idle || !e.view_built || e.needs_history || e.fetch_whole || !e.gaps.is_empty() {
-            continue;
+        if idle && park(&mut e, heads) {
+            parked.push(ns);
         }
-        let Some(meta) = e.state.as_ref().map(|s| s.merged_meta()) else { continue };
-        e.parked = Some((heads, meta));
-        e.state = None;
-        e.chains.clear();
-        e.applied.clear();
-        e.floors.clear();
-        parked.push(ns);
     }
     if !parked.is_empty() {
         println!("parked {} idle librar{} ({}): memory freed, brought back on a change", parked.len(), if parked.len() == 1 { "y" } else { "ies" }, parked.join(", "));
+        trim_memory();
+    }
+}
+
+/// Lets a library's state go, keeping its heads and metadata, when nothing
+/// still needs it. Says whether it did.
+fn park(e: &mut NsCache, heads: Heads) -> bool {
+    if !e.view_built || e.needs_history || e.fetch_whole || !e.gaps.is_empty() || e.check_view {
+        return false;
+    }
+    let Some(meta) = e.state.as_ref().map(|s| s.merged_meta()) else { return false };
+    e.parked = Some((heads, meta));
+    e.state = None;
+    e.chains.clear();
+    e.applied.clear();
+    e.floors.clear();
+    true
+}
+
+/// When this process holds more than its share of the device's memory,
+/// parks every library but `keep` that isn't in use right now (a phone held
+/// every library's state at once after starting, and was killed at 3.5 GB).
+fn park_for_room(d: &Daemon, keep: &str) {
+    let Some((used, total)) = startup::memory_now() else { return };
+    if !startup::memory_short(used, total) {
+        return;
+    }
+    let entries: Vec<(String, Arc<Mutex<NsCache>>)> = d.ns_cache.lock().unwrap().iter().map(|(n, e)| (n.clone(), e.clone())).collect();
+    let mut parked = Vec::new();
+    for (ns, arc) in entries {
+        // Never waits for a lock: one in use (being merged) is left alone.
+        if ns == keep || arc.try_lock().map(|e| e.state.is_none()).unwrap_or(true) {
+            continue;
+        }
+        let Ok(heads) = heads_now(d, &ns) else { continue };
+        let Ok(mut e) = arc.try_lock() else { continue };
+        if park(&mut e, heads) {
+            parked.push(ns);
+        }
+    }
+    if !parked.is_empty() {
+        println!("memory short ({} of {} MB): parked {}", used / 1024, total / 1024, parked.join(", "));
         trim_memory();
     }
 }
@@ -7651,6 +7686,7 @@ fn resume(d: &Daemon, ns: &str) -> Result<(), String> {
     println!("library {ns}: resumed from checkpoint ({} writer(s)) in {:.1} s; {view}", cp.frontier.len(), began.elapsed().as_secs_f64());
     drop(cache);
     trim_memory();
+    park_for_room(d, ns);
     Ok(())
 }
 
@@ -7717,6 +7753,7 @@ fn materialize(d: &Daemon, ns: &str) -> Result<vork_core::ops::Merged, String> {
     let has_checkpoint = d.store.ns_checkpoint(ns).map_err(|e| e.to_string())?.is_some();
     let usable_checkpoint = has_checkpoint && !ns_entry(d, ns).lock().unwrap().checkpoint_unusable;
     let (addr, _, mut chains) = chains(d, ns, false)?;
+    park_for_room(d, ns);
     let now = now_ms();
     let mut checkpoint = None;
     let merged = loop {
