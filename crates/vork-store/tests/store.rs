@@ -86,7 +86,90 @@ fn corruption_on_disk_is_detected() {
     bytes[123] ^= 0x40;
     fs::write(&seg, bytes).unwrap();
     let st = SlabStore::open(dir.path()).unwrap();
-    assert!(matches!(st.fetch(&a.cid), Err(StoreError::Corrupt(c)) if c == a.cid));
+    // A damaged copy counts as missing for whoever wanted it (fetched again
+    // from peers), and the store remembers it was found damaged.
+    assert_eq!(st.fetch(&a.cid).unwrap(), None);
+    assert!(st.is_damaged(&a.cid));
+    assert_eq!(st.tier(&a.cid).unwrap(), Some(tier::CACHE), "nothing is deleted: the entry stays until good bytes arrive");
+}
+
+/// Flips one byte of the stored copy of the first 4 KiB-class slot, in place.
+fn damage_first_4k_slot(root: &std::path::Path) {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let mut f = fs::OpenOptions::new().read(true).write(true).open(root.join("slabs/c4k/seg-000000")).unwrap();
+    let mut b = [0u8; 1];
+    f.seek(SeekFrom::Start(123)).unwrap();
+    f.read_exact(&mut b).unwrap();
+    f.seek(SeekFrom::Start(123)).unwrap();
+    f.write_all(&[b[0] ^ 0x40]).unwrap();
+    f.sync_all().unwrap();
+}
+
+#[test]
+fn good_bytes_replace_a_damaged_copy_in_place_keeping_its_tier() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = sealed(1, 3000);
+    {
+        let st = SlabStore::open(dir.path()).unwrap();
+        st.insert(&a.cid, &a.ciphertext, tier::PINNED).unwrap();
+    }
+    damage_first_4k_slot(dir.path());
+    let st = SlabStore::open(dir.path()).unwrap();
+    let before = st.usage().unwrap();
+    assert_eq!(st.fetch(&a.cid).unwrap(), None, "the damaged copy is not handed out");
+
+    // The good copy arrives the way a fetch from a peer stores it: the cache tier.
+    let mut cache = vork_store::CacheTier(&st);
+    vork_core::Store::put(&mut cache, a.cid, a.ciphertext.clone()).unwrap();
+
+    assert_eq!(st.fetch(&a.cid).unwrap().unwrap(), a.ciphertext, "the damaged copy was replaced");
+    assert!(!st.is_damaged(&a.cid));
+    let flags = st.tier(&a.cid).unwrap().unwrap();
+    assert!(flags & tier::PINNED != 0, "own data stays pinned: {flags}");
+    assert_eq!(vork_store::Tier::of(flags), vork_store::Tier::Pinned);
+    assert_eq!(st.usage().unwrap(), before, "same slot, same tier: usage unchanged");
+    assert_eq!(st.len().unwrap(), 1);
+    assert_eq!(segment_files(dir.path()), vec![("c4k/seg-000000".into(), 4096)], "rewritten in place, no new slot");
+
+    // Pinned again by an own write: exactly as it was.
+    st.set_tier(&a.cid, tier::PINNED).unwrap();
+    damage_first_4k_slot(dir.path());
+    assert_eq!(st.fetch(&a.cid).unwrap(), None);
+    assert!(!st.insert(&a.cid, &a.ciphertext, tier::PINNED).unwrap(), "replacing is not adding: a roll-back mustn't remove it");
+    assert_eq!(st.fetch(&a.cid).unwrap().unwrap(), a.ciphertext);
+    assert_eq!(st.tier(&a.cid).unwrap(), Some(tier::PINNED));
+}
+
+#[test]
+fn a_batch_replaces_a_damaged_copy_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = sealed(1, 3000);
+    let st = SlabStore::open(dir.path()).unwrap();
+    st.insert(&a.cid, &a.ciphertext, tier::SERVING).unwrap();
+    damage_first_4k_slot(dir.path());
+    assert_eq!(st.fetch(&a.cid).unwrap(), None);
+    assert_eq!(st.insert_batch(&[(a.cid, a.ciphertext.clone())], tier::SERVING).unwrap(), vec![false]);
+    assert_eq!(st.fetch(&a.cid).unwrap().unwrap(), a.ciphertext);
+    assert_eq!(st.tier(&a.cid).unwrap(), Some(tier::SERVING));
+}
+
+#[test]
+fn inserting_a_chunk_not_known_damaged_reads_and_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = sealed(1, 3000);
+    let st = SlabStore::open(dir.path()).unwrap();
+    st.insert(&a.cid, &a.ciphertext, tier::PINNED).unwrap();
+    // Damaged behind the store's back: nothing has read it since.
+    damage_first_4k_slot(dir.path());
+    let writes = st.write_transactions();
+    assert!(!st.insert(&a.cid, &a.ciphertext, tier::PINNED).unwrap());
+    assert_eq!(st.write_transactions(), writes, "same flags: no index write");
+    // No read on the insert path either: the damage is still unknown and unrepaired.
+    assert!(!st.is_damaged(&a.cid));
+    assert_eq!(st.fetch(&a.cid).unwrap(), None, "the copy was not rewritten");
+    // Once a read has found it, the next insert repairs it.
+    assert!(!st.insert(&a.cid, &a.ciphertext, tier::PINNED).unwrap());
+    assert_eq!(st.fetch(&a.cid).unwrap().unwrap(), a.ciphertext);
 }
 
 #[test]

@@ -382,7 +382,8 @@ impl vork_storage_net::serve::Holdings for StoreHoldings<'_> {
     }
 
     fn present(&self, cid: &Cid) -> bool {
-        self.0.tier(cid).ok().flatten().is_some()
+        // A copy found damaged isn't held: an owner pushes it again.
+        self.0.tier(cid).ok().flatten().is_some() && !self.0.is_damaged(cid)
     }
 
     fn chunk(&self, cid: &Cid) -> Option<Vec<u8>> {
@@ -403,6 +404,50 @@ impl RequestEndpoint<Arc<Shared>> for Have {
             Ok(answer) => context.respond(answer),
             Err(_) => Err(Decline::Ignore),
         }
+    }
+}
+
+#[cfg(test)]
+mod serving_tests {
+    use super::*;
+    use vork_storage_net::protocol::{decode_bitmap, decode_response, encode_have, encode_request, HAVE_PREFIX};
+    use vork_storage_net::serve::{answer_get, answer_have};
+
+    /// A chunk whose stored copy is damaged is answered as not held: `get`
+    /// never sends the bad bytes, and once a read has found it, `have` says
+    /// it isn't here (an owner then pushes it again).
+    #[test]
+    fn a_damaged_chunk_is_served_as_not_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SlabStore::open(dir.path()).unwrap();
+        let data: Vec<u8> = (0..3000u32).map(|i| (i * 7 + 3) as u8).collect();
+        let s = vork_core::seal(&ConvergenceSecret::public(), &data).unwrap();
+        store.insert(&s.cid, &s.ciphertext, vork_store::tier::PINNED).unwrap();
+        store.publish(&[s.cid]).unwrap();
+        let holdings = StoreHoldings(&store);
+        let nonce = b"link".to_vec();
+        let prefix: [u8; HAVE_PREFIX] = s.cid.as_bytes()[..HAVE_PREFIX].try_into().unwrap();
+        let have = || decode_bitmap(&answer_have(&holdings, &nonce, &encode_have(&[(prefix, [0; 16])])).unwrap(), 1).unwrap()[0];
+        let get = || decode_response(&answer_get(&holdings, &nonce, &encode_request(&[(s.cid, [0; 16])])).unwrap(), 1).unwrap().remove(0);
+        assert!(have());
+        assert_eq!(get(), Some(s.ciphertext.clone()));
+
+        {
+            use std::io::{Read, Seek, SeekFrom, Write};
+            let mut f = std::fs::OpenOptions::new().read(true).write(true).open(dir.path().join("slabs/c4k/seg-000000")).unwrap();
+            let mut b = [0u8; 1];
+            f.seek(SeekFrom::Start(100)).unwrap();
+            f.read_exact(&mut b).unwrap();
+            f.seek(SeekFrom::Start(100)).unwrap();
+            f.write_all(&[b[0] ^ 1]).unwrap();
+        }
+        assert_eq!(get(), None, "the damaged bytes are never sent");
+        assert!(!have(), "found damaged: not held");
+
+        // Good bytes (pushed again, or fetched) replace it: served again.
+        store.insert(&s.cid, &s.ciphertext, vork_store::tier::SERVING).unwrap();
+        assert!(have());
+        assert_eq!(get(), Some(s.ciphertext));
     }
 }
 

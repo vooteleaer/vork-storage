@@ -170,7 +170,11 @@ async fn fetch_level<T: Transport>(
     let mut opened: Vec<Option<Vec<u8>>> = vec![None; entries.len()];
     let mut needed = Vec::new();
     for (i, e) in entries.iter().enumerate() {
-        let local = cache.get(&e.cid).map_err(|err| FetchError::Cache(err.to_string()))?;
+        // A local copy that can't be read or doesn't open (damaged on disk)
+        // counts as not held: it's fetched from peers, and storing the good
+        // copy below replaces the bad one. Failing here instead made a
+        // damaged chunk fail every fetch for good.
+        let local = cache.get(&e.cid).ok().flatten();
         match local.and_then(|ct| open(&e.cid, &e.seed, &ct).ok()) {
             Some(pt) => {
                 opened[i] = Some(pt);

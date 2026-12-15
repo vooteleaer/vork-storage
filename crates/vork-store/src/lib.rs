@@ -260,6 +260,11 @@ pub struct SlabStore {
     /// so a chunk read or written doesn't open its segment each time.
     /// Segments are never deleted, so a kept handle never goes stale.
     segments: Mutex<HashMap<(u8, u32), std::sync::Arc<File>>>,
+    /// Chunks whose stored copy failed verification since the store was
+    /// opened. Reads treat them as missing; the next insert of good bytes
+    /// rewrites the copy in place (an insert of anything else costs no read).
+    /// In memory only: after a restart the first failed read finds one again.
+    damaged: Mutex<std::collections::HashSet<Cid>>,
 }
 
 const DISK_SAMPLE: Duration = Duration::from_secs(1);
@@ -400,6 +405,7 @@ impl SlabStore {
             touched: Mutex::new(HashMap::new()),
             disk: Mutex::new(None),
             segments: Mutex::new(HashMap::new()),
+            damaged: Mutex::new(std::collections::HashSet::new()),
         })
     }
 
@@ -483,8 +489,9 @@ impl SlabStore {
     }
 
     /// Stores a chunk. Returns false if it was already present (its tier
-    /// flags are merged). Rejects bytes that don't match the CID, and writes
-    /// the disk budget doesn't allow (after evicting what it may).
+    /// flags are merged; a stored copy found damaged is rewritten in place
+    /// with these good bytes). Rejects bytes that don't match the CID, and
+    /// writes the disk budget doesn't allow (after evicting what it may).
     pub fn insert(&self, cid: &Cid, ciphertext: &[u8], tier: u8) -> Result<bool, StoreError> {
         let class = class_index(ciphertext.len())?;
         if !cid.verify(ciphertext) {
@@ -494,6 +501,9 @@ impl SlabStore {
         let t = Tier::of(tier);
 
         if let Some((c, seg, slot, flags)) = self.lookup(cid)? {
+            if self.is_damaged(cid) {
+                self.replace_damaged(cid, ciphertext)?;
+            }
             // Already stored: merge flags, moving its bytes between tiers if needed.
             if flags | tier != flags {
                 let w = self.write()?;
@@ -589,7 +599,10 @@ impl SlabStore {
         Ok(out)
     }
 
-    /// Reads and verifies a chunk. `Err(Corrupt)` means the stored copy is bad.
+    /// Reads and verifies a chunk. A stored copy that fails verification
+    /// counts as missing (`Ok(None)`): whoever wanted it fetches it again, and
+    /// the next insert of good bytes replaces it ([`Self::is_damaged`]). The
+    /// entry itself stays (flags, promises) until then.
     pub fn fetch(&self, cid: &Cid) -> Result<Option<Vec<u8>>, StoreError> {
         let Some((class, seg, slot, flags)) = self.lookup(cid)? else {
             return Ok(None);
@@ -598,12 +611,46 @@ impl SlabStore {
         let mut buf = vec![0u8; size];
         read_at(&*self.segment(class, seg)?, &mut buf, slot as u64 * size as u64)?;
         if !cid.verify(&buf) {
-            return Err(StoreError::Corrupt(*cid));
+            if self.damaged.lock().unwrap().insert(*cid) {
+                eprintln!("chunk {cid}: stored copy damaged; fetching it again");
+            }
+            return Ok(None);
         }
         if !Tier::of(flags).hard() {
             self.touch(cid);
         }
         Ok(Some(buf))
+    }
+
+    /// Whether the stored copy of `cid` was found damaged (by a read since
+    /// the store was opened) and hasn't been replaced yet. Such a chunk is
+    /// not held, as far as anyone asking is concerned.
+    pub fn is_damaged(&self, cid: &Cid) -> bool {
+        let damaged = self.damaged.lock().unwrap();
+        !damaged.is_empty() && damaged.contains(cid)
+    }
+
+    /// Writes good bytes over a copy found damaged. Same CID, same size
+    /// class: they go into the same slot, so the entry (tier flags, usage,
+    /// promises) stays as it is. Inside a write transaction, so the slot
+    /// can't be freed and reused by another chunk meanwhile (eviction).
+    fn replace_damaged(&self, cid: &Cid, ciphertext: &[u8]) -> Result<(), StoreError> {
+        let mut w = self.write()?;
+        let entry = w.open_table(INDEX)?.get(cid.as_bytes().as_slice())?.map(|g| g.value());
+        let Some((class, seg, slot, flags)) = entry else {
+            self.damaged.lock().unwrap().remove(cid);
+            return Ok(()); // removed meanwhile: nothing to replace
+        };
+        let durable = self.sync && flags & tier::PINNED != 0;
+        if !durable {
+            w.set_durability(redb::Durability::None);
+        }
+        self.write_slot(class, seg, slot, ciphertext, durable)?;
+        w.commit()?;
+        if self.damaged.lock().unwrap().remove(cid) {
+            eprintln!("chunk {cid}: damaged copy replaced");
+        }
+        Ok(())
     }
 
     /// Removes a chunk, frees its slot for reuse and returns its disk space to the OS.
@@ -896,6 +943,13 @@ impl SlabStore {
             touched.remove(cid);
         }
         drop(touched);
+        let mut damaged = self.damaged.lock().unwrap();
+        if !damaged.is_empty() {
+            for cid in cids {
+                damaged.remove(cid); // its slot is free now: nothing left to replace
+            }
+        }
+        drop(damaged);
         for (class, seg, slot, _) in &holes {
             let size = SLOT_SIZES[*class as usize] as u64;
             // Best effort: a failed punch only means the OS keeps the bytes until reuse.

@@ -234,6 +234,46 @@ async fn local_cache_is_used_first_and_filled() {
     assert!(warm.cache_hits > 0);
 }
 
+/// A local store whose copy of one chunk is damaged: reading it fails.
+#[derive(Default)]
+struct DamagedStore {
+    good: MemStore,
+    damaged: Option<Cid>,
+    put: Vec<Cid>,
+}
+
+impl Store for DamagedStore {
+    type Error = std::io::Error;
+    fn put(&mut self, cid: Cid, ct: Vec<u8>) -> Result<(), Self::Error> {
+        self.put.push(cid);
+        if Some(cid) == self.damaged {
+            self.damaged = None; // good bytes replace the damaged copy
+        }
+        self.good.0.insert(cid, ct);
+        Ok(())
+    }
+    fn get(&self, cid: &Cid) -> Result<Option<Vec<u8>>, Self::Error> {
+        if Some(*cid) == self.damaged {
+            return Err(std::io::Error::other(format!("chunk {cid} does not match its CID")));
+        }
+        Ok(self.good.0.get(cid).cloned())
+    }
+}
+
+#[tokio::test]
+async fn a_damaged_local_copy_is_fetched_from_a_peer_and_replaced() {
+    let (data, f, store) = file(300_000);
+    let victim = *store.0.keys().find(|c| **c != f.root).unwrap();
+    let net = MemTransport(Arc::new(vec![peer(store.0.clone(), Behaviour::Good, 1)]));
+    let mut cache = DamagedStore { good: store.clone(), damaged: Some(victim), put: vec![] };
+
+    let (out, stats) = fetch_file(&net, &[0], &f, opts(), &mut cache).await.unwrap();
+    assert_eq!(out, data);
+    assert_eq!(cache.put, vec![victim], "only the damaged chunk came from the peer, and the store got it");
+    assert!(cache.damaged.is_none());
+    assert!(stats.requests > 0);
+}
+
 #[tokio::test]
 async fn peers_serve_only_with_a_valid_proof() {
     let (data, f, store) = file(300_000);
