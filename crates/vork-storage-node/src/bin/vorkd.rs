@@ -1856,7 +1856,9 @@ async fn holders_keeper(d: Arc<Daemon>) {
     tokio::time::sleep(Duration::from_secs(60)).await;
     let mut said: HashMap<String, u64> = HashMap::new();
     loop {
+        let step = busy("holders: devices");
         tell_devices(&d);
+        drop(step);
         for ns in visible_namespaces(&d).unwrap_or_default() {
             if ns.starts_with("ch-") {
                 continue;
@@ -1864,12 +1866,14 @@ async fn holders_keeper(d: Arc<Daemon>) {
             let Ok(merged) = materialize(&d, &ns) else { continue };
             let may = own_writer(&d, &ns).ok().is_some_and(|w| merged.writers.get(&w).is_some_and(|r| r.contains(&Right::Write)));
             if may {
+                let _step = busy("holders: update");
                 if let Err(e) = update_holders(&d, &ns).await {
                     eprintln!("holders {ns}: {e}");
                 }
             } else if !d.no_storage && !d.store.ns_kept(&ns).unwrap_or_default().is_empty() {
                 let listed = ns_listed(&d, &ns, "readers").contains(&d.node_id);
                 if !listed || said.get(&ns).is_none_or(|t| now_ms().saturating_sub(*t) > READER_AGAIN_MS) {
+                    let _step = busy("holders: say reader");
                     match say_reader(&d, &ns, &merged).await {
                         Ok(true) => {
                             said.insert(ns.clone(), now_ms());
@@ -1879,6 +1883,7 @@ async fn holders_keeper(d: Arc<Daemon>) {
                     }
                 }
             }
+            let _step = busy("holders: readers");
             let known = d.store.ns_peers(&ns).unwrap_or_default();
             let new: Vec<PeerId> = ns_listed(&d, &ns, "readers").into_iter().filter(|p| *p != d.node_id && !known.contains(p)).collect();
             if !new.is_empty() && d.store.add_ns_peers(&ns, &new).is_ok() {
@@ -9954,7 +9959,9 @@ async fn lease_upkeep(d: Arc<Daemon>) {
             }
         }
         last = Some(Instant::now());
+        let step = busy("lease upkeep: own leases");
         let Ok(leases) = d.store.own_leases() else { continue };
+        drop(step);
         let mut by_holder: std::collections::BTreeMap<PeerId, Vec<OwnLease>> = Default::default();
         for o in leases {
             by_holder.entry(o.holder).or_default().push(o);
@@ -9964,6 +9971,7 @@ async fn lease_upkeep(d: Arc<Daemon>) {
             if stopping() {
                 break;
             }
+            let _step = busy("lease upkeep: a holder");
             match upkeep_holder(&d, &holder, &mut leases, &mut proved).await {
                 Ok(Some(ok)) => {
                     let _ = d.store.holder_result(&holder, ok, now_ms());
@@ -9989,6 +9997,7 @@ async fn lease_upkeep(d: Arc<Daemon>) {
                 }
             }
         }
+        let _step = busy("lease upkeep: placement");
         if let Err(e) = place_all(&d, &mut placing).await {
             eprintln!("placement: {e}");
         }
