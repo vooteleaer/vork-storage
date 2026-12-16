@@ -759,6 +759,8 @@ mod settings;
 mod views;
 #[path = "vorkd/startup.rs"]
 mod startup;
+#[path = "vorkd/quiet.rs"]
+mod quiet;
 #[path = "vorkd/crashlog.rs"]
 mod crashlog;
 
@@ -2659,6 +2661,7 @@ async fn serve(store: Arc<SlabStore>, identity: node::IdentitySecret, endpoint: 
     // oldest dropped beyond HEARD_LIBS_MAX.
     let listener = daemon.clone();
     worker("heard libraries", async move {
+        let mut last_saved: Option<Instant> = None;
         while let Some((from, hops, v, lib)) = lib_rx.recv().await {
             if from == *lib_hash.as_bytes() {
                 continue;
@@ -2683,13 +2686,19 @@ async fn serve(store: Arc<SlabStore>, identity: node::IdentitySecret, endpoint: 
             if let (true, Some(l)) = (new, &lib) {
                 println!("library heard: \"{}\" from <{}>, {hops} hop(s) away", l.name, hex(&node));
             }
+            // Heard again as it was (relays repeat announces): only the time
+            // changes, saved now and then (quiet::HEARD_SAVE_EVERY).
+            let changed = heard.get(&key).is_none_or(|o| o.lib != lib || o.v != v || o.node != node || o.hops != hops);
             heard.insert(key, HeardLib { lib, v, node, hops, heard_ms: now_ms() });
             if heard.len() > HEARD_LIBS_MAX {
                 if let Some(oldest) = heard.iter().min_by_key(|(_, h)| h.heard_ms).map(|(k, _)| k.clone()) {
                     heard.remove(&oldest);
                 }
             }
-            save_heard(&listener.store.root().join("heard"), &heard);
+            if quiet::heard_save_due(changed, last_saved, Instant::now()) {
+                save_heard(&listener.store.root().join("heard"), &heard);
+                last_saved = Some(Instant::now());
+            }
         }
     });
     // This node's announced libraries, all on the one `vork.library`
@@ -10643,15 +10652,35 @@ async fn upkeep_holder(
     let mut gone = std::collections::HashSet::new();
     let (stale, renew): (Vec<usize>, Vec<usize>) = renew.into_iter().partition(|&i| leases[i].stale);
     // A holder with no room refuses every new lease: once it says so, no more
-    // repacks this round (each costs a stamp; a full holder took one a second).
-    let mut full = false;
+    // repacks to it for quiet::NO_ROOM_RETRY (each costs a stamp: a phone
+    // paid one every round, all day, to a PC over its limit).
+    static NO_ROOM: std::sync::Mutex<Option<quiet::Backoff<PeerId>>> = std::sync::Mutex::new(None);
+    let no_room = |f: &mut dyn FnMut(&mut quiet::Backoff<PeerId>) -> bool| -> bool {
+        let mut b = NO_ROOM.lock().unwrap();
+        f(b.get_or_insert_with(|| quiet::Backoff::new(quiet::NO_ROOM_RETRY)))
+    };
+    let mut full = no_room(&mut |b| b.blocked(holder, Instant::now()));
     for &i in &stale {
+        if full {
+            break;
+        }
         if repack(d, holder, &[&leases[i]]).await? {
             gone.insert(i);
+            no_room(&mut |b| {
+                b.clear(holder);
+                false
+            });
         } else {
             full = true;
-            println!("upkeep <{}>: no room there for repacked leases; {} stale lease(s) left to run out", hex(holder), stale.len() - gone.len());
-            break;
+            no_room(&mut |b| {
+                b.hold(*holder, Instant::now());
+                false
+            });
+            println!(
+                "upkeep <{}>: no room there for repacked leases; {} stale lease(s) left to run out (asking again in an hour)",
+                hex(holder),
+                stale.len() - gone.len()
+            );
         }
     }
     // Small leases due together are merged into as few as hold their chunks
