@@ -18,7 +18,7 @@ Supports 4 (local-first: own writes keep working as long as possible) and 8 (red
 
 ### Two global limits
 - **Store limit:** the maximum the hard tiers (pinned and leased) may occupy. Default: **50 % of the volume**, adjustable. Elastic tiers may use more, down to the reserve.
-- **Free-space reserve:** vØrk storage never takes the volume below it. Default: **5 % of the volume, at least 5 GiB and at most 50 GiB** (amended 2026-11-24: 10 % with no cap kept a 2 TB disk with 150 GB free from storing anything).
+- **Free-space reserve:** vØrk storage never takes the volume below it. Default: **5 % of the volume, at least 1 GiB and at most 50 GiB** (amended 2026-11-24: 10 % with no cap kept a 2 TB disk with 150 GB free from storing anything; amended 2026-12-16: a floor of 5 GiB kept a router with a 7 GiB disk and 3 GiB free from holding anything, and vorkd now says so at start when the reserve leaves no room).
 
 The effective limit is whichever is reached first. Both are checked against real free space (statvfs / GetDiskFreeSpaceEx), so other programs filling the disk shrink vØrk storage's room too.
 

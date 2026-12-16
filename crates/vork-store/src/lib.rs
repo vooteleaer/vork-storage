@@ -153,10 +153,11 @@ impl Usage {
 }
 
 /// The free-space reserve when none is set: 5 % of the volume, at least
-/// 5 GiB and at most 50 GiB. (10 % once: a 2 TB disk with 150 GB free
-/// then took nothing new at all.)
+/// 1 GiB and at most 50 GiB. (10 % once: a 2 TB disk with 150 GB free
+/// then took nothing new at all; at least 5 GiB once: a router with a
+/// 7 GiB disk and 3 GiB free offered nothing to anyone.)
 pub fn default_reserve(total: u64) -> u64 {
-    (total / 20).clamp(5 * GIB, 50 * GIB)
+    (total / 20).clamp(GIB, 50 * GIB)
 }
 
 /// Disk budget settings (ADR-0012). `None` means the default.

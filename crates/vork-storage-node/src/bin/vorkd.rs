@@ -2630,6 +2630,18 @@ async fn serve(store: Arc<SlabStore>, identity: node::IdentitySecret, endpoint: 
         Some(n) => println!("holding up to {n} bytes for others"),
         None => println!("holding data for others up to the store limit"),
     }
+    if args.hold_limit != Some(0) {
+        if let Ok(lim) = store.limits() {
+            if lim.room() == 0 {
+                const G: f64 = (1u64 << 30) as f64;
+                println!(
+                    "offering no room to others: the volume has {:.1} GiB free, under the free-space reserve of {:.1} GiB (min_free)",
+                    lim.disk_available as f64 / G,
+                    lim.reserve as f64 / G
+                );
+            }
+        }
+    }
 
     worker("default libraries", join_defaults(daemon.clone(), args.default_libraries.clone()));
     worker("holders", holders_keeper(daemon.clone()));

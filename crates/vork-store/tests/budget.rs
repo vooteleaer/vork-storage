@@ -181,3 +181,13 @@ fn own_data_displaces_others_copies_when_the_disk_is_short() {
     assert_eq!(st.tier(&c[3].cid).unwrap(), Some(tier::PINNED));
     assert_eq!([0, 1].iter().filter(|&&i| st.tier(&c[i].cid).unwrap().is_some()).count(), 1, "one of others' copies made room");
 }
+
+/// A small volume (a router, an SD card) still has room to hold copies:
+/// the default reserve is at least 1 GiB, not 5.
+#[test]
+fn default_reserve_fits_small_volumes() {
+    const GIB: u64 = 1 << 30;
+    assert_eq!(vork_store::default_reserve(7_619_870_720), GIB); // RTR-2's 7.1 GiB root
+    assert_eq!(vork_store::default_reserve(200 * GIB), 10 * GIB); // 5 %
+    assert_eq!(vork_store::default_reserve(4000 * GIB), 50 * GIB); // capped
+}
