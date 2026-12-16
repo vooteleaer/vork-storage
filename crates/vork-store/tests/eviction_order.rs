@@ -142,3 +142,22 @@ fn the_eviction_order_stays_in_step_with_the_index() {
         }
     }
 }
+
+/// Evicting cached chunks commits lightly: a cache full of video churns
+/// once per incoming batch, and a durable commit costs ~1 MiB.
+#[test]
+fn evicting_cached_chunks_is_not_durable() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = store(dir.path(), Budget { cache_max: Some(4 * K4), ..Default::default() });
+    for n in 0..4 {
+        let c = chunk(n);
+        st.insert(&c.cid, &c.ciphertext, tier::CACHE).unwrap();
+    }
+    let d0 = st.durable_write_transactions();
+    for n in 4..20 {
+        let c = chunk(n);
+        st.insert(&c.cid, &c.ciphertext, tier::CACHE).unwrap();
+    }
+    assert_eq!(st.usage().unwrap().cache, 4 * K4, "evicted down to the cap");
+    assert_eq!(st.durable_write_transactions(), d0);
+}

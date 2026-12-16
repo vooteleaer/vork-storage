@@ -286,7 +286,7 @@ pub struct SlabStore {
     /// it (at most hourly: see `evict`).
     rebuilt_at: Mutex<Option<Instant>>,
     /// Write transactions by the line that began them (VORK_DIAG_COMMITS).
-    commits: Mutex<HashMap<(&'static str, u32), u64>>,
+    commits: Mutex<HashMap<(&'static str, u32, bool), u64>>,
     /// Counting them: VORK_DIAG_COMMITS set, or a file `diag-commits` in the store.
     diag: bool,
 }
@@ -483,16 +483,35 @@ impl SlabStore {
     /// ([`Self::take_commit_counts`]).
     #[track_caller]
     pub(crate) fn write(&self) -> Result<redb::WriteTransaction, redb::TransactionError> {
-        Ok(self.write_reporting()?.0)
+        let (w, durable) = self.write_reporting()?;
+        self.count_commit(durable);
+        Ok(w)
+    }
+
+    /// A write that is never durable (chunks that can be fetched again,
+    /// access times): ~34 KiB, no fsync.
+    #[track_caller]
+    pub(crate) fn write_light(&self) -> Result<redb::WriteTransaction, redb::TransactionError> {
+        let (mut w, durable) = self.write_reporting()?;
+        if durable {
+            w.set_durability(redb::Durability::None);
+            self.durable.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.count_commit(false);
+        Ok(w)
+    }
+
+    /// Counts a write transaction by the line that asked for it (diagnostics).
+    #[track_caller]
+    fn count_commit(&self, durable: bool) {
+        if self.diag {
+            let at = std::panic::Location::caller();
+            *self.commits.lock().unwrap().entry((at.file(), at.line(), durable)).or_insert(0) += 1;
+        }
     }
 
     /// [`Self::write`], and whether the transaction is durable.
-    #[track_caller]
     fn write_reporting(&self) -> Result<(redb::WriteTransaction, bool), redb::TransactionError> {
-        if self.diag {
-            let at = std::panic::Location::caller();
-            *self.commits.lock().unwrap().entry((at.file(), at.line())).or_insert(0) += 1;
-        }
         let mut w = begin_write(&self.db)?;
         self.writes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Pages freed by non-durable commits are reused only after a durable
@@ -531,15 +550,15 @@ impl SlabStore {
     #[track_caller]
     pub(crate) fn write_soft(&self) -> Result<redb::WriteTransaction, redb::TransactionError> {
         use std::sync::atomic::Ordering::Relaxed;
-        let (mut w, durable) = self.write_reporting()?;
+        let (mut w, mut durable) = self.write_reporting()?;
         let now = self.opened.elapsed().as_millis() as u64;
         let due = self.soft_due_ms.load(Relaxed);
-        if now < due || self.soft_due_ms.compare_exchange(due, now + SOFT_DURABLE_MS, Relaxed, Relaxed).is_err() {
-            if durable {
-                w.set_durability(redb::Durability::None);
-                self.durable.fetch_sub(1, Relaxed);
-            }
+        if durable && (now < due || self.soft_due_ms.compare_exchange(due, now + SOFT_DURABLE_MS, Relaxed, Relaxed).is_err()) {
+            w.set_durability(redb::Durability::None);
+            self.durable.fetch_sub(1, Relaxed);
+            durable = false;
         }
+        self.count_commit(durable);
         Ok(w)
     }
 
@@ -554,8 +573,10 @@ impl SlabStore {
     /// durable one writes about 1 MiB with quick repair: diagnostics for
     /// what keeps an idle node writing.
     pub fn take_commit_counts(&self) -> Vec<(String, u64)> {
-        let mut v: Vec<(String, u64)> =
-            std::mem::take(&mut *self.commits.lock().unwrap()).into_iter().map(|((f, l), n)| (format!("{f}:{l}"), n)).collect();
+        let mut v: Vec<(String, u64)> = std::mem::take(&mut *self.commits.lock().unwrap())
+            .into_iter()
+            .map(|((f, l, d), n)| (format!("{f}:{l}{}", if d { " durable" } else { "" }), n))
+            .collect();
         v.sort_by(|a, b| b.1.cmp(&a.1));
         v
     }
@@ -669,10 +690,7 @@ impl SlabStore {
         // Only pinned data (own writes) must survive a crash; cached and served
         // chunks can be fetched again, so they skip fsync of both slot and index.
         let durable = self.sync && tier & tier::PINNED != 0;
-        let mut w = self.write()?;
-        if !durable {
-            w.set_durability(redb::Durability::None);
-        }
+        let w = if durable { self.write()? } else { self.write_light()? };
         {
             let (seg, slot) = allocate(&w, class)?;
             self.write_slot(class, seg, slot, ciphertext, durable)?;
@@ -715,10 +733,7 @@ impl SlabStore {
             return Ok(out);
         }
         let durable = self.sync && tier & tier::PINNED != 0;
-        let mut w = self.write()?;
-        if !durable {
-            w.set_durability(redb::Durability::None);
-        }
+        let w = if durable { self.write()? } else { self.write_light()? };
         let mut touched = std::collections::BTreeSet::new();
         let now = now_ms();
         {
@@ -911,8 +926,7 @@ impl SlabStore {
         if touched.is_empty() {
             return Ok(());
         }
-        let mut w = self.write()?;
-        w.set_durability(redb::Durability::None);
+        let w = self.write_light()?;
         {
             let index = w.open_table(INDEX)?;
             let mut access = w.open_table(ACCESS)?;
@@ -1107,7 +1121,7 @@ impl SlabStore {
             }
         }
         if !stale.is_empty() {
-            let w = self.write()?;
+            let w = self.write_light()?;
             {
                 let mut evict = w.open_table(EVICT)?;
                 for (t, at, key) in &stale {
@@ -1117,7 +1131,10 @@ impl SlabStore {
             w.commit()?;
         }
         let elastic: Vec<Tier> = order.iter().copied().filter(|t| !t.hard()).collect();
-        self.remove_where(&victims, |t| elastic.contains(&t))?;
+        // Light: only refetchable copies go. Lost in a crash, an entry whose
+        // slot was punched or reused reads as damaged and is fetched again;
+        // a later durable commit keeps it with whatever reused the slot.
+        self.remove_where(&victims, |t| elastic.contains(&t), true)?;
         let held = {
             let u = self.usage()?;
             elastic.iter().map(|&t| u.of(t)).sum::<u64>()
@@ -1165,23 +1182,24 @@ impl SlabStore {
             victims.push(cid);
             freed += size;
         }
-        self.remove_where(&victims, |now| now == t)?;
+        self.remove_where(&victims, |now| now == t, false)?;
         Ok(freed)
     }
 
     fn remove_many(&self, cids: &[Cid]) -> Result<u64, StoreError> {
-        self.remove_where(cids, |_| true)
+        self.remove_where(cids, |_| true, false)
     }
 
     /// Removes those of `cids` whose current tier `removable` accepts, checked
     /// in the removing transaction (eviction: a chunk pinned since it was
-    /// picked stays). Returns how many were removed.
-    fn remove_where(&self, cids: &[Cid], removable: impl Fn(Tier) -> bool) -> Result<u64, StoreError> {
+    /// picked stays). Returns how many were removed. `light`: not durable
+    /// (only elastic tiers may be removed so).
+    fn remove_where(&self, cids: &[Cid], removable: impl Fn(Tier) -> bool, light: bool) -> Result<u64, StoreError> {
         if cids.is_empty() {
             return Ok(0);
         }
         let mut holes = Vec::new();
-        let w = self.write()?;
+        let w = if light { self.write_light()? } else { self.write()? };
         {
             let mut index = w.open_table(INDEX)?;
             let mut free = w.open_table(FREE)?;
