@@ -363,3 +363,59 @@ fn a_files_leases_are_found_after_reopening_and_updates() {
     st.remove_own_lease(&mixed.id).unwrap();
     assert!(st.own_leases_for(&b).unwrap().is_empty());
 }
+
+#[test]
+fn own_lease_heads_follow_records_updates_and_removals() {
+    let (_d, st) = store();
+    let (a, b) = (chunk(1).cid, chunk(2).cid);
+    let (_, l1) = lease(1, &[chunk(1)], 1000);
+    let (_, l2) = lease(2, &[chunk(1), chunk(2)], 2000);
+    st.record_own_lease(&l1, &[7; 16], &[a]).unwrap();
+    st.record_own_lease(&l2, &[8; 16], &[a, b]).unwrap();
+    let heads = st.own_lease_heads().unwrap();
+    assert_eq!(heads.len(), 2);
+    let h2 = heads.iter().find(|h| h.id == l2.id).unwrap();
+    assert_eq!((h2.holder, h2.roots.clone(), h2.expires, h2.receipt_until, h2.stale), ([8; 16], vec![a, b], 2000, 0, false));
+
+    let mut o = st.own_leases_by_ids(&[l2.id]).unwrap().remove(0);
+    (o.expires, o.receipt_until, o.roots, o.stale, o.proof) = (3000, 2500, vec![b], true, ProofState::Passed);
+    st.update_own_lease(&o).unwrap();
+    let h2 = st.own_lease_heads().unwrap().into_iter().find(|h| h.id == l2.id).unwrap();
+    assert_eq!((h2.roots.clone(), h2.expires, h2.receipt_until, h2.stale, h2.proof), (vec![b], 3000, 2500, true, ProofState::Passed));
+
+    st.remove_own_lease(&l1.id).unwrap();
+    assert_eq!(st.own_lease_heads().unwrap().iter().map(|h| h.id).collect::<Vec<_>>(), vec![l2.id]);
+}
+
+#[test]
+fn own_leases_are_loaded_by_id() {
+    let (_d, st) = store();
+    let ls: Vec<_> = (1..=3).map(|i| lease(i, &[chunk(i)], 1000).1).collect();
+    for l in &ls {
+        st.record_own_lease(l, &[7; 16], &[l.entries[0].0]).unwrap();
+    }
+    let got = st.own_leases_by_ids(&[ls[2].id, [99; 16], ls[0].id]).unwrap();
+    assert_eq!(got.iter().map(|o| o.lease.id).collect::<Vec<_>>(), vec![ls[2].id, ls[0].id], "unknown ids are skipped");
+    assert_eq!(got[0].lease, ls[2]);
+}
+
+#[test]
+fn expiring_many_leases_takes_few_durable_commits() {
+    let (_d, st) = store();
+    let chunks: Vec<Sealed> = (0..40).map(chunk).collect();
+    for (i, c) in chunks.iter().enumerate() {
+        let (_, l) = lease(i as u8, std::slice::from_ref(c), 1000);
+        assert_eq!(st.accept_lease(&l, &[], u64::MAX).unwrap(), Accept::Accepted);
+        assert!(st.lease_arrived(&c.cid, &c.ciphertext).unwrap());
+    }
+    let before = st.durable_write_transactions();
+    assert_eq!(st.expire_leases(1500).unwrap(), 40);
+    let commits = st.durable_write_transactions() - before;
+    assert!(commits <= 4, "{commits} durable commits for 40 leases");
+    for c in &chunks {
+        assert_eq!(st.tier(&c.cid).unwrap(), None, "an unshared leased chunk goes");
+        assert_eq!(st.serving_token(&c.cid).unwrap(), None);
+    }
+    assert_eq!(st.usage().unwrap().leased, 0);
+    assert_eq!(st.expire_leases(1500).unwrap(), 0);
+}

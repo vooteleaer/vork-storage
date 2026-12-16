@@ -1058,6 +1058,15 @@ fn busy(what: &'static str) -> Busy {
     Busy(id)
 }
 
+/// Says when a step of background work held its thread long (a step that
+/// doesn't wait holds a runtime thread, and a stop waits for it).
+fn took(what: &str, since: Instant) {
+    let t = since.elapsed();
+    if t >= Duration::from_secs(2) {
+        println!("slow step: {what} took {:.1} s", t.as_secs_f64());
+    }
+}
+
 /// The work still running, named, for the log ("library sync ×2, seeker").
 fn still_busy() -> String {
     let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
@@ -1793,12 +1802,14 @@ async fn say_reader(d: &Daemon, ns: &str, merged: &vork_core::ops::Merged) -> Re
 /// leased copies of the library's files and the readers noted keeping some,
 /// written only when they changed.
 async fn update_holders(d: &Daemon, ns: &str) -> Result<(), String> {
+    let t = Instant::now();
     let records = d.store.records(ns).map_err(|e| e.to_string())?;
+    took(&format!("holders: reading {}'s {} records", ns, records.len()), t);
     let roots: std::collections::HashSet<Cid> = records.iter().flat_map(|r| r.blocks.iter().map(|b| b.root)).collect();
-    let mut holders: Vec<String> = d
-        .store
-        .own_leases()
-        .map_err(|e| e.to_string())?
+    let t = Instant::now();
+    let own = d.store.own_lease_heads().map_err(|e| e.to_string())?;
+    took(&format!("holders: reading {} own lease heads", own.len()), t);
+    let mut holders: Vec<String> = own
         .into_iter()
         .filter(|l| l.roots.iter().any(|r| roots.contains(r)))
         .map(|l| hex(&l.holder))
@@ -1857,17 +1868,24 @@ async fn holders_keeper(d: Arc<Daemon>) {
     let mut said: HashMap<String, u64> = HashMap::new();
     loop {
         let step = busy("holders: devices");
+        let t = Instant::now();
         tell_devices(&d);
+        took("holders: devices", t);
         drop(step);
         for ns in visible_namespaces(&d).unwrap_or_default() {
             if ns.starts_with("ch-") {
                 continue;
             }
+            let t = Instant::now();
             let Ok(merged) = materialize(&d, &ns) else { continue };
+            took(&format!("holders: merging {ns}"), t);
             let may = own_writer(&d, &ns).ok().is_some_and(|w| merged.writers.get(&w).is_some_and(|r| r.contains(&Right::Write)));
             if may {
                 let _step = busy("holders: update");
-                if let Err(e) = update_holders(&d, &ns).await {
+                let t = Instant::now();
+                let r = update_holders(&d, &ns).await;
+                took(&format!("holders: update of {ns}"), t);
+                if let Err(e) = r {
                     eprintln!("holders {ns}: {e}");
                 }
             } else if !d.no_storage && !d.store.ns_kept(&ns).unwrap_or_default().is_empty() {
@@ -4586,8 +4604,8 @@ fn full_status(d: &Daemon, cap: &FileRef) -> Status {
     s.holders_known = store.hints(&cap.root).map(|h| h.len()).unwrap_or(0);
     let (seen, others) = d.holder_map.lock().unwrap().seen_holding(&cap.root, now_ms());
     s.holders_seen = seen.len() + others as usize;
-    let own = store.own_leases().unwrap_or_default();
-    let holders: std::collections::BTreeSet<PeerId> = own.iter().filter(|o| o.roots.contains(&cap.root)).map(|o| o.holder).collect();
+    let own = store.own_leases_for(&cap.root).unwrap_or_default();
+    let holders: std::collections::BTreeSet<PeerId> = own.iter().map(|o| o.holder).collect();
     let confirmed = store.confirmed_holders(&cap.root, now_s()).unwrap_or_default();
     let sites = node_sites(d);
     s.leased_to = holders.len();
@@ -6424,7 +6442,7 @@ async fn restore_own(d: &Daemon, ns: &str) -> Result<(), String> {
     let own = channel_key(d, &c).writer();
     let addr = current_addr(d, ns)?;
     let mut holders: Vec<PeerId> = Vec::new();
-    for o in d.store.own_leases().map_err(|e| e.to_string())? {
+    for o in d.store.own_lease_heads().map_err(|e| e.to_string())? {
         if !holders.contains(&o.holder) {
             holders.push(o.holder);
         }
@@ -9873,7 +9891,10 @@ async fn lease_puller(d: Arc<Daemon>, shared: Arc<Shared>) {
             _ = shared.pull_wake.notified() => {}
             _ = tick.tick() => {}
         }
-        match d.store.expire_leases(now_s()) {
+        let t = Instant::now();
+        let expired = d.store.expire_leases(now_s());
+        took("lease puller: expiring leases", t);
+        match expired {
             Ok(n) if n > 0 => println!("leases: {n} expired, their chunks released"),
             Err(e) => eprintln!("leases: {e}"),
             _ => {}
@@ -9960,18 +9981,27 @@ async fn lease_upkeep(d: Arc<Daemon>) {
         }
         last = Some(Instant::now());
         let step = busy("lease upkeep: own leases");
-        let Ok(leases) = d.store.own_leases() else { continue };
+        let t = Instant::now();
+        let Ok(heads) = d.store.own_lease_heads() else { continue };
+        took(&format!("lease upkeep: reading {} own lease heads", heads.len()), t);
         drop(step);
-        let mut by_holder: std::collections::BTreeMap<PeerId, Vec<OwnLease>> = Default::default();
-        for o in leases {
-            by_holder.entry(o.holder).or_default().push(o);
+        let mut by_holder: std::collections::BTreeMap<PeerId, Vec<vork_store::OwnHead>> = Default::default();
+        for h in heads {
+            by_holder.entry(h.holder).or_default().push(h);
         }
-        // One exchange per holder however many leases it keeps (ADR-0014).
-        for (holder, mut leases) in by_holder {
+        let now = now_s();
+        // One exchange per holder however many leases it keeps (ADR-0014);
+        // the leases themselves read only for a holder that needs one.
+        for (holder, heads) in by_holder {
             if stopping() {
                 break;
             }
+            if !upkeep_due(heads.iter().map(|h| (h.expires, h.receipt_until)), proved.get(&holder), now, d.lease_term) {
+                continue;
+            }
             let _step = busy("lease upkeep: a holder");
+            let ids: Vec<LeaseId> = heads.iter().map(|h| h.id).collect();
+            let Ok(mut leases) = d.store.own_leases_by_ids(&ids) else { continue };
             match upkeep_holder(&d, &holder, &mut leases, &mut proved).await {
                 Ok(Some(ok)) => {
                     let _ = d.store.holder_result(&holder, ok, now_ms());
@@ -10697,6 +10727,16 @@ async fn push(d: &Daemon, link: LinkId, l: &Lease, peer: Option<&PeerId>) -> Res
 /// Mbit/s, 2026-11-23).
 const PUSH_IN_FLIGHT: usize = 4;
 
+/// Whether a holder keeping leases with these (expiry, receipted until) needs
+/// a word: a renewal due, a receipt missing, or a storage proof due (proved:
+/// when it last gave one). Asked of the leases' heads first, so a round reads
+/// the chunk lists only of the holders it talks to.
+fn upkeep_due(leases: impl Iterator<Item = (u64, u64)> + Clone, proved: Option<&Instant>, now: u64, term: u64) -> bool {
+    let renew = leases.clone().any(|(expires, _)| expires < now + term / 2);
+    let proof_due = leases.clone().any(|(_, receipt)| receipt > 0) && proved.is_none_or(|t| t.elapsed() > PROOF_INTERVAL);
+    renew || proof_due || leases.clone().any(|(expires, receipt)| receipt < expires)
+}
+
 /// Renews, collects receipts and samples a storage proof for all leases one
 /// holder keeps, in bundles. Ok(None): nothing was due; Ok(Some(ok)): the
 /// holder was contacted, and whether it behaved.
@@ -10709,7 +10749,7 @@ async fn upkeep_holder(
     let now = now_s();
     let renew: Vec<usize> = (0..leases.len()).filter(|&i| leases[i].expires < now + d.lease_term / 2).collect();
     let proof_due = leases.iter().any(|o| o.receipt_until > 0) && proved.get(holder).is_none_or(|t| t.elapsed() > PROOF_INTERVAL);
-    if renew.is_empty() && !proof_due && leases.iter().all(|o| o.receipt_until >= o.expires) {
+    if !upkeep_due(leases.iter().map(|o| (o.expires, o.receipt_until)), proved.get(holder), now, d.lease_term) {
         return Ok(None);
     }
     // The pushes' lane, not the link the seeker and syncs use: its pushes
@@ -13085,6 +13125,21 @@ mod merge_tests {
     /// in step (each batch one transaction): its store closes cleanly, not
     /// held for minutes by a big library's catch-up. The next merge goes on
     /// from there.
+    #[test]
+    fn upkeep_is_due_for_a_renewal_a_missing_receipt_or_a_proof() {
+        let (now, term) = (10_000, 1_000);
+        let long_ago = Instant::now() - PROOF_INTERVAL - Duration::from_secs(1);
+        let just_now = Instant::now();
+        // Receipted to its expiry, far from renewal, proved lately: nothing.
+        assert!(!upkeep_due([(now + 900, now + 900)].into_iter(), Some(&just_now), now, term));
+        assert!(upkeep_due([(now + 400, now + 400)].into_iter(), Some(&just_now), now, term), "renewal due");
+        assert!(upkeep_due([(now + 900, now + 100)].into_iter(), Some(&just_now), now, term), "receipt missing");
+        assert!(upkeep_due([(now + 900, now + 900)].into_iter(), Some(&long_ago), now, term), "proof due");
+        assert!(upkeep_due([(now + 900, now + 900)].into_iter(), None, now, term), "never proved");
+        assert!(upkeep_due([(now + 900, 0)].into_iter(), Some(&just_now), now, term), "no receipt yet");
+        assert!(!upkeep_due(std::iter::empty(), None, now, term));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_merge_ends_between_batches_when_the_daemon_stops() {
         let _g = timed();

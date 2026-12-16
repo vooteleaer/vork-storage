@@ -10,12 +10,17 @@
 //! OWN_LEASES    lease_id → holder (16) ‖ n (u16) ‖ root (33) × n ‖ stale (1) ‖ expires (8) ‖ receipt_until (8)
 //!               ‖ proof (1) ‖ lease bytes
 //! OWN_ROOTS     root (33) ‖ lease_id → ()   which own leases keep a file
+//! OWN_HEADS     lease_id → OWN_LEASES' value without the lease bytes
 //! ```
-//! OWN_ROOTS is an index of OWN_LEASES, written in the same transactions and
-//! built anew whenever the store opens (a node that ran an older binary in
-//! between left it behind): finding a file's leases is then a range read, not
-//! a pass over every own lease, which a read fetching from others did three
-//! times (seconds each on a node with many leases).
+//! OWN_ROOTS and OWN_HEADS are indexes of OWN_LEASES, written in the same
+//! transactions. Finding a file's leases is a range read, not a pass over
+//! every own lease, which a read fetching from others did three times; and
+//! whatever asks only who holds what and until when (a library's holders, the
+//! upkeep deciding which holders need a word) reads the heads, not 20,000
+//! leases with their chunk lists (20 s a pass on cafa). The indexes are built
+//! anew when the store opens and they don't add up (a node that ran an older
+//! binary in between left them behind); a head is only ever a first look:
+//! acting on a lease reads the lease.
 //! A lease may serve several files (ADR-0014: mixed leases hide file boundaries);
 //! `roots` lists them. When a file stops being kept there, the lease turns
 //! *stale* and is repacked at its next renewal instead of renewed.
@@ -39,6 +44,10 @@ const LEASES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("leases");
 const LEASE_CHUNKS: TableDefinition<&[u8], ()> = TableDefinition::new("lease_chunks");
 pub(crate) const OWN_LEASES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("own_leases_v2");
 const OWN_ROOTS: TableDefinition<&[u8], ()> = TableDefinition::new("own_lease_roots");
+const OWN_HEADS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("own_lease_heads");
+
+/// Expired held leases dropped per transaction.
+const EXPIRE_BATCH: usize = 256;
 
 /// Quota estimate per leased chunk: data chunks are at most the 16 KiB class.
 pub const LEASE_CHUNK_ESTIMATE: u64 = 16 * 1024;
@@ -46,21 +55,41 @@ pub const LEASE_CHUNK_ESTIMATE: u64 = 16 * 1024;
 pub(crate) fn open_tables(w: &redb::WriteTransaction) -> Result<(), StoreError> {
     w.open_table(LEASES)?;
     w.open_table(LEASE_CHUNKS)?;
-    w.open_table(OWN_LEASES)?;
-    rebuild_own_roots(w)?;
+    if !own_index_adds_up(w)? {
+        rebuild_own_index(w)?;
+    }
     Ok(())
 }
 
-/// OWN_ROOTS made anew from OWN_LEASES.
-pub(crate) fn rebuild_own_roots(w: &redb::WriteTransaction) -> Result<(), StoreError> {
+/// The own-lease indexes match OWN_LEASES as far as counting tells: a head
+/// per lease, a root row per root the heads list. Reads only the heads.
+fn own_index_adds_up(w: &redb::WriteTransaction) -> Result<bool, StoreError> {
+    let leases = w.open_table(OWN_LEASES)?.len()?;
+    let heads = w.open_table(OWN_HEADS)?;
+    if heads.len()? != leases {
+        return Ok(false);
+    }
+    let mut roots = 0u64;
+    for e in heads.iter()? {
+        roots += u16::from_be_bytes(e?.1.value()[16..18].try_into().unwrap()) as u64;
+    }
+    Ok(w.open_table(OWN_ROOTS)?.len()? == roots)
+}
+
+/// OWN_ROOTS and OWN_HEADS made anew from OWN_LEASES.
+pub(crate) fn rebuild_own_index(w: &redb::WriteTransaction) -> Result<(), StoreError> {
     w.delete_table(OWN_ROOTS)?;
+    w.delete_table(OWN_HEADS)?;
     let leases = w.open_table(OWN_LEASES)?;
     let mut roots = w.open_table(OWN_ROOTS)?;
+    let mut heads = w.open_table(OWN_HEADS)?;
     for e in leases.iter()? {
         let (k, v) = e?;
-        for r in own_value_roots(v.value()) {
+        let v = v.value();
+        for r in own_value_roots(v) {
             roots.insert([r, k.value()].concat().as_slice(), ())?;
         }
+        heads.insert(k.value(), &v[..head_len(v)])?;
     }
     Ok(())
 }
@@ -69,7 +98,9 @@ pub(crate) fn rebuild_own_roots(w: &redb::WriteTransaction) -> Result<(), StoreE
 fn put_own(w: &redb::WriteTransaction, o: &OwnLease) -> Result<(), StoreError> {
     let id = o.lease.id.as_slice();
     drop_own(w, id)?;
-    w.open_table(OWN_LEASES)?.insert(id, own_value(o).as_slice())?;
+    let head = own_head(o);
+    w.open_table(OWN_HEADS)?.insert(id, head.as_slice())?;
+    w.open_table(OWN_LEASES)?.insert(id, [head, o.lease.encode()].concat().as_slice())?;
     let mut roots = w.open_table(OWN_ROOTS)?;
     for r in &o.roots {
         roots.insert([r.as_bytes().as_slice(), id].concat().as_slice(), ())?;
@@ -81,6 +112,7 @@ fn put_own(w: &redb::WriteTransaction, o: &OwnLease) -> Result<(), StoreError> {
 fn drop_own(w: &redb::WriteTransaction, id: &[u8]) -> Result<(), StoreError> {
     let old: Option<Vec<u8>> = w.open_table(OWN_LEASES)?.remove(id)?.map(|v| v.value().to_vec());
     if let Some(v) = old {
+        w.open_table(OWN_HEADS)?.remove(id)?;
         let mut roots = w.open_table(OWN_ROOTS)?;
         for r in own_value_roots(&v) {
             roots.remove([r, id].concat().as_slice())?;
@@ -123,6 +155,19 @@ pub struct OwnLease {
     /// Current expiry (unix seconds): the lease's own, moved by renewals.
     pub expires: u64,
     /// Unix seconds the holder's latest valid receipt covers (0: none yet).
+    pub receipt_until: u64,
+    pub proof: ProofState,
+}
+
+/// An own lease without its chunk list: who holds it, for which files,
+/// until when. A first look; acting on a lease reads the lease.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnHead {
+    pub id: LeaseId,
+    pub holder: PeerId,
+    pub roots: Vec<Cid>,
+    pub stale: bool,
+    pub expires: u64,
     pub receipt_until: u64,
     pub proof: ProofState,
 }
@@ -182,13 +227,38 @@ fn own_value_roots(v: &[u8]) -> impl Iterator<Item = &[u8]> {
     v[18..18 + n * 33].chunks(33)
 }
 
+/// Length of an own value's head: everything before the lease bytes.
+fn head_len(v: &[u8]) -> usize {
+    18 + u16::from_be_bytes([v[16], v[17]]) as usize * 33 + 18
+}
+
+fn parse_head(id: &[u8], v: &[u8]) -> OwnHead {
+    let n = u16::from_be_bytes([v[16], v[17]]) as usize;
+    let roots = v[18..18 + n * 33].chunks(33).map(|r| Cid::from_bytes(r.try_into().unwrap()).expect("CID version")).collect();
+    let t = &v[18 + n * 33..];
+    OwnHead {
+        id: id.try_into().expect("lease id"),
+        holder: v[..16].try_into().unwrap(),
+        roots,
+        stale: t[0] != 0,
+        expires: u64::from_be_bytes(t[1..9].try_into().unwrap()),
+        receipt_until: u64::from_be_bytes(t[9..17].try_into().unwrap()),
+        proof: match t[17] {
+            1 => ProofState::Passed,
+            2 => ProofState::Failed,
+            _ => ProofState::Unchecked,
+        },
+    }
+}
+
 fn parse_own_value(v: &[u8]) -> OwnLease {
     let mut o = parse_own(v);
     o.holder = v[..16].try_into().unwrap();
     o
 }
 
-fn own_value(o: &OwnLease) -> Vec<u8> {
+/// An own lease's value without the lease bytes (OWN_HEADS).
+fn own_head(o: &OwnLease) -> Vec<u8> {
     let mut v = o.holder.to_vec();
     v.extend_from_slice(&(o.roots.len() as u16).to_be_bytes());
     for r in &o.roots {
@@ -198,7 +268,6 @@ fn own_value(o: &OwnLease) -> Vec<u8> {
     v.extend_from_slice(&o.expires.to_be_bytes());
     v.extend_from_slice(&o.receipt_until.to_be_bytes());
     v.push(o.proof as u8);
-    v.extend_from_slice(&o.lease.encode());
     v
 }
 
@@ -402,56 +471,70 @@ impl SlabStore {
     /// lose the SERVING flag and token unless another lease keeps them; a chunk
     /// left with no tier is removed. Returns the number of leases dropped.
     pub fn expire_leases(&self, now: u64) -> Result<usize, StoreError> {
+        // The expiry leads the value: a lease is decoded only when it's gone.
         let expired: Vec<Lease> = {
             let r = self.db.begin_read()?;
             let t = r.open_table(LEASES)?;
             t.iter()?
                 .filter_map(|e| e.ok())
-                .map(|(_, v)| parse_held(v.value()))
-                .filter(|(exp, _, _)| *exp < now)
-                .map(|(_, _, l)| l)
+                .filter(|(_, v)| u64::from_be_bytes(v.value()[..8].try_into().unwrap()) < now)
+                .map(|(_, v)| parse_held(v.value()).2)
                 .collect()
         };
-        for lease in &expired {
+        // A batch of leases per transaction, not a transaction per lease and
+        // per chunk (26 s a pass on cafa). Chunks no lease keeps any more lose
+        // their serving flag in the same transaction; those with no other tier
+        // turn spare there (evicted first if the removal after is lost in a
+        // crash) and are removed in a second.
+        for batch in expired.chunks(EXPIRE_BATCH) {
             let w = self.write()?;
-            let mut orphans = Vec::new();
+            let mut orphans: Vec<Cid> = Vec::new();
             {
-                w.open_table(LEASES)?.remove(lease.id.as_slice())?;
+                let mut leases = w.open_table(LEASES)?;
                 let mut chunks = w.open_table(LEASE_CHUNKS)?;
-                for (cid, _) in &lease.entries {
-                    chunks.remove([cid.as_bytes().as_slice(), &lease.id].concat().as_slice())?;
-                    let end = [cid.as_bytes().as_slice(), &[0xff; ID_LEN]].concat();
-                    if chunks.range(cid.as_bytes().as_slice()..=end.as_slice())?.next().is_none() {
-                        orphans.push(*cid);
+                for lease in batch {
+                    leases.remove(lease.id.as_slice())?;
+                    for (cid, _) in &lease.entries {
+                        chunks.remove([cid.as_bytes().as_slice(), &lease.id].concat().as_slice())?;
+                    }
+                }
+                for lease in batch {
+                    for (cid, _) in &lease.entries {
+                        let end = [cid.as_bytes().as_slice(), &[0xff; ID_LEN]].concat();
+                        if !orphans.contains(cid) && chunks.range(cid.as_bytes().as_slice()..=end.as_slice())?.next().is_none() {
+                            orphans.push(*cid);
+                        }
                     }
                 }
             }
-            w.commit()?;
             let mut gone = Vec::new();
+            let mut drop = Vec::new();
             for cid in orphans {
-                match self.tier(&cid)? {
+                let flags = w.open_table(INDEX)?.get(cid.as_bytes().as_slice())?.map(|g| g.value().3);
+                match flags {
                     Some(flags) if flags & tier::PINNED != 0 => {
-                        self.set_tier(&cid, flags & !tier::SERVING)?; // own data: keep serving it
+                        crate::set_tier_in(&w, &cid, flags & !tier::SERVING)?; // own data: keep serving it
                     }
                     Some(flags) if flags & !tier::SERVING != 0 => {
-                        self.set_tier(&cid, flags & !tier::SERVING)?;
+                        crate::set_tier_in(&w, &cid, flags & !tier::SERVING)?;
                         gone.push(cid);
                     }
                     Some(_) => {
-                        self.remove(&cid)?;
+                        crate::set_tier_in(&w, &cid, tier::SPARE)?;
+                        drop.push(cid);
                         gone.push(cid);
                     }
                     None => gone.push(cid),
                 }
             }
-            let w = self.write()?;
             {
                 let mut serve = w.open_table(SERVE)?;
-                for cid in gone {
+                for cid in &gone {
                     serve.remove(cid.as_bytes().as_slice())?;
                 }
             }
             w.commit()?;
+            self.remove_where(&drop, |t| !t.hard(), false)?;
         }
         Ok(expired.len())
     }
@@ -494,7 +577,26 @@ impl SlabStore {
         t.iter()?.map(|e| e.map(|(_, v)| parse_own_value(v.value())).map_err(StoreError::from)).collect()
     }
 
-    /// Updates an own lease (new expiry after renewal, receipt, proof outcome).
+    /// Every own lease's head (no chunk lists: cheap however many).
+    pub fn own_lease_heads(&self) -> Result<Vec<OwnHead>, StoreError> {
+        let r = self.db.begin_read()?;
+        let t = r.open_table(OWN_HEADS)?;
+        t.iter()?.map(|e| e.map(|(k, v)| parse_head(k.value(), v.value())).map_err(StoreError::from)).collect()
+    }
+
+    /// The own leases with these ids, in that order; unknown ids skipped.
+    pub fn own_leases_by_ids(&self, ids: &[LeaseId]) -> Result<Vec<OwnLease>, StoreError> {
+        let r = self.db.begin_read()?;
+        let t = r.open_table(OWN_LEASES)?;
+        let mut found = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(v) = t.get(id.as_slice())? {
+                found.push(parse_own_value(v.value()));
+            }
+        }
+        Ok(found)
+    }
+
     /// Leases this node gave out that keep chunks of `root`.
     pub fn own_leases_for(&self, root: &Cid) -> Result<Vec<OwnLease>, StoreError> {
         let r = self.db.begin_read()?;
@@ -580,5 +682,55 @@ impl SlabStore {
             *by_holder.entry(o.holder).or_insert(true) &= ok;
         }
         Ok(by_holder.into_iter().filter(|(_, ok)| *ok).map(|(h, _)| h).collect())
+    }
+}
+
+#[cfg(test)]
+mod own_index_tests {
+    use super::*;
+    use vork_core::lease::LeaseKey;
+
+    fn own(st: &SlabStore, id: u8, roots: &[Cid]) -> Lease {
+        let c = vork_core::seal(&vork_core::ConvergenceSecret::public(), &[id; 100]).unwrap();
+        let l = Lease::sign(&LeaseKey::derive(&[9; 32], &[id; 16]), [id; 16], 1000, 1, vec![(c.cid, ChunkToken::for_seed(&c.seed))]);
+        st.record_own_lease(&l, &[7; 16], roots).unwrap();
+        l
+    }
+
+    fn cid(n: u8) -> Cid {
+        vork_core::seal(&vork_core::ConvergenceSecret::public(), &[n; 100]).unwrap().cid
+    }
+
+    #[test]
+    fn indexes_an_older_binary_left_behind_are_built_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = SlabStore::open(dir.path()).unwrap();
+        let a = own(&st, 1, &[cid(1)]);
+        // As an older binary would: a lease in OWN_LEASES only, no heads at all.
+        let b = OwnLease { lease: own(&st, 2, &[cid(2)]), holder: [8; 16], roots: vec![cid(2), cid(3)], stale: false, expires: 1000, receipt_until: 0, proof: ProofState::Unchecked };
+        let w = st.db.begin_write().unwrap();
+        w.open_table(OWN_LEASES).unwrap().insert(b.lease.id.as_slice(), [own_head(&b), b.lease.encode()].concat().as_slice()).unwrap();
+        w.delete_table(OWN_HEADS).unwrap();
+        w.commit().unwrap();
+        drop(st);
+
+        let st = SlabStore::open(dir.path()).unwrap();
+        let mut heads = st.own_lease_heads().unwrap();
+        heads.sort_by_key(|h| h.id);
+        assert_eq!(heads.iter().map(|h| (h.id, h.holder)).collect::<Vec<_>>(), vec![(a.id, [7; 16]), (b.lease.id, [8; 16])]);
+        assert_eq!(st.own_leases_for(&cid(3)).unwrap().len(), 1, "roots index rebuilt too");
+    }
+
+    #[test]
+    fn a_roots_index_missing_a_row_is_rebuilt_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = SlabStore::open(dir.path()).unwrap();
+        let l = own(&st, 1, &[cid(1), cid(2)]);
+        let w = st.db.begin_write().unwrap();
+        w.open_table(OWN_ROOTS).unwrap().remove([cid(2).as_bytes().as_slice(), l.id.as_slice()].concat().as_slice()).unwrap();
+        w.commit().unwrap();
+        drop(st);
+        let st = SlabStore::open(dir.path()).unwrap();
+        assert_eq!(st.own_leases_for(&cid(2)).unwrap().len(), 1);
     }
 }

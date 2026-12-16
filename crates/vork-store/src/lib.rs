@@ -45,7 +45,7 @@ mod groups;
 mod views;
 mod wants;
 pub use merge::{BatchOutcome, MergeMeta, Swap, BATCH_COMMITS, BATCH_OPS, BATCH_TIME};
-pub use leases::{Accept, BlindWants, HeldLease, OwnLease, ProofState, LEASE_CHUNK_ESTIMATE};
+pub use leases::{Accept, BlindWants, HeldLease, OwnHead, OwnLease, ProofState, LEASE_CHUNK_ESTIMATE};
 pub use apps::App;
 pub use invites::MadeInvite;
 pub use channels::{Follow, OwnChannel};
@@ -105,6 +105,20 @@ pub mod tier {
     pub const SERVING: u8 = 4;
     /// Held for the network without a promise: evicted first.
     pub const SPARE: u8 = 8;
+}
+
+/// Sets a chunk's tier flags inside `w`, keeping usage and the eviction
+/// order in step. False: no such chunk here.
+pub(crate) fn set_tier_in(w: &redb::WriteTransaction, cid: &Cid, tier: u8) -> Result<bool, StoreError> {
+    let mut index = w.open_table(INDEX)?;
+    let key = cid.as_bytes().as_slice();
+    let old = index.get(key)?.map(|g| g.value());
+    let Some((c, seg, slot, flags)) = old else { return Ok(false) };
+    index.insert(key, (c, seg, slot, tier))?;
+    drop(index);
+    move_usage(w, Tier::of(flags), Tier::of(tier), SLOT_SIZES[c as usize] as u64)?;
+    reorder(w, key, c, Some(flags), Some(tier))?;
+    Ok(true)
 }
 
 /// Effective tier of a chunk, most protected first.
@@ -848,18 +862,7 @@ impl SlabStore {
     /// Replaces a chunk's tier flags. Moving between tiers copies no bytes.
     pub fn set_tier(&self, cid: &Cid, tier: u8) -> Result<bool, StoreError> {
         let w = self.write()?;
-        let found = {
-            let mut index = w.open_table(INDEX)?;
-            let key = cid.as_bytes().as_slice();
-            let old = index.get(key)?.map(|g| g.value());
-            if let Some((c, seg, slot, flags)) = old {
-                index.insert(key, (c, seg, slot, tier))?;
-                drop(index);
-                move_usage(&w, Tier::of(flags), Tier::of(tier), SLOT_SIZES[c as usize] as u64)?;
-                reorder(&w, key, c, Some(flags), Some(tier))?;
-            }
-            old.is_some()
-        };
+        let found = set_tier_in(&w, cid, tier)?;
         w.commit()?;
         Ok(found)
     }
