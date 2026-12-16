@@ -36,9 +36,9 @@ services:
     image: alpine:3.20
     restart: "no"
     environment:
-      VORK_RELEASE: v0.9.0
+      VORK_RELEASE: v0.10.0
       VORK_FILE: vork-storage-linux-x86_64.tar.gz
-      VORK_SHA256: db5a94a63c8f5a73269aad0528d53c4ea7258839433dc0a782a3ccb658cc49cb
+      VORK_SHA256: a1999aec8e9e7162769ebc5622cc31b56f34a956f171f4dfd4682f17371e66a0
     volumes:
       - /mnt/tank/apps/vork-storage:/data
     command:

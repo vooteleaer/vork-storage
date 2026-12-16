@@ -2505,7 +2505,7 @@ dependencies = [
 
 [[package]]
 name = "vork-desktop-capi"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "serde_json",
  "vork-desktop-core",
@@ -2513,7 +2513,7 @@ dependencies = [
 
 [[package]]
 name = "vork-desktop-core"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "fs4",
  "libvork",
@@ -2526,7 +2526,7 @@ dependencies = [
 
 [[package]]
 name = "vork-desktop-gtk"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "async-channel",
  "gtk4",
@@ -2540,7 +2540,7 @@ dependencies = [
 
 [[package]]
 name = "vork-desktop-win"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "serde_json",
  "vork-desktop-core",
@@ -2652,7 +2652,7 @@ dependencies = [
 
 [[package]]
 name = "vork-web"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "getrandom 0.3.4",
  "serde_json",
