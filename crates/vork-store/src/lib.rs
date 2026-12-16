@@ -263,6 +263,8 @@ pub struct SlabStore {
     durable: std::sync::atomic::AtomicU64,
     /// When bookkeeping (soft) writes next commit durably, in ms since open.
     soft_due_ms: std::sync::atomic::AtomicU64,
+    /// Closing: new write transactions are refused ([`Self::set_closing`]).
+    closing: std::sync::atomic::AtomicBool,
     opened: std::time::Instant,
     budget: RwLock<Budget>,
     /// Recent accesses not yet written to the ACCESS table.
@@ -435,6 +437,7 @@ impl SlabStore {
             writes: std::sync::atomic::AtomicU64::new(0),
             durable: std::sync::atomic::AtomicU64::new(0),
             soft_due_ms: std::sync::atomic::AtomicU64::new(0),
+            closing: std::sync::atomic::AtomicBool::new(false),
             opened: std::time::Instant::now(),
             budget: RwLock::new(Budget::default()),
             touched: Mutex::new(HashMap::new()),
@@ -512,6 +515,9 @@ impl SlabStore {
 
     /// [`Self::write`], and whether the transaction is durable.
     fn write_reporting(&self) -> Result<(redb::WriteTransaction, bool), redb::TransactionError> {
+        if self.closing.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(redb::TransactionError::Storage(redb::StorageError::Io(io::Error::other("the store is closing"))));
+        }
         let mut w = begin_write(&self.db)?;
         self.writes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Pages freed by non-durable commits are reused only after a durable
@@ -524,6 +530,14 @@ impl SlabStore {
             self.durable.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok((w, true))
         }
+    }
+
+    /// Closing (`on`): new write transactions are refused, so work still
+    /// running (whatever loop of store work it's in) ends at its next write,
+    /// each one a transaction of its own, and the store can close cleanly.
+    /// Off again for the close's own last write.
+    pub fn set_closing(&self, on: bool) {
+        self.closing.store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// How many write transactions this store has begun for its callers

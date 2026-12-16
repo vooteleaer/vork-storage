@@ -1026,7 +1026,14 @@ fn main() {
     let endpoint = libvork::endpoint(&args.store);
     let store = Arc::new(store);
     let kept = store.clone();
-    run_until_stopped(move || serve(store, identity, endpoint, args));
+    // Stopping: the store refuses new writes, so work still running ends at
+    // its next one (a library's catch-up, the lease puller) and lets go of it.
+    let closing = Arc::downgrade(&store);
+    run_until_stopped(move || serve(store, identity, endpoint, args), move || {
+        if let Some(s) = closing.upgrade() {
+            s.set_closing(true);
+        }
+    });
     close_store(kept);
 }
 
@@ -1121,7 +1128,7 @@ thread_local! {
 /// its work, waiting up to 10 s for what's still running, so that the store
 /// can be closed cleanly. Killed instead, its index is checked at the next
 /// start: minutes on a large store.
-fn run_until_stopped<F: std::future::Future<Output = ()>>(make: impl FnOnce() -> F + Send + 'static) {
+fn run_until_stopped<F: std::future::Future<Output = ()>>(make: impl FnOnce() -> F + Send + 'static, on_stop: impl FnOnce() + Send + 'static) {
     std::thread::Builder::new()
         .stack_size(64 << 20)
         .spawn(move || {
@@ -1131,6 +1138,7 @@ fn run_until_stopped<F: std::future::Future<Output = ()>>(make: impl FnOnce() ->
                     _ = make() => {}
                     why = stop_asked() => {
                         STOPPING.store(true, std::sync::atomic::Ordering::Relaxed);
+                        on_stop();
                         println!("stopping ({why}): finishing what's running, then closing the store")
                     }
                 }
@@ -1186,6 +1194,7 @@ fn close_store(mut store: Arc<SlabStore>) {
         }
         match Arc::try_unwrap(store) {
             Ok(s) => {
+                s.set_closing(false); // the close's own last write
                 // Its change logs were kept to the end (ADR-0040).
                 if let Err(e) = s.mark_logged_close() {
                     eprintln!("stopping: the change logs' mark: {e}");
@@ -4878,13 +4887,17 @@ async fn ns_sync_one(d: Arc<Daemon>, running: NsRunning, ns: String) {
 }
 
 async fn ns_round(d: &Daemon, ns: &str) {
+    // Each step named while it runs: a stopping daemon says which one it
+    // waits for ("library sync" alone: the round's thread, its steps done).
+    let step = busy("library sync: upgrade");
     upgrade(d, ns);
+    drop(step);
     // A storage-less node's own chain after a restart: back from the
     // nodes holding its files first. Until then, nothing is merged
     // (or checkpointed) from the part of it that is here.
     if own_chain_missing(d, ns) {
         let due = d.own_tried.lock().unwrap().get(ns).is_none_or(|t| t.elapsed() > Duration::from_secs(600));
-        if due && let Err(e) = restore_own(d, ns).await {
+        if due && let Err(e) = { let _step = busy("library sync: own chain"); restore_own(d, ns).await } {
             d.own_tried.lock().unwrap().insert(ns.to_string(), Instant::now());
             eprintln!("library {ns}: own chain: {e}");
         }
@@ -4892,19 +4905,19 @@ async fn ns_round(d: &Daemon, ns: &str) {
             return;
         }
     }
-    if let Err(e) = publish_checkpoint(d, ns).await {
+    if let Err(e) = { let _step = busy("library sync: checkpoint"); publish_checkpoint(d, ns).await } {
         eprintln!("library {ns}: checkpoint: {e}");
     }
-    if let Err(e) = publish_index(d, ns, false).await {
+    if let Err(e) = { let _step = busy("library sync: index"); publish_index(d, ns, false).await } {
         eprintln!("library {ns}: index: {e}");
     }
-    if let Err(e) = sync_ns(d, ns).await {
+    if let Err(e) = { let _step = busy("library sync: fetch and merge"); sync_ns(d, ns).await } {
         eprintln!("library {ns}: {e}");
     }
-    if let Err(e) = hold_records_if_small(d, ns).await {
+    if let Err(e) = { let _step = busy("library sync: records"); hold_records_if_small(d, ns).await } {
         eprintln!("library {ns}: records: {e}");
     }
-    if let Err(e) = member_nodes(d, ns).await {
+    if let Err(e) = { let _step = busy("library sync: member nodes"); member_nodes(d, ns).await } {
         eprintln!("library {ns}: member nodes: {e}");
     }
 }
@@ -9322,6 +9335,7 @@ fn materialize(d: &Daemon, ns: &str) -> Result<vork_core::ops::Merged, String> {
 /// checkpoint: an own write waits for a batch of its own, not for what a
 /// sync fetched (ADR-0042 §14).
 fn merge(d: &Daemon, ns: &str, own_only: bool) -> Result<vork_core::ops::Merged, String> {
+    let _marker = busy("library merge");
     let mut turn = d.merging.enter(ns);
     let arc = ns_entry(d, ns);
     if arc.lock().unwrap().control.is_none() {

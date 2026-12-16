@@ -69,3 +69,17 @@ fn bookkeeping_survives_a_clean_close() {
     let nodes = st.storage_nodes().unwrap();
     assert!(nodes.iter().any(|n| n.peer == [9; 16] && n.last_heard_ms == 5), "{nodes:?}");
 }
+
+/// A closing store refuses new writes: the daemon's work, whatever loop
+/// it's in, ends at its next one, and the store closes cleanly.
+#[test]
+fn a_closing_store_refuses_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = SlabStore::open(dir.path()).unwrap();
+    let f = FileRef { root: cid(1), seed: Seed([3; 32]), size: 10 };
+    st.set_closing(true);
+    assert!(st.need_file(&f).is_err());
+    st.set_closing(false);
+    st.need_file(&f).unwrap();
+    st.mark_logged_close().unwrap();
+}
