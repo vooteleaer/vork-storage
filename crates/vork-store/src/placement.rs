@@ -166,11 +166,27 @@ fn parse_stats(v: &[u8]) -> HolderStats {
     }
 }
 
+/// `file`'s NEEDED value: its seed and size, the chunks attached before
+/// (`old`), and those of `attached` not among them.
+fn needed_value(file: &FileRef, attached: &[(Cid, Seed)], old: Option<&[u8]>) -> Vec<u8> {
+    let mut v = [&file.seed.0[..], &file.size.to_be_bytes()].concat();
+    if let Some(old) = old.filter(|o| o.len() > 40) {
+        v.extend_from_slice(&old[40..]);
+    }
+    for (cid, seed) in attached {
+        if !v[40..].chunks(65).any(|e| &e[..33] == cid.as_bytes().as_slice()) {
+            v.extend_from_slice(cid.as_bytes());
+            v.extend_from_slice(&seed.0);
+        }
+    }
+    v
+}
+
 impl SlabStore {
     /// A `vork.node` announce was heard `hops` away, saying it announces
     /// every `announce_s` seconds (None: it didn't say).
     pub fn heard_storage_node(&self, peer: &PeerId, hops: u8, announce_s: Option<u32>, site: Option<[u8; 8]>, now_ms: u64) -> Result<(), StoreError> {
-        let w = self.write()?;
+        let w = self.write_soft()?;
         {
             let mut t = w.open_table(STORAGE_NODES)?;
             let old = t.get(peer.as_slice())?.map(|v| parse_node(*peer, v.value()));
@@ -192,7 +208,7 @@ impl SlabStore {
     /// announce had been heard (announces are hourly, ADR-0014). Unknown
     /// peers stay unknown: only an announce says a node stores.
     pub fn reached_storage_node(&self, peer: &PeerId, now_ms: u64) -> Result<(), StoreError> {
-        let w = self.write()?;
+        let w = self.write_soft()?;
         {
             let mut t = w.open_table(STORAGE_NODES)?;
             let old = t.get(peer.as_slice())?.map(|v| parse_node(*peer, v.value()));
@@ -305,7 +321,7 @@ impl SlabStore {
     }
 
     fn update_quality(&self, peer: &PeerId, f: impl FnOnce(&mut LinkQuality)) -> Result<(), StoreError> {
-        let w = self.write()?;
+        let w = self.write_soft()?;
         {
             let mut t = w.open_table(LINK_QUALITY)?;
             let mut q = t.get(peer.as_slice())?.map(|v| parse_quality(v.value())).unwrap_or_default();
@@ -325,21 +341,21 @@ impl SlabStore {
     /// Like [`need_file`](Self::need_file), with chunks kept elsewhere along
     /// with the file (added to those it has).
     pub fn need_file_with(&self, file: &FileRef, attached: &[(Cid, Seed)]) -> Result<(), StoreError> {
+        let key = file.root.as_bytes();
+        // Most calls need what's needed already: no commit for those.
+        {
+            let r = self.db.begin_read()?;
+            let old = r.open_table(NEEDED)?.get(key.as_slice())?.map(|g| g.value().to_vec());
+            if old.as_ref().is_some_and(|o| *o == needed_value(file, attached, Some(o))) {
+                return Ok(());
+            }
+        }
         let w = self.write()?;
         {
             let mut t = w.open_table(NEEDED)?;
-            let mut v = [&file.seed.0[..], &file.size.to_be_bytes()].concat();
-            let old = t.get(file.root.as_bytes().as_slice())?.map(|g| g.value().to_vec());
-            if let Some(old) = old.filter(|o| o.len() > 40) {
-                v.extend_from_slice(&old[40..]);
-            }
-            for (cid, seed) in attached {
-                if !v[40..].chunks(65).any(|e| &e[..33] == cid.as_bytes().as_slice()) {
-                    v.extend_from_slice(cid.as_bytes());
-                    v.extend_from_slice(&seed.0);
-                }
-            }
-            t.insert(file.root.as_bytes().as_slice(), v.as_slice())?;
+            let old = t.get(key.as_slice())?.map(|g| g.value().to_vec());
+            let v = needed_value(file, attached, old.as_deref());
+            t.insert(key.as_slice(), v.as_slice())?;
         }
         w.commit()?;
         Ok(())
@@ -382,9 +398,12 @@ impl SlabStore {
     /// Stops keeping `root` elsewhere (no longer needed, leases run out) but
     /// leaves the local copy as it is: an older version kept here as history.
     pub fn unneed_file(&self, root: &Cid) -> Result<usize, StoreError> {
-        let w = self.write()?;
-        w.open_table(NEEDED)?.remove(root.as_bytes().as_slice())?;
-        w.commit()?;
+        let listed = self.db.begin_read()?.open_table(NEEDED)?.get(root.as_bytes().as_slice())?.is_some();
+        if listed {
+            let w = self.write()?;
+            w.open_table(NEEDED)?.remove(root.as_bytes().as_slice())?;
+            w.commit()?;
+        }
         self.unlist_root(root, None)
     }
 

@@ -259,23 +259,33 @@ impl SlabStore {
 
     /// A peer announced itself: try it again right away for every file it's hinted for.
     pub fn wake_peer(&self, peer: &PeerId) -> Result<bool, StoreError> {
-        let w = self.write()?;
-        let woke = {
-            let mut t = w.open_table(HINTS)?;
-            let hits: Vec<(Vec<u8>, Hint)> = t
-                .iter()?
+        // Found by reading: most announces come from peers hinted for
+        // nothing, or whose hints are awake already, and commit nothing.
+        let hits: Vec<(Vec<u8>, Hint)> = {
+            let r = self.db.begin_read()?;
+            let t = r.open_table(HINTS)?;
+            t.iter()?
                 .filter_map(|e| e.ok())
                 .filter(|(k, _)| k.value().len() == CID_LEN + 16 && &k.value()[CID_LEN..] == peer.as_slice())
                 .map(|(k, v)| (k.value().to_vec(), parse_hint(*peer, v.value())))
-                .collect();
-            for (k, mut h) in hits.iter().cloned() {
-                h.next_try_ms = 0;
-                t.insert(k.as_slice(), hint_value(&h).as_slice())?;
-            }
-            !hits.is_empty()
+                .collect()
         };
-        w.commit()?;
-        Ok(woke)
+        if hits.is_empty() {
+            return Ok(false);
+        }
+        let asleep: Vec<_> = hits.into_iter().filter(|(_, h)| h.next_try_ms != 0).collect();
+        if !asleep.is_empty() {
+            let w = self.write_soft()?;
+            {
+                let mut t = w.open_table(HINTS)?;
+                for (k, mut h) in asleep {
+                    h.next_try_ms = 0;
+                    t.insert(k.as_slice(), hint_value(&h).as_slice())?;
+                }
+            }
+            w.commit()?;
+        }
+        Ok(true)
     }
 
     /// The served chunk whose CID starts with `prefix`: its CID, its access

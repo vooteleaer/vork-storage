@@ -547,6 +547,9 @@ impl SlabStore {
             .into_iter()
             .filter(|o| holder.is_none_or(|h| o.holder == *h))
             .collect();
+        if affected.is_empty() {
+            return Ok(0);
+        }
         let w = self.write()?;
         for mut o in affected.iter().cloned() {
             o.roots.retain(|r| r != root);

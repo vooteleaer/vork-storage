@@ -2645,6 +2645,18 @@ async fn serve(store: Arc<SlabStore>, identity: node::IdentitySecret, endpoint: 
         }
     }
 
+    if daemon.store.diag_commits() {
+        let diag = daemon.clone();
+        worker("commit counts", async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                let counts = diag.store.take_commit_counts();
+                let total: u64 = counts.iter().map(|c| c.1).sum();
+                let top: Vec<String> = counts.iter().take(12).map(|(at, n)| format!("{n} {at}")).collect();
+                println!("diag: {total} write transaction(s) in 60 s: {}", top.join(", "));
+            }
+        });
+    }
     worker("default libraries", join_defaults(daemon.clone(), args.default_libraries.clone()));
     worker("holders", holders_keeper(daemon.clone()));
     worker("views sweep", {

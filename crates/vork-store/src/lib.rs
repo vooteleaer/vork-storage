@@ -259,6 +259,11 @@ pub struct SlabStore {
     bulk_writes: std::sync::atomic::AtomicUsize,
     /// Write transactions begun (see [`Self::write_transactions`]).
     writes: std::sync::atomic::AtomicU64,
+    /// Durable write transactions begun (each ~1 MiB with quick repair).
+    durable: std::sync::atomic::AtomicU64,
+    /// When bookkeeping (soft) writes next commit durably, in ms since open.
+    soft_due_ms: std::sync::atomic::AtomicU64,
+    opened: std::time::Instant,
     budget: RwLock<Budget>,
     /// Recent accesses not yet written to the ACCESS table.
     touched: Mutex<HashMap<Cid, u64>>,
@@ -280,6 +285,10 @@ pub struct SlabStore {
     /// When eviction last rebuilt its order because it found too little in
     /// it (at most hourly: see `evict`).
     rebuilt_at: Mutex<Option<Instant>>,
+    /// Write transactions by the line that began them (VORK_DIAG_COMMITS).
+    commits: Mutex<HashMap<(&'static str, u32), u64>>,
+    /// Counting them: VORK_DIAG_COMMITS set, or a file `diag-commits` in the store.
+    diag: bool,
 }
 
 const DISK_SAMPLE: Duration = Duration::from_secs(1);
@@ -339,6 +348,10 @@ fn write_at(f: &File, bytes: &[u8], offset: u64) -> io::Result<()> {
 
 /// In a batch, one write in this many is durable (see `SlabStore::write`).
 const BULK_DURABLE: usize = 256;
+
+/// Bookkeeping writes ([`SlabStore::write_soft`]) are durable at most this
+/// often (ms).
+pub const SOFT_DURABLE_MS: u64 = 30_000;
 
 /// The index's page cache by default. redb's own default is 1 GiB, which a
 /// growing store fills: a daemon on a 1 GB Raspberry Pi would end up killed
@@ -412,6 +425,7 @@ impl SlabStore {
         invites::open_tables(&w)?;
         w.commit()?;
         build_eviction_order(&db, false)?;
+        let diag = diag_commits() || root.join("diag-commits").exists();
         Ok(SlabStore {
             root,
             db,
@@ -419,6 +433,9 @@ impl SlabStore {
             bulk: std::sync::atomic::AtomicUsize::new(0),
             bulk_writes: std::sync::atomic::AtomicUsize::new(0),
             writes: std::sync::atomic::AtomicU64::new(0),
+            durable: std::sync::atomic::AtomicU64::new(0),
+            soft_due_ms: std::sync::atomic::AtomicU64::new(0),
+            opened: std::time::Instant::now(),
             budget: RwLock::new(Budget::default()),
             touched: Mutex::new(HashMap::new()),
             disk: Mutex::new(None),
@@ -426,6 +443,8 @@ impl SlabStore {
             damaged: Mutex::new(std::collections::HashSet::new()),
             eviction_reads: std::sync::atomic::AtomicU64::new(0),
             rebuilt_at: Mutex::new(None),
+            commits: Mutex::new(HashMap::new()),
+            diag,
         })
     }
 
@@ -460,7 +479,20 @@ impl SlabStore {
     }
 
     /// A write transaction: durable, unless a batch is under way (see `bulk`).
+    /// With VORK_DIAG_COMMITS set, counted by the line that asked for it
+    /// ([`Self::take_commit_counts`]).
+    #[track_caller]
     pub(crate) fn write(&self) -> Result<redb::WriteTransaction, redb::TransactionError> {
+        Ok(self.write_reporting()?.0)
+    }
+
+    /// [`Self::write`], and whether the transaction is durable.
+    #[track_caller]
+    fn write_reporting(&self) -> Result<(redb::WriteTransaction, bool), redb::TransactionError> {
+        if self.diag {
+            let at = std::panic::Location::caller();
+            *self.commits.lock().unwrap().entry((at.file(), at.line())).or_insert(0) += 1;
+        }
         let mut w = begin_write(&self.db)?;
         self.writes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Pages freed by non-durable commits are reused only after a durable
@@ -468,8 +500,11 @@ impl SlabStore {
         // forgets grew the index from 1 to 8 GB.
         if self.bulk.load(std::sync::atomic::Ordering::Relaxed) > 0 && self.bulk_writes.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % BULK_DURABLE != BULK_DURABLE - 1 {
             w.set_durability(redb::Durability::None);
+            Ok((w, false))
+        } else {
+            self.durable.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok((w, true))
         }
-        Ok(w)
     }
 
     /// How many write transactions this store has begun for its callers
@@ -478,6 +513,51 @@ impl SlabStore {
     #[doc(hidden)]
     pub fn write_transactions(&self) -> u64 {
         self.writes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// How many of those were durable (each about 1 MiB with quick repair).
+    #[doc(hidden)]
+    pub fn durable_write_transactions(&self) -> u64 {
+        self.durable.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// A write of bookkeeping that may be lost in a crash (when a node was
+    /// heard, how a link performs): durable at most every
+    /// [`SOFT_DURABLE_MS`], since a durable commit writes ~1 MiB and an idle
+    /// node makes several of these a second. Pages freed by non-durable
+    /// commits are reused only after a durable one, hence not never. redb
+    /// keeps non-durable commits when the store closes cleanly; a crash
+    /// loses at most the last half minute of them.
+    #[track_caller]
+    pub(crate) fn write_soft(&self) -> Result<redb::WriteTransaction, redb::TransactionError> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (mut w, durable) = self.write_reporting()?;
+        let now = self.opened.elapsed().as_millis() as u64;
+        let due = self.soft_due_ms.load(Relaxed);
+        if now < due || self.soft_due_ms.compare_exchange(due, now + SOFT_DURABLE_MS, Relaxed, Relaxed).is_err() {
+            if durable {
+                w.set_durability(redb::Durability::None);
+                self.durable.fetch_sub(1, Relaxed);
+            }
+        }
+        Ok(w)
+    }
+
+    /// Whether write transactions are counted (see [`Self::take_commit_counts`]).
+    pub fn diag_commits(&self) -> bool {
+        self.diag
+    }
+
+    /// Write transactions begun since the last call, by the line that asked
+    /// for them, most first (empty unless VORK_DIAG_COMMITS is set or the
+    /// store has a file `diag-commits`). Each
+    /// durable one writes about 1 MiB with quick repair: diagnostics for
+    /// what keeps an idle node writing.
+    pub fn take_commit_counts(&self) -> Vec<(String, u64)> {
+        let mut v: Vec<(String, u64)> =
+            std::mem::take(&mut *self.commits.lock().unwrap()).into_iter().map(|((f, l), n)| (format!("{f}:{l}"), n)).collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1));
+        v
     }
 
     /// How many index entries eviction has read (tests: making room must
@@ -854,10 +934,25 @@ impl SlabStore {
 
     /// Serves these chunks to anyone proving their seed (own writes).
     pub fn register_serving(&self, chunks: &[(Cid, ChunkToken)]) -> Result<(), StoreError> {
+        // Most calls re-register what's served already: no commit for those.
+        let fresh: Vec<&(Cid, ChunkToken)> = {
+            let r = self.db.begin_read()?;
+            let serve = r.open_table(SERVE)?;
+            let mut fresh = Vec::new();
+            for c in chunks {
+                if serve.get(c.0.as_bytes().as_slice())?.is_none_or(|v| v.value() != c.1.0.as_slice()) {
+                    fresh.push(c);
+                }
+            }
+            fresh
+        };
+        if fresh.is_empty() {
+            return Ok(());
+        }
         let w = self.write()?;
         {
             let mut serve = w.open_table(SERVE)?;
-            for (cid, token) in chunks {
+            for (cid, token) in fresh {
                 serve.insert(cid.as_bytes().as_slice(), token.0.as_slice())?;
             }
         }
@@ -1204,6 +1299,12 @@ fn move_usage(w: &redb::WriteTransaction, from: Tier, to: Tier, bytes: u64) -> R
 
 fn class_index(len: usize) -> Result<u8, StoreError> {
     SLOT_SIZES.iter().position(|&c| c == len).map(|i| i as u8).ok_or(StoreError::NotAClassSize(len))
+}
+
+/// Whether write transactions are counted by caller (VORK_DIAG_COMMITS set).
+pub fn diag_commits() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VORK_DIAG_COMMITS").is_some())
 }
 
 fn now_ms() -> u64 {
