@@ -937,6 +937,16 @@ impl SlabStore {
         for &(class, _, _, t) in &holes {
             add_usage(&w, t, -(SLOT_SIZES[class as usize] as i64))?;
         }
+        // Punch while this write transaction is still open: once it commits,
+        // another writer may allocate a freed slot and fill it, and a punch
+        // after that zeroed the new chunk (held chunks read back damaged).
+        // A commit that fails or is lost leaves a removed-but-indexed chunk
+        // zeroed: it reads as damaged and is fetched again.
+        for (class, seg, slot, _) in &holes {
+            let size = SLOT_SIZES[*class as usize] as u64;
+            // Best effort: a failed punch only means the OS keeps the bytes until reuse.
+            let _ = punch_hole(&self.segment_path(*class, *seg), *slot as u64 * size, size);
+        }
         w.commit()?;
         let mut touched = self.touched.lock().unwrap();
         for cid in cids {
@@ -950,11 +960,6 @@ impl SlabStore {
             }
         }
         drop(damaged);
-        for (class, seg, slot, _) in &holes {
-            let size = SLOT_SIZES[*class as usize] as u64;
-            // Best effort: a failed punch only means the OS keeps the bytes until reuse.
-            let _ = punch_hole(&self.segment_path(*class, *seg), *slot as u64 * size, size);
-        }
         Ok(holes.len() as u64)
     }
 
