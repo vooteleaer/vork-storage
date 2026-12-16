@@ -1087,7 +1087,33 @@ static STOPPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 
 /// Whether the daemon is stopping: long loops end early.
 fn stopping() -> bool {
+    #[cfg(test)]
+    if STOP_HERE.with(|s| s.get()) {
+        return true;
+    }
     STOPPING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Why long store work ended early: the daemon is stopping.
+const STOPPED: &str = "the daemon is stopping";
+
+/// Between batches of a library's store work: an own write goes first
+/// (ADR-0042 §14), and a stopping daemon ends the work here, where the
+/// store is in step (each batch one transaction): its store then closes
+/// cleanly instead of waiting out minutes of a big library's merge. What's
+/// left is done after the next start.
+fn between_batches(turn: &mut startup::Turn<'_>) -> Result<(), String> {
+    turn.yield_to_waiters();
+    if stopping() {
+        return Err(STOPPED.into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: this thread's work sees the daemon stopping (others run on).
+    static STOP_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Runs the daemon until it's asked to stop (SIGTERM or SIGINT; Ctrl+C, a
@@ -5641,13 +5667,16 @@ fn take_checkpoint(d: &Daemon, ns: &str, cp: &Checkpoint, file: Option<&FileRef>
             turn.yield_to_waiters();
             #[cfg(test)]
             test_hooks::after_join_yield();
-            stopped = moved(d);
+            stopped = moved(d) || stopping();
         }
     });
     if let Err(e) = read {
         return Err(format!("checkpoint doesn't load: {e}"));
     }
     joined?;
+    if stopping() {
+        return Err(STOPPED.into());
+    }
     if stopped || moved(d) {
         return reset(&mut turn);
     }
@@ -6251,7 +6280,7 @@ fn join_fetched(d: &Daemon, ns: &str, tops: &[prolly::Root]) -> Result<(), Strin
                         turn.yield_to_waiters();
                         #[cfg(test)]
                         test_hooks::after_join_yield();
-                        stopped = moved(d).unwrap_or(true);
+                        stopped = moved(d).unwrap_or(true) || stopping();
                     }
                 }
                 Ok(())
@@ -6262,6 +6291,9 @@ fn join_fetched(d: &Daemon, ns: &str, tops: &[prolly::Root]) -> Result<(), Strin
             }
         }
         joined?;
+        if stopping() {
+            return Err(STOPPED.into());
+        }
         if stopped || moved(d)? {
             drop(turn);
             wait_for_build(&arc);
@@ -8465,6 +8497,9 @@ fn build(d: &Daemon, ns: &str, arc: &Mutex<NsCache>, turn: &mut startup::Turn<'_
             buf.push((id, r));
             if buf.len() >= JOIN_BATCH && joined.is_ok() {
                 joined = d.store.join_into_shadow(ns, generation, buf.drain(..)).map_err(|e| e.to_string());
+                if joined.is_ok() && stopping() {
+                    joined = Err(STOPPED.into());
+                }
             }
             // Reading and joining a big checkpoint takes a while: an own
             // write goes first every BATCH_TIME or so (ADR-0042 §14).
@@ -8502,6 +8537,9 @@ fn build(d: &Daemon, ns: &str, arc: &Mutex<NsCache>, turn: &mut startup::Turn<'_
         while next < range.end || !loaded.is_empty() {
             if may_yield {
                 turn.yield_to_waiters();
+            }
+            if stopping() {
+                return Err(STOPPED.into()); // the shadow is dropped by the next rebuild, or at start
             }
             if total > BATCH_COMMITS as u64 {
                 progress(d, ns, "Rebuilding its records", done, Some(total));
@@ -9046,7 +9084,7 @@ fn apply_pending(
 ) -> Result<(), String> {
     let mut applied_batches = 0;
     while !pending.is_empty() && limit.is_none_or(|l| applied_batches < l) {
-        turn.yield_to_waiters();
+        between_batches(turn)?;
         let mut control = {
             let e = arc.lock().unwrap();
             let Some(control) = e.control.clone() else { return Ok(()) };
@@ -9188,7 +9226,7 @@ fn drop_held_spans(d: &Daemon, ns: &str, arc: &Mutex<NsCache>, turn: &mut startu
     let mut spans = spans;
     spans.extend(std::mem::take(&mut arc.lock().unwrap().stale_spans));
     for part in spans.chunks(JOIN_BATCH) {
-        turn.yield_to_waiters();
+        between_batches(turn)?;
         let count = d.store.drop_view_without_state(ns, part).map_err(|e| e.to_string())?;
         ns_changed_records(d, ns, count);
     }
@@ -9201,7 +9239,7 @@ fn reconcile(d: &Daemon, ns: &str, step: &str, turn: &mut startup::Turn<'_>) -> 
     let mut steps = 0u64;
     loop {
         // An own write goes first between steps (ADR-0042 §14).
-        turn.yield_to_waiters();
+        between_batches(turn)?;
         let n = d.store.reconcile_view(ns, BATCH_COMMITS).map_err(|e| e.to_string())?;
         if n == 0 {
             break;
@@ -13020,6 +13058,44 @@ mod merge_tests {
     /// not yet merged, an own write merges at most one batch of it, whether
     /// the library's turn is free (the sync still fetching) or held by the
     /// sync's catch-up; the rest is merged after.
+    /// A stopping daemon's merge ends between batches, where the store is
+    /// in step (each batch one transaction): its store closes cleanly, not
+    /// held for minutes by a big library's catch-up. The next merge goes on
+    /// from there.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_merge_ends_between_batches_when_the_daemon_stops() {
+        let _g = timed();
+        let dir = tempfile::tempdir().unwrap();
+        let d = test_daemon(dir.path()).await;
+        write_ops(&d, "lib", vec![Op::Set([0xe0; 16], "title".into(), Value::Str("first".into()))]).await.unwrap();
+        let seed = [0x43; 32];
+        let foreign = ChannelKey::from_secrets(seed, current_addr(&d, "lib").unwrap().read_key).writer();
+        write_ops(&d, "lib", vec![Op::Grant(foreign, vec![Right::Write])]).await.unwrap();
+        let per = 1_000u64;
+        let n = 3 * BATCH_OPS as u64 / per;
+        foreign_chain(&d, "lib", seed, n, per).await;
+        let foreign_applied = |d: &Daemon| d.store.merge_meta("lib").unwrap().unwrap().applied.get(&foreign).map_or(0, |a| a.0);
+
+        let stopped = {
+            let d = d.clone();
+            tokio::task::spawn_blocking(move || {
+                STOP_HERE.with(|s| s.set(true));
+                let r = materialize(&d, "lib").map(|_| ());
+                STOP_HERE.with(|s| s.set(false));
+                r
+            })
+            .await
+            .unwrap()
+        };
+        assert!(stopped.is_err(), "the merge ended early");
+        assert!(foreign_applied(&d) < n, "not all of the chain was applied");
+        assert!(d.store.get_record("lib", &[0xe0; 16]).unwrap().is_some(), "the view is as it was");
+
+        materialize(&d, "lib").unwrap();
+        assert_eq!(foreign_applied(&d), n, "the next merge goes on from there");
+        assert!(d.store.get_record("lib", &foreign_id(n * per)).unwrap().is_some());
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_own_write_merges_one_batch_of_a_sync() {
         let _g = timed();
