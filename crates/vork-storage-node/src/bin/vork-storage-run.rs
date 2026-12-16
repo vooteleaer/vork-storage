@@ -1,7 +1,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 //! vork-storage-run: keeps vØrk storage running for a user: vorkd, the
-//! extractor that describes new files (vork-extractd: types, dates, thumbnails) and, on Windows, the
-//! libraries in Explorer (vork-cloudfiles --all). Started at login by the
+//! extractor that describes new files (vork-extractd: types, dates,
+//! thumbnails) where it's installed (a separate component, ADR-0023), and,
+//! on Windows, the libraries in Explorer (vork-cloudfiles --all). Started at login by the
 //! installer; each program is started again if it ends, its output kept in
 //! `<store>/logs`.
 //!

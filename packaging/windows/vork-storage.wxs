@@ -40,7 +40,6 @@
             <File Id="vorkd.exe" Source="$(Files)\vorkd.exe" />
             <File Id="vork_storage_window.exe" Source="$(Files)\vork-storage-window.exe" />
             <File Id="vork_cloudfiles.exe" Source="$(Files)\vork-cloudfiles.exe" />
-            <File Id="vork_extractd.exe" Source="$(Files)\vork-extractd.exe" />
             <File Id="vork_storage.exe" Source="$(Files)\vork-storage.exe" />
             <File Id="vork_storage_run.exe" Source="$(Files)\vork-storage-run.exe" />
             <File Id="LICENSE.txt" Source="$(Files)\LICENSE.txt" />

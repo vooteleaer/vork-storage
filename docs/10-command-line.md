@@ -20,7 +20,7 @@ cargo install --path crates/vork-fuse           # on Linux: vork-mount (needs fu
 cargo install --path crates/vork-gateway        # vork-gateway
 cargo install --path crates/vork-extract        # vork-extractd
 cargo install --path crates/vork-cloudfiles     # on Windows: vork-cloudfiles
-vork-storage-run                                # vorkd and vork-extractd (and vork-cloudfiles on Windows), kept running
+vork-storage-run                                # vorkd (vork-extractd if installed, vork-cloudfiles on Windows), kept running
 ```
 
 `vork-storage-run` looks for the programs beside itself and keeps their output in `<store>/logs`; `vork-storage-run --stop` stops them (vorkd closes its store cleanly). Start it at login the way your system does (a systemd user service, a desktop autostart entry).

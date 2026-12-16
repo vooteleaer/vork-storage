@@ -41,7 +41,7 @@ Invoke-Native cargo build --release --locked --manifest-path "$Root\clients\wind
 Step "files"
 if (Test-Path $Stage) { Remove-Item $Stage -Recurse -Force }
 New-Item -ItemType Directory -Force $Stage | Out-Null
-foreach ($f in "vorkd", "vork-storage", "vork-storage-run", "vork-storage-window", "vork-cloudfiles", "vork-extractd") { Copy-Item "$Built\$f.exe" $Stage }
+foreach ($f in "vorkd", "vork-storage", "vork-storage-run", "vork-storage-window", "vork-cloudfiles") { Copy-Item "$Built\$f.exe" $Stage }
 Copy-Item "$Root\LICENSE" "$Stage\LICENSE.txt"
 Get-ChildItem $Stage | ForEach-Object { "   {0,-28} {1,8:N0} KB" -f $_.Name, ($_.Length / 1KB) }
 

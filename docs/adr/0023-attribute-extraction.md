@@ -57,3 +57,8 @@ Option 2: `vork-extractd` (crate `vork-extract`), the attribute producer for fil
   - a second run writes nothing;
   - new content is described again, and what it lacks is unset;
   - `album` and `type` set by the user stay.
+
+## Addendum 2026-12-16: a separate component, installed where it's wanted
+`vork-extractd` describes a library's files once for everyone: the node that runs it writes the attributes, and the others read them. Run on every device, each one fetched the same files to describe them again. A laptop filled its store with whole videos for their thumbnails, and on 2026-12-16 the PC fetched a NAS's videos into its cache and evicted them at once, about 4.5 MB/s of writes.
+
+So it's not part of the desktop installers any more (the storage MSI and .deb; the Android app never had it). It's installed on purpose, on a node that holds the libraries' files: the Docker image's `extract` container (`packaging/docker/storage.yaml`) and the Linux tarballs, which keep it. `vork-storage-run` starts it only if it's installed beside it. The user's own network runs it on the NAS only.

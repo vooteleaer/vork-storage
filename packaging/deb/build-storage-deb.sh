@@ -39,7 +39,7 @@ trap 'rm -rf "$STAGE"' EXIT
 chmod 0755 "$STAGE"
 install -d "$STAGE/DEBIAN" "$STAGE/usr/bin" "$STAGE/usr/lib/systemd/user" "$STAGE/usr/share/doc/vork-storage" \
     "$STAGE/usr/share/applications" "$STAGE/etc/xdg/autostart" "$STAGE/usr/share/icons/hicolor/scalable/apps"
-for b in vorkd vork-storage vork-storage-run vork-storage-window vork-web vork-mount vork-extractd; do
+for b in vorkd vork-storage vork-storage-run vork-storage-window vork-web vork-mount; do
     install -m 0755 -s "$BIN/$b" "$STAGE/usr/bin/$b"
 done
 install -m 0644 "$HERE/storage/vork-storage.service" "$STAGE/usr/lib/systemd/user/vork-storage.service"
