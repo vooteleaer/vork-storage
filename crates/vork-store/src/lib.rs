@@ -80,7 +80,16 @@ pub(crate) const PUBLISHED: TableDefinition<&[u8], ()> = TableDefinition::new("p
 /// Effective tier → bytes stored in it.
 const USAGE: TableDefinition<u8, u64> = TableDefinition::new("usage");
 /// CID → last access (ms since epoch), for LRU eviction of elastic tiers.
+/// A chunk with no entry counts as accessed at 0.
 const ACCESS: TableDefinition<&[u8], u64> = TableDefinition::new("access");
+/// The eviction order: (effective tier, last access, CID) → size class, for
+/// every cache and spare chunk (hard tiers are never in it). Making room
+/// reads it from the front: the chunks it evicts, not the whole index (a
+/// phone with 3.7 million chunks took seconds per cached chunk scanning).
+/// Kept in step with INDEX and ACCESS in the same transactions.
+const EVICT: TableDefinition<(u8, u64, &[u8]), u8> = TableDefinition::new("evict");
+/// Store-wide markers. "evict" (1): the eviction order has been built.
+const SLAB_META: TableDefinition<&str, u64> = TableDefinition::new("slab_meta");
 
 pub const SLOTS_PER_SEGMENT: u64 = 256;
 const GIB: u64 = 1 << 30;
@@ -266,6 +275,11 @@ pub struct SlabStore {
     /// rewrites the copy in place (an insert of anything else costs no read).
     /// In memory only: after a restart the first failed read finds one again.
     damaged: Mutex<std::collections::HashSet<Cid>>,
+    /// Index entries read by eviction (see `eviction_reads`).
+    eviction_reads: std::sync::atomic::AtomicU64,
+    /// When eviction last rebuilt its order because it found too little in
+    /// it (at most hourly: see `evict`).
+    rebuilt_at: Mutex<Option<Instant>>,
 }
 
 const DISK_SAMPLE: Duration = Duration::from_secs(1);
@@ -384,6 +398,8 @@ impl SlabStore {
         w.open_table(PUBLISHED)?;
         w.open_table(USAGE)?;
         w.open_table(ACCESS)?;
+        w.open_table(EVICT)?;
+        w.open_table(SLAB_META)?;
         wants::open_tables(&w)?;
         leases::open_tables(&w)?;
         placement::open_tables(&w)?;
@@ -395,6 +411,7 @@ impl SlabStore {
         apps::open_tables(&w)?;
         invites::open_tables(&w)?;
         w.commit()?;
+        build_eviction_order(&db, false)?;
         Ok(SlabStore {
             root,
             db,
@@ -407,6 +424,8 @@ impl SlabStore {
             disk: Mutex::new(None),
             segments: Mutex::new(HashMap::new()),
             damaged: Mutex::new(std::collections::HashSet::new()),
+            eviction_reads: std::sync::atomic::AtomicU64::new(0),
+            rebuilt_at: Mutex::new(None),
         })
     }
 
@@ -461,6 +480,50 @@ impl SlabStore {
         self.writes.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// How many index entries eviction has read (tests: making room must
+    /// not read the whole index).
+    #[doc(hidden)]
+    pub fn eviction_reads(&self) -> u64 {
+        self.eviction_reads.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Testing: whether the eviction order holds exactly the cache and spare
+    /// chunks of the index, each at its access time and class.
+    #[doc(hidden)]
+    pub fn eviction_order_in_step(&self) -> Result<bool, StoreError> {
+        let r = self.db.begin_read()?;
+        let index = r.open_table(INDEX)?;
+        let access = r.open_table(ACCESS)?;
+        let mut want = std::collections::BTreeSet::new();
+        for e in index.iter()? {
+            let (k, v) = e?;
+            let (class, _, _, flags) = v.value();
+            let t = Tier::of(flags);
+            if !t.hard() {
+                let at = access.get(k.value())?.map(|g| g.value()).unwrap_or(0);
+                want.insert((t as u8, at, k.value().to_vec(), class));
+            }
+        }
+        let mut have = std::collections::BTreeSet::new();
+        for e in r.open_table(EVICT)?.iter()? {
+            let (k, v) = e?;
+            let (t, at, key) = k.value();
+            have.insert((t, at, key.to_vec(), v.value()));
+        }
+        Ok(want == have)
+    }
+
+    /// Testing: forgets the eviction order, as a store from before it had none.
+    #[doc(hidden)]
+    pub fn drop_eviction_order(&self) -> Result<(), StoreError> {
+        let w = self.write()?;
+        w.delete_table(EVICT)?;
+        w.open_table(EVICT)?;
+        w.open_table(SLAB_META)?.remove("evict")?;
+        w.commit()?;
+        Ok(())
+    }
+
     /// Runs `f`, a batch of many small writes (forgetting thousands of files),
     /// without forcing each commit to disk, then commits durably once: a crash
     /// in between loses the batch (repeating it finishes it), never corrupts.
@@ -511,6 +574,7 @@ impl SlabStore {
                 {
                     w.open_table(INDEX)?.insert(key, (c, seg, slot, flags | tier))?;
                     move_usage(&w, Tier::of(flags), Tier::of(flags | tier), SLOT_SIZES[c as usize] as u64)?;
+                    reorder(&w, key, c, Some(flags), Some(flags | tier))?;
                 }
                 w.commit()?;
             }
@@ -534,6 +598,7 @@ impl SlabStore {
             self.write_slot(class, seg, slot, ciphertext, durable)?;
             w.open_table(INDEX)?.insert(key, (class, seg, slot, tier))?;
             add_usage(&w, t, ciphertext.len() as i64)?;
+            enter(&w, key, class, t, now_ms())?;
         }
         w.commit()?;
         if !t.hard() {
@@ -575,6 +640,7 @@ impl SlabStore {
             w.set_durability(redb::Durability::None);
         }
         let mut touched = std::collections::BTreeSet::new();
+        let now = now_ms();
         {
             for &(i, class) in &new {
                 let (cid, ct) = &items[i];
@@ -583,6 +649,7 @@ impl SlabStore {
                 touched.insert((class, seg));
                 w.open_table(INDEX)?.insert(cid.as_bytes().as_slice(), (class, seg, slot, tier))?;
                 add_usage(&w, t, ct.len() as i64)?;
+                enter(&w, cid.as_bytes().as_slice(), class, t, now)?;
                 out[i] = true;
             }
         }
@@ -680,6 +747,7 @@ impl SlabStore {
                 index.insert(key, (c, seg, slot, tier))?;
                 drop(index);
                 move_usage(&w, Tier::of(flags), Tier::of(tier), SLOT_SIZES[c as usize] as u64)?;
+                reorder(&w, key, c, Some(flags), Some(tier))?;
             }
             old.is_some()
         };
@@ -747,11 +815,11 @@ impl SlabStore {
         let lim = self.limits_for(&usage)?;
         let mut freed = 0;
         if usage.cache > lim.cache_max {
-            freed += self.evict(&[Tier::Cache], usage.cache - lim.cache_max, None)?;
+            freed += self.evict(&[Tier::Cache], usage.cache - lim.cache_max)?;
         }
         let lim = self.limits()?;
         if lim.disk_available < lim.reserve {
-            freed += self.evict(&[Tier::Spare, Tier::Cache], lim.reserve - lim.disk_available, None)?;
+            freed += self.evict(&[Tier::Spare, Tier::Cache], lim.reserve - lim.disk_available)?;
         }
         Ok(freed)
     }
@@ -768,9 +836,15 @@ impl SlabStore {
         {
             let index = w.open_table(INDEX)?;
             let mut access = w.open_table(ACCESS)?;
+            let mut evict = w.open_table(EVICT)?;
             for (cid, at) in touched {
-                if index.get(cid.as_bytes().as_slice())?.is_some() {
-                    access.insert(cid.as_bytes().as_slice(), at)?;
+                let key = cid.as_bytes().as_slice();
+                let Some((class, _, _, flags)) = index.get(key)?.map(|g| g.value()) else { continue };
+                let old = access.insert(key, at)?.map(|g| g.value()).unwrap_or(0);
+                let t = Tier::of(flags);
+                if !t.hard() {
+                    evict.remove((t as u8, old, key))?;
+                    evict.insert((t as u8, at, key), class)?;
                 }
             }
         }
@@ -857,7 +931,7 @@ impl SlabStore {
         }
         if t == Tier::Cache && usage.cache + bytes > lim.cache_max {
             self.flush_access()?;
-            self.evict(&[Tier::Cache], usage.cache + bytes - lim.cache_max, Some(class))?;
+            self.evict(&[Tier::Cache], usage.cache + bytes - lim.cache_max)?;
         }
         if self.has_free_slot(class)? {
             return Ok(()); // reuses a freed slot of this class: no new disk needed
@@ -876,7 +950,7 @@ impl SlabStore {
             _ => &[Tier::Spare, Tier::Cache],
         };
         self.flush_access()?;
-        self.evict(order, bytes - room, Some(class))?;
+        self.evict(order, bytes - room)?;
         if self.has_free_slot(class)? || self.limits()?.room() >= bytes {
             Ok(())
         } else {
@@ -884,39 +958,130 @@ impl SlabStore {
         }
     }
 
-    /// Evicts chunks of the given tiers (in that order; within a tier, chunks
-    /// of `prefer_class` first, then least recently used) until `bytes` are
-    /// freed. Returns the bytes freed.
-    fn evict(&self, order: &[Tier], bytes: u64, prefer_class: Option<u8>) -> Result<u64, StoreError> {
+    /// Evicts chunks of the given tiers (in that order; within a tier, least
+    /// recently used first) until `bytes` are freed. Returns the bytes freed.
+    /// Cache and spare come from the eviction order, read from the front;
+    /// promised copies (Leased: only own data displaces them, when the disk
+    /// is short) from a scan of the index, as they aren't in it.
+    fn evict(&self, order: &[Tier], bytes: u64) -> Result<u64, StoreError> {
+        let (mut freed, short) = self.evict_ordered(order, bytes)?;
+        // Less in the order than usage says these tiers hold: it went out of
+        // step (a store an older vorkd wrote to). Rebuilt, at most hourly.
+        if short && freed < bytes && self.rebuild_due()? {
+            build_eviction_order(&self.db, true)?;
+            freed += self.evict_ordered(order, bytes - freed)?.0;
+        }
+        if freed < bytes && order.contains(&Tier::Leased) {
+            freed += self.evict_scanning(Tier::Leased, bytes - freed)?;
+        }
+        Ok(freed)
+    }
+
+    /// Evicts from the eviction order. Also says whether it ran out while
+    /// usage counts more bytes in those tiers than it found.
+    fn evict_ordered(&self, order: &[Tier], bytes: u64) -> Result<(u64, bool), StoreError> {
+        let mut victims = Vec::new();
+        let mut stale = Vec::new();
+        let mut freed = 0;
+        let mut found = 0;
+        {
+            let r = self.db.begin_read()?;
+            let evict = r.open_table(EVICT)?;
+            let index = r.open_table(INDEX)?;
+            'tiers: for &t in order.iter().filter(|t| !t.hard()) {
+                let tier = t as u8;
+                for e in evict.range((tier, 0u64, &[][..])..(tier + 1, 0u64, &[][..]))? {
+                    if freed >= bytes {
+                        break 'tiers;
+                    }
+                    self.eviction_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let (k, _) = e?;
+                    let (_, at, key) = k.value();
+                    let current = index.get(key)?.map(|g| g.value());
+                    match current {
+                        Some((class, _, _, flags)) if Tier::of(flags) == t => {
+                            let cid = Cid::from_bytes(key.try_into().expect("eviction keys are CIDs")).expect("CID version");
+                            victims.push(cid);
+                            let size = SLOT_SIZES[class as usize] as u64;
+                            freed += size;
+                            found += size;
+                        }
+                        _ => stale.push((tier, at, key.to_vec())),
+                    }
+                }
+            }
+        }
+        if !stale.is_empty() {
+            let w = self.write()?;
+            {
+                let mut evict = w.open_table(EVICT)?;
+                for (t, at, key) in &stale {
+                    evict.remove((*t, *at, key.as_slice()))?;
+                }
+            }
+            w.commit()?;
+        }
+        let elastic: Vec<Tier> = order.iter().copied().filter(|t| !t.hard()).collect();
+        self.remove_where(&victims, |t| elastic.contains(&t))?;
+        let held = {
+            let u = self.usage()?;
+            elastic.iter().map(|&t| u.of(t)).sum::<u64>()
+        };
+        Ok((freed, freed < bytes && found < held))
+    }
+
+    /// Whether eviction may rebuild its order now (at most once an hour).
+    fn rebuild_due(&self) -> Result<bool, StoreError> {
+        let mut at = self.rebuilt_at.lock().unwrap();
+        if at.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(3600)) {
+            return Ok(false);
+        }
+        *at = Some(Instant::now());
+        Ok(true)
+    }
+
+    /// Evicts least recently used chunks of a hard tier by scanning the index
+    /// (rare: own data displacing others' copies on a short disk).
+    fn evict_scanning(&self, t: Tier, bytes: u64) -> Result<u64, StoreError> {
         let mut candidates = Vec::new();
         {
             let r = self.db.begin_read()?;
             let index = r.open_table(INDEX)?;
             let access = r.open_table(ACCESS)?;
             for entry in index.iter()? {
+                self.eviction_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let (k, v) = entry?;
                 let (class, _, _, flags) = v.value();
-                let Some(rank) = order.iter().position(|&o| o == Tier::of(flags)) else { continue };
+                if Tier::of(flags) != t {
+                    continue;
+                }
                 let cid = Cid::from_bytes(k.value().try_into().expect("index keys are CIDs")).expect("CID version");
                 let at = access.get(k.value())?.map(|g| g.value()).unwrap_or(0);
-                candidates.push((rank, prefer_class.is_some_and(|p| p != class), at, cid, SLOT_SIZES[class as usize] as u64));
+                candidates.push((at, cid, SLOT_SIZES[class as usize] as u64));
             }
         }
-        candidates.sort_by_key(|c| (c.0, c.1, c.2));
+        candidates.sort_by_key(|c| c.0);
         let mut victims = Vec::new();
         let mut freed = 0;
-        for (_, _, _, cid, size) in candidates {
+        for (_, cid, size) in candidates {
             if freed >= bytes {
                 break;
             }
             victims.push(cid);
             freed += size;
         }
-        self.remove_many(&victims)?;
+        self.remove_where(&victims, |now| now == t)?;
         Ok(freed)
     }
 
     fn remove_many(&self, cids: &[Cid]) -> Result<u64, StoreError> {
+        self.remove_where(cids, |_| true)
+    }
+
+    /// Removes those of `cids` whose current tier `removable` accepts, checked
+    /// in the removing transaction (eviction: a chunk pinned since it was
+    /// picked stays). Returns how many were removed.
+    fn remove_where(&self, cids: &[Cid], removable: impl Fn(Tier) -> bool) -> Result<u64, StoreError> {
         if cids.is_empty() {
             return Ok(0);
         }
@@ -926,13 +1091,21 @@ impl SlabStore {
             let mut index = w.open_table(INDEX)?;
             let mut free = w.open_table(FREE)?;
             let mut access = w.open_table(ACCESS)?;
+            let mut evict = w.open_table(EVICT)?;
             for cid in cids {
                 let key = cid.as_bytes().as_slice();
-                if let Some((class, seg, slot, flags)) = index.remove(key)?.map(|g| g.value()) {
-                    free.insert((class, seg, slot), ())?;
-                    access.remove(key)?;
-                    holes.push((class, seg, slot, Tier::of(flags)));
+                let Some((class, seg, slot, flags)) = index.get(key)?.map(|g| g.value()) else { continue };
+                let t = Tier::of(flags);
+                if !removable(t) {
+                    continue;
                 }
+                index.remove(key)?;
+                free.insert((class, seg, slot), ())?;
+                let at = access.remove(key)?.map(|g| g.value()).unwrap_or(0);
+                if !t.hard() {
+                    evict.remove((t as u8, at, key))?;
+                }
+                holes.push((class, seg, slot, t));
             }
         }
         for &(class, _, _, t) in &holes {
@@ -1031,6 +1204,91 @@ fn move_usage(w: &redb::WriteTransaction, from: Tier, to: Tier, bytes: u64) -> R
 
 fn class_index(len: usize) -> Result<u8, StoreError> {
     SLOT_SIZES.iter().position(|&c| c == len).map(|i| i as u8).ok_or(StoreError::NotAClassSize(len))
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// A new index entry of tier `t`: an elastic one gets its access time and
+/// its place in the eviction order.
+fn enter(w: &redb::WriteTransaction, key: &[u8], class: u8, t: Tier, at: u64) -> Result<(), StoreError> {
+    if !t.hard() {
+        w.open_table(ACCESS)?.insert(key, at)?;
+        w.open_table(EVICT)?.insert((t as u8, at, key), class)?;
+    }
+    Ok(())
+}
+
+/// Keeps the eviction order in step with an index entry whose flags change
+/// from `old` to `new` (`None`: absent). Call with no ACCESS or EVICT table
+/// open in `w`.
+pub(crate) fn reorder(w: &redb::WriteTransaction, key: &[u8], class: u8, old: Option<u8>, new: Option<u8>) -> Result<(), StoreError> {
+    let (old, new) = (old.map(Tier::of), new.map(Tier::of));
+    if old == new {
+        return Ok(());
+    }
+    let at = w.open_table(ACCESS)?.get(key)?.map(|g| g.value()).unwrap_or(0);
+    let mut evict = w.open_table(EVICT)?;
+    if let Some(t) = old.filter(|t| !t.hard()) {
+        evict.remove((t as u8, at, key))?;
+    }
+    if let Some(t) = new.filter(|t| !t.hard()) {
+        evict.insert((t as u8, at, key), class)?;
+    }
+    Ok(())
+}
+
+/// Builds the eviction order from the index and access times: once for a
+/// store from before it (no "evict" marker), or again (`again`) when
+/// eviction found it out of step. Batches of 100,000 entries per write.
+fn build_eviction_order(db: &Database, again: bool) -> Result<(), StoreError> {
+    if !again {
+        let r = db.begin_read()?;
+        if r.open_table(SLAB_META)?.get("evict")?.is_some() {
+            return Ok(());
+        }
+    }
+    let mut entries = Vec::new();
+    {
+        let r = db.begin_read()?;
+        let index = r.open_table(INDEX)?;
+        let access = r.open_table(ACCESS)?;
+        for e in index.iter()? {
+            let (k, v) = e?;
+            let (class, _, _, flags) = v.value();
+            let t = Tier::of(flags);
+            if t.hard() {
+                continue;
+            }
+            let at = access.get(k.value())?.map(|g| g.value()).unwrap_or(0);
+            entries.push((t as u8, at, k.value().to_vec(), class));
+        }
+    }
+    eprintln!("store: building the eviction order of {} cached chunk(s)", entries.len());
+    let mut first = true;
+    for batch in entries.chunks(100_000) {
+        let w = begin_write(db)?;
+        if first {
+            w.delete_table(EVICT)?;
+            first = false;
+        }
+        {
+            let mut evict = w.open_table(EVICT)?;
+            for (t, at, key, class) in batch {
+                evict.insert((*t, *at, key.as_slice()), *class)?;
+            }
+        }
+        w.commit()?;
+    }
+    let w = begin_write(db)?;
+    if first {
+        w.delete_table(EVICT)?;
+    }
+    w.open_table(EVICT)?;
+    w.open_table(SLAB_META)?.insert("evict", 1)?;
+    w.commit()?;
+    Ok(())
 }
 
 /// Takes a free slot of this class, or the next never-used one.

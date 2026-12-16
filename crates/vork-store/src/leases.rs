@@ -27,7 +27,7 @@
 //! a chunk expires, the flag and token go; a chunk with no other tier is removed.
 
 use redb::{ReadableTable, ReadableTableMetadata, TableDefinition};
-use crate::{move_usage, Tier, INDEX, SLOT_SIZES};
+use crate::{move_usage, reorder, Tier, INDEX, SLOT_SIZES};
 use vork_core::{
     lease::{Lease, LeaseId, Renewal, ID_LEN},
     ChunkToken, Cid,
@@ -244,12 +244,13 @@ impl SlabStore {
                 let Some((c, seg, slot, flags)) = index.get(key)?.map(|g| g.value()) else { continue };
                 if flags | tier::SERVING != flags {
                     index.insert(key, (c, seg, slot, flags | tier::SERVING))?;
-                    moved.push((flags, c));
+                    moved.push((*cid, flags, c));
                 }
             }
             drop(index);
-            for (flags, c) in moved {
+            for (cid, flags, c) in moved {
                 move_usage(&w, Tier::of(flags), Tier::of(flags | tier::SERVING), SLOT_SIZES[c as usize] as u64)?;
+                reorder(&w, cid.as_bytes().as_slice(), c, Some(flags), Some(flags | tier::SERVING))?;
             }
         }
         w.commit()?;
